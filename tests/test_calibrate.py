@@ -145,3 +145,28 @@ def test_loop_labels_use_only_the_other_seams_of_a_loop() -> None:
     assert labels[k] == 1
     # ...but not as a clear pair.
     assert calibrate.pseudo_labels(llr, tabs, blanks, margin=1.0)[k] != 1
+
+
+def test_recalibrator_fits_confirmed_seams() -> None:
+    rng = np.random.default_rng(9)
+    x, tabs, blanks, y = matching_candidates(rng)
+    scores = [
+        calibrate.PairScore(t, b, float(g), 0.0, float(m), 0, 0.0)
+        for t, b, (g, m) in zip(tabs, blanks, x, strict=True)
+    ]
+    recalibrate = calibrate.recalibrator(scores, ("geo", "mgc"), min_positives=10)
+    true_pairs = [(t, b) for t, b, v in zip(tabs, blanks, y, strict=True) if v]
+    assert recalibrate(true_pairs[:5]) is None
+    llr = recalibrate(true_pairs[:150])
+    reference = calibrate.fit(x, y, ("a", "b"))
+    values = np.array([llr[t, b] for t, b in zip(tabs, blanks, strict=True)])
+    # Same LLR as the ground-truth fit on all pairs, up to sampling noise.
+    assert np.corrcoef(values, reference.llr(x))[0, 1] > 0.99
+    assert abs(np.median(values - reference.llr(x))) < 0.7
+
+
+def test_confirmed_labels() -> None:
+    tabs = ["a/0", "a/0", "c/0"]
+    blanks = ["b/0", "d/0", "d/0"]
+    labels = calibrate.confirmed_labels(tabs, blanks, [("a/0", "b/0"), ("x/0", "y/0")])
+    np.testing.assert_array_equal(labels, [1, 0, -1])

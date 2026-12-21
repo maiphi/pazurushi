@@ -577,12 +577,16 @@ def cmd_solve(args: argparse.Namespace) -> int:
         print_calibration(ev.confidence, ev.correct, "truth", "confidence per placement")
         if args.simulate_user:
             start = time.perf_counter()
-            a = solver.assist(b, truth, params, args.threshold)
+            recalibrate = None
+            if not args.no_recalibrate:
+                model = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE)
+                recalibrate = calibrate.recalibrator(scores, model.features, model.reg)
+            a = solver.assist(b, truth, params, args.threshold, recalibrate, 5)
             elapsed = time.perf_counter() - start
             print(
                 f"assist    simulated user: {a.rejections} rejected suggestions, {a.manual} cells "
                 f"placed by hand, {a.confident_wrong}/{a.confident} confident suggestions wrong "
-                f"({elapsed:.1f} s)"
+                f"({elapsed:.1f} s, {a.recalibrations} recalibrations)"
             )
             print_calibration(
                 a.confidence,
@@ -710,6 +714,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--simulate-user",
         action="store_true",
         help="also run the assisted mode against a user simulated from the ground truth",
+    )
+    p.add_argument(
+        "--no-recalibrate",
+        action="store_true",
+        help="assisted mode: keep the LLR instead of refitting them on confirmed seams",
     )
     p.add_argument("--debug", action="store_true", help="write work/debug/solution.png")
     p.set_defaults(func=cmd_solve)

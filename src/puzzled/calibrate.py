@@ -236,6 +236,42 @@ def pseudo_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: f
     return labels_from_positives(clear_pairs(llr, tabs, blanks, margin), tabs, blanks)
 
 
+def confirmed_labels(
+    tabs: list[str], blanks: list[str], confirmed: list[tuple[str, str]]
+) -> np.ndarray:
+    """Labels from seams confirmed by the user (true pairs): the confirmed pairs that are
+    stored candidates are positives, all other candidates of their sides negatives."""
+    index = {(t, b): k for k, (t, b) in enumerate(zip(tabs, blanks, strict=True))}
+    return labels_from_positives(sorted(index[p] for p in confirmed if p in index), tabs, blanks)
+
+
+def recalibrator(scores, features: tuple[str, ...], reg: float = 1.0, min_positives: int = 10):
+    """Recalibration from seams confirmed by the user (assisted mode, ``solver.assist``):
+    returns a function that maps the confirmed seams (tab key, blank key) to new LLR for all
+    pairs of ``scores`` (PairScore), fitted on ``confirmed_labels``, or to None while fewer
+    than ``min_positives`` confirmed seams are stored candidates.
+
+    Confirmed seams are true pairs and every other candidate of their sides is wrong, so these
+    labels are not biased towards pairs with good scores (only mildly through the order in
+    which the solver grows the confirmed region). On 150 with noisy geometry the weights reach
+    the ground-truth fit within the first 20-30 confirmations.
+    """
+    tabs = [s.tab for s in scores]
+    blanks = [s.blank for s in scores]
+    x = np.array([s.values(features) for s in scores])
+    keys = list(zip(tabs, blanks, strict=True))
+
+    def recalibrate(confirmed: list[tuple[str, str]]) -> dict[tuple[str, str], float] | None:
+        labels = confirmed_labels(tabs, blanks, confirmed)
+        if (labels == 1).sum() < min_positives or not (labels == 0).any():
+            return None
+        used = labels >= 0
+        model = fit(x[used], labels[used].astype(float), features, reg)
+        return dict(zip(keys, model.llr(x).tolist(), strict=True))
+
+    return recalibrate
+
+
 def loop_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: float) -> np.ndarray:
     """Labels from 2x2 loops with one seam left out.
 
@@ -283,8 +319,10 @@ class SelfCalibration:
     model: Model
     rounds: list[Round]
     converged: bool  # labels stopped changing within max_rounds
-    # Whether the final model is fitted on loop labels (else on clear pairs).
+    # Whether the final model is fitted on loop labels (else on clear pairs), and with which
+    # margin for the chained seams.
     loops: bool = False
+    loop_margin: float | None = None
 
 
 def _iterate(
@@ -327,7 +365,7 @@ def self_calibrate(
     reg: float = 1.0,
     margin: float = 1.0,
     max_rounds: int = 5,
-    loop_margin: float = 0.5,
+    loop_margins: tuple[float, ...] = (0.5, 0.0),
     min_loop_positives: int = 20,
     truth: np.ndarray | None = None,
 ) -> SelfCalibration:
@@ -336,15 +374,20 @@ def self_calibrate(
     1. Clear pairs (``pseudo_labels``) alternating with fitting until the labels no longer
        change. The first labels come from ``initial_llr``. ``margin`` is in LLR units (in the
        first round in units of the summed standardized scores, which are of similar size).
-    2. Starting from that model, loop labels (``loop_labels``, chained seams with
-       ``loop_margin``) alternating with fitting, if every round has at least
-       ``min_loop_positives`` positives; otherwise the model of step 1 is kept.
+    2. Starting from that model, loop labels (``loop_labels``) alternating with fitting, with
+       the first margin of ``loop_margins`` for the chained seams at which every round has at
+       least ``min_loop_positives`` positives; if none works, the model of step 1 is kept.
 
     Step 1 alone is too steep when many sides are ambiguous: only clear winners become
     positives, so true pairs look better than they are (150, geometry only with noise, 60 %
     top-1: weight -5.3 instead of -3.1 with ground truth). Loop labels are not selected on
     their own score and come close to the ground-truth fit (-2.1 to -3.4); on clean data they
     are slightly worse than step 1 (log-loss 0.382 vs 0.371, ground truth 0.365).
+    With margin 0 the loop labels are less precise (56-91 %), which makes the model flatter
+    than the ground-truth fit; that is the safe direction, and the assisted mode recalibrates
+    from confirmed seams (``recalibrator``). On 150 with noisy geometry at < 50 % top-1, margin
+    0.5 never finds enough loops; falling back to margin 0 instead of step 1 brought confident
+    suggestions from 97.8 % to 99.3 % right.
 
     Also tried: EM under "every side has exactly one partner" (soft labels from the softmax
     over each side's candidates). Fixes the bias on synthetic data but collapses to the
@@ -365,22 +408,26 @@ def self_calibrate(
     )
     if model is None:
         raise ValueError("no clear pairs to start the self-calibration")
-    looped, loop_rounds, loop_converged = _iterate(
-        model.llr(x),
-        x,
-        features,
-        reg,
-        max_rounds,
-        lambda llr: loop_labels(llr, tabs, blanks, loop_margin),
-        "loops",
-        truth,
-        min_loop_positives,
-    )
-    rounds += loop_rounds
-    if looped is not None:
-        model, converged = looped, loop_converged
+    start = model
+    loop_margin = None
+    for m in loop_margins:
+        looped, loop_rounds, loop_converged = _iterate(
+            start.llr(x),
+            x,
+            features,
+            reg,
+            max_rounds,
+            lambda llr, m=m: loop_labels(llr, tabs, blanks, m),
+            f"loops {m:g}",
+            truth,
+            min_loop_positives,
+        )
+        rounds += loop_rounds
+        if looped is not None:
+            model, converged, loop_margin = looped, loop_converged, m
+            break
     model.labels = "pseudo"
-    return SelfCalibration(model, rounds, converged, looped is not None)
+    return SelfCalibration(model, rounds, converged, loop_margin is not None, loop_margin)
 
 
 def rank1_posteriors(

@@ -114,3 +114,23 @@ def test_lookahead_prefers_the_piece_that_closes_a_loop() -> None:
     # With the true piece placed, the true piece of (1, 1) fits both its neighbours.
     assert lookahead[0].placement == true
     assert lookahead[0].confidence > 0.5
+
+
+def test_assist_recalibrates_without_changing_the_board() -> None:
+    frame, kinds, scores, truth = noisy_puzzle(4, 5, seed=6, sigma=2.0)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    before = dict(board.table.llr)
+    true_board = truth_board(frame, kinds, scores, truth)
+    seen = []
+
+    def recalibrate(confirmed):
+        seen.append(len(confirmed))
+        # Perfect knowledge: true pairs high, everything else low.
+        true = set(true_board.pairs())
+        return {k: (5.0 if k in true else -5.0) for k in board.table.llr}
+
+    a = solver.assist(board, true_board, solver.SolverParams(), 0.99, recalibrate, 5)
+    assert a.recalibrations == len(seen) >= 2
+    assert seen == sorted(seen)
+    assert board.table.llr == before
+    assert a.board.cells == true_board.cells

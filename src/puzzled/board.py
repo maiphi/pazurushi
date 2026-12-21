@@ -95,14 +95,23 @@ class PairTable:
     """Calibrated LLR of every pair of sides (tab key, blank key)."""
 
     def __init__(self, scores: list[PairScore], floor_margin: float = 1.0):
-        self.llr = {(s.tab, s.blank): s.llr for s in scores}
+        self.floor_margin = floor_margin
+        self.set_llr({(s.tab, s.blank): s.llr for s in scores})
+
+    def set_llr(self, llr: dict[tuple[str, str], float]) -> None:
+        """Replace all LLR (e.g. after recalibration); the floor follows."""
+        self.llr = dict(llr)
         lowest: dict[str, float] = defaultdict(lambda: math.inf)
-        for s in scores:
-            lowest[s.tab] = min(lowest[s.tab], s.llr)
-            lowest[s.blank] = min(lowest[s.blank], s.llr)
+        for (tab, blank), v in self.llr.items():
+            lowest[tab] = min(lowest[tab], v)
+            lowest[blank] = min(lowest[blank], v)
         self.lowest = dict(lowest)
         self.global_lowest = min(self.lowest.values(), default=0.0)
-        self.floor_margin = floor_margin
+
+    def copy(self) -> "PairTable":
+        out = PairTable([], self.floor_margin)
+        out.set_llr(self.llr)
+        return out
 
     def get(self, tab: str, blank: str) -> float:
         v = self.llr.get((tab, blank))
@@ -212,6 +221,20 @@ class Board:
             if other is not None:
                 total += self.seam_llr(placement, d, other)
         return total
+
+    def pairs(self) -> list[tuple[str, str]]:
+        """All tab/blank seams between occupied cells as (tab key, blank key)."""
+        out = []
+        for cell, p in self.cells.items():
+            for d in (RIGHT, BOTTOM):
+                q = self.cells.get(neighbour(cell, d))
+                if q is None:
+                    continue
+                ka, kb = f"{p.piece}/{p.side(d)}", f"{q.piece}/{q.side((d + 2) % 4)}"
+                if self.kinds[p.piece][p.side(d)] == sides_mod.BLANK:
+                    ka, kb = kb, ka
+                out.append((ka, kb))
+        return out
 
     def total_llr(self) -> float:
         """Sum over all occupied cells' side constraints and all seams between them."""

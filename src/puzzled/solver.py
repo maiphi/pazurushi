@@ -70,6 +70,8 @@ class SolverParams:
     # An empty neighbour of the cell enters the lookahead if, with the hypothesis placed, it has
     # at least this many occupied neighbours (2: it closes a corner, i.e. a 2x2 loop).
     loop_neighbours: int = 2
+    # Factor on the lookahead term.
+    lookahead_weight: float = 0.5
 
 
 class Candidates:
@@ -208,7 +210,9 @@ class Search:
         terms = []
         for h in refined:
             board.place(cell, h.placement)
-            term = sum(log_evidence(board, n, self.candidates) - base for n, base in loops)
+            term = self.params.lookahead_weight * sum(
+                log_evidence(board, n, self.candidates) - base for n, base in loops
+            )
             board.remove(cell)
             h.score = h.llr + term
             terms.append(term)
@@ -231,6 +235,11 @@ class Search:
             if best is None or key > best[0]:
                 best = (key, cell, hyps)
         return None if best is None else (best[1], best[2])
+
+    def reset(self) -> None:
+        """Drop all cached hypotheses (after the pair LLR changed)."""
+        self.candidates = Candidates(self.board)
+        self.cache.clear()
 
     def place(self, cell: Cell, placement: Placement) -> None:
         self.board.place(cell, placement)
@@ -316,17 +325,32 @@ class Assist:
     # Rejected suggestions with confidence >= threshold.
     confident_wrong: int
     confident: int
+    recalibrations: int = 0
+    # Number of placed pieces whenever a confident suggestion was rejected.
+    confident_wrong_at: list[int] = field(default_factory=list)
 
 
-def assist(board: Board, truth: Board, params: SolverParams, threshold: float = 0.99) -> Assist:
+def assist(
+    board: Board,
+    truth: Board,
+    params: SolverParams,
+    threshold: float = 0.99,
+    recalibrate=None,
+    recalibrate_every: int = 10,
+) -> Assist:
     """Assisted mode against a simulated user who tries every suggestion physically: a wrong
     suggestion does not fit and is rejected (the hypothesis is excluded), a right one is kept.
     The board therefore stays correct. If no hypothesis of the cell is right, the user places
     the right piece by hand.
 
+    ``recalibrate``: called with the confirmed seams (tab key, blank key) after every
+    ``recalibrate_every`` confirmations; returns new LLR for all pairs (or None to keep them).
+    Confirmed seams are true pairs and the other candidates of their sides wrong ones, so the
+    calibration can follow the puzzle as it is being built.
+
     The start is the truth's corner piece in the top left cell, in whichever turn of the whole
     puzzle the solver's grid allows (the solver could also suggest corners; that costs at most
-    a few rejections and is left out).
+    a few rejections and is left out). ``board`` is not changed.
     """
     turned = truth
     for _ in range(4):
@@ -334,12 +358,23 @@ def assist(board: Board, truth: Board, params: SolverParams, threshold: float = 
             break
         turned = turned.rotated()
     truth = turned
-    search = Search(board.empty_copy(), params)
+    work = board.empty_copy()
+    work.table = board.table.copy()
+    search = Search(work, params)
     search.place((0, 0), truth.cells[(0, 0)])
     conf, before = [], []
-    rejections = manual = confident_wrong = confident = 0
+    rejections = manual = confident_wrong = confident = recalibrations = 0
     pending = 0
+    since = 0
+    wrong_at: list[int] = []
     while len(search.board.cells) < len(truth.cells):
+        if recalibrate is not None and since >= recalibrate_every:
+            since = 0
+            llr = recalibrate(search.board.pairs())
+            if llr is not None:
+                search.board.table.set_llr(llr)
+                search.reset()
+                recalibrations += 1
         found = search.best()
         if found is None:
             # Nothing fits anywhere: the user fills the frontier cell with most neighbours.
@@ -347,6 +382,7 @@ def assist(board: Board, truth: Board, params: SolverParams, threshold: float = 
             search.place(cell, truth.cells[cell])
             manual += 1
             pending = 0
+            since += 1
             continue
         cell, hyps = found
         h = hyps[0]
@@ -357,11 +393,13 @@ def assist(board: Board, truth: Board, params: SolverParams, threshold: float = 
             conf.append(h.confidence)
             before.append(pending)
             pending = 0
+            since += 1
         else:
             rejections += 1
             pending += 1
             if h.confidence >= threshold:
                 confident_wrong += 1
+                wrong_at.append(len(search.board.cells))
             search.exclude(cell, h.placement)
     return Assist(
         board=search.board,
@@ -371,6 +409,8 @@ def assist(board: Board, truth: Board, params: SolverParams, threshold: float = 
         manual=manual,
         confident_wrong=confident_wrong,
         confident=confident,
+        recalibrations=recalibrations,
+        confident_wrong_at=wrong_at,
     )
 
 
