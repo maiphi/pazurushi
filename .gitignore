@@ -1,0 +1,13 @@
+# Scan data and derived artifacts (large, not versioned)
+/data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local Claude settings
+.claude/settings.local.json
