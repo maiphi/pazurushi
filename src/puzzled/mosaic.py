@@ -19,7 +19,7 @@ The mosaic has the orientation of tile 0; positions in it are what phase 3 repor
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -203,7 +203,12 @@ def _adjust(
     return unpack(result.x)
 
 
-def _composite(tiles: list[np.ndarray], transforms: list[np.ndarray]) -> tuple:
+def _composite(
+    tiles: list[np.ndarray], transforms: list[np.ndarray], params: MosaicParams
+) -> tuple:
+    """Every mosaic pixel is taken from the tile where it lies deepest inside that tile's puzzle
+    area, so that parts shown dark in one tile (pieces lifted off the glass at the scan border)
+    are taken from another tile that shows them. Outside all puzzle areas the deepest tile wins."""
     corners = []
     for tile, m in zip(tiles, transforms, strict=True):
         h, w = tile.shape[:2]
@@ -212,6 +217,7 @@ def _composite(tiles: list[np.ndarray], transforms: list[np.ndarray]) -> tuple:
     lo = np.floor(allc.min(axis=0))
     hi = np.ceil(allc.max(axis=0))
     size = (int(hi[0] - lo[0]), int(hi[1] - lo[1]))
+    unshrunk = replace(params, mask_erode_px=0)
     shifted = []
     image = np.zeros((size[1], size[0], 3), np.uint8)
     best = np.zeros((size[1], size[0]), np.float32)
@@ -223,7 +229,11 @@ def _composite(tiles: list[np.ndarray], transforms: list[np.ndarray]) -> tuple:
         inside = np.zeros((h + 2, w + 2), np.uint8)
         inside[1:-1, 1:-1] = 1
         dist = cv2.distanceTransform(inside, cv2.DIST_L2, 5)[1:-1, 1:-1]
-        wd = cv2.warpAffine(dist, m, size, flags=cv2.INTER_LINEAR)
+        mask = (foreground_mask(tile, unshrunk) > 0).astype(np.uint8)
+        depth = cv2.distanceTransform(mask * inside[1:-1, 1:-1], cv2.DIST_L2, 5)
+        # Tile distance only breaks ties outside the puzzle area (it is < 1 after scaling).
+        weight = depth + dist / (dist.max() + 1.0)
+        wd = cv2.warpAffine(weight, m, size, flags=cv2.INTER_LINEAR)
         wi = cv2.warpAffine(tile, m, size, flags=cv2.INTER_LINEAR)
         take = wd > best
         image[take] = wi[take]
@@ -253,7 +263,7 @@ def stitch(tiles: list[np.ndarray], params: MosaicParams | None = None) -> Mosai
         link.rms = float(np.sqrt(np.mean(np.sum(d**2, axis=1))))
         if link.rms > params.ransac_px / 2:
             warnings.append(f"tiles {link.i}-{link.j}: residual {link.rms:.2f} px after adjustment")
-    image, transforms = _composite(tiles, transforms)
+    image, transforms = _composite(tiles, transforms, params)
     return Mosaic(image=image, transforms=transforms, links=links, warnings=warnings)
 
 

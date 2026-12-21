@@ -1,7 +1,8 @@
 """Phase 3: ground truth from a scan of the assembled puzzle.
 
 Puzzles larger than the scanner are scanned in overlapping tiles, which are stitched into one
-mosaic first (see mosaic.py); everything below works on that mosaic.
+mosaic first (see mosaic.py); everything below works on that mosaic. Images scanned at another
+resolution than the pieces are resampled to the puzzle's dpi first (see load_image).
 
 Every piece is located in the assembled scan by template matching (same scale, so only position
 and rotation are unknown):
@@ -31,6 +32,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from puzzled import sides as sides_mod
+from puzzled.images import image_info
 from puzzled.puzzle import IMAGE_SUFFIXES, Puzzle
 from puzzled.segment import DEBUG_DIR, Piece
 from puzzled.sides import PieceSides
@@ -352,6 +354,28 @@ def default_images(puzzle: Puzzle) -> list[Path]:
     if not d.is_dir():
         return []
     return sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
+
+
+# Relative dpi difference below which an image is used unscaled (PNG stores pixels per metre).
+DPI_RTOL = 0.005
+
+
+def load_image(path: Path, dpi: float, image_dpi: float | None = None) -> tuple[np.ndarray, float]:
+    """Read an image of the assembled puzzle and resample it to the puzzle's dpi, so that template
+    matching works at the scale of the piece scans. The image's resolution is ``image_dpi`` if
+    given, else its embedded resolution; without either it is assumed to match. Returns the image
+    and the scale factor applied."""
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError(f"cannot read image {path}")
+    if image_dpi is None:
+        embedded = image_info(path).dpi
+        image_dpi = embedded[0] if embedded else dpi
+    scale = dpi / image_dpi
+    if abs(scale - 1.0) <= DPI_RTOL:
+        return img, 1.0
+    interpolation = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+    return cv2.resize(img, None, fx=scale, fy=scale, interpolation=interpolation), scale
 
 
 def save(

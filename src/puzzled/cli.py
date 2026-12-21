@@ -151,6 +151,8 @@ def cmd_sides(args: argparse.Namespace) -> int:
 
 
 def cmd_groundtruth(args: argparse.Namespace) -> int:
+    import numpy as np
+
     from puzzled import groundtruth, mosaic, segment, sides
 
     pz = puzzle.load(args.puzzle_dir)
@@ -158,12 +160,16 @@ def cmd_groundtruth(args: argparse.Namespace) -> int:
     if not images:
         print(f"error: no images in {pz.ground_truth_dir}", file=sys.stderr)
         return 1
-    tiles = [cv2_imread(p) for p in images]
     try:
+        loaded = [groundtruth.load_image(p, pz.dpi, args.image_dpi) for p in images]
+        tiles = [img for img, _ in loaded]
         stitched = mosaic.stitch(tiles)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    for path, (_, scale) in zip(images, loaded, strict=True):
+        if scale != 1.0:
+            print(f"scaled    {path.name} by {scale:.4f} to {pz.dpi:g} dpi")
     if len(tiles) > 1:
         h, w = stitched.image.shape[:2]
         print(f"mosaic    {len(tiles)} tiles -> {w} x {h} px")
@@ -179,7 +185,12 @@ def cmd_groundtruth(args: argparse.Namespace) -> int:
     all_sides = sides.load(pz)
     params = groundtruth.GroundTruthParams()
     solution = groundtruth.solve(pz, pieces, all_sides, assembled, params)
-    path = groundtruth.save(pz, solution, images, stitched.transforms)
+    # Saved transforms map pixels of the image files, i.e. include the resampling.
+    transforms = [
+        m @ np.diag([scale, scale, 1.0])
+        for m, (_, scale) in zip(stitched.transforms, loaded, strict=True)
+    ]
+    path = groundtruth.save(pz, solution, images, transforms)
 
     scores = [p.score for p in solution.poses.values()]
     worst = min(solution.poses.values(), key=lambda p: p.score)
@@ -398,15 +409,6 @@ def cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
-def cv2_imread(path: Path):
-    import cv2
-
-    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if img is None:
-        raise puzzle.PuzzleError(f"cannot read image {path}")
-    return img
-
-
 def cv2_imwrite(path: Path, img) -> None:
     import cv2
 
@@ -450,6 +452,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         help="scan of the assembled puzzle, repeat for overlapping tiles "
         "(default: all images directly in ground_truth/)",
+    )
+    p.add_argument(
+        "--image-dpi",
+        type=float,
+        help="resolution of the assembled scans, resampled to the puzzle's dpi "
+        "(default: from image metadata)",
     )
     p.add_argument("--debug", action="store_true", help="write ground_truth/debug/solution.png")
     p.set_defaults(func=cmd_groundtruth)
