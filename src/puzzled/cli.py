@@ -539,8 +539,9 @@ def cmd_solve(args: argparse.Namespace) -> int:
         others = ", ".join(f"{r} x {c}" for r, c in shapes[1:4])
         print(f"grid      {rows} x {cols} from {border_pieces} border pieces (other: {others})")
     b = board.Board.create(board.Frame(rows, cols), all_sides, scores)
+    params = solver.SolverParams(lookahead=args.method == "lookahead")
     start = time.perf_counter()
-    result = solver.solve_greedy(b)
+    result = solver.solve(b, params)
     elapsed = time.perf_counter() - start
     solver.save(pz, result, labels)
     conf = np.array([s.confidence for s in result.steps[1:]])
@@ -571,6 +572,24 @@ def cmd_solve(args: argparse.Namespace) -> int:
                 f"correct; others {int(ev.correct[~sure].sum())}/{int((~sure).sum())}"
             )
         print_calibration(ev.confidence, ev.correct, "truth", "confidence per placement")
+        if args.simulate_user:
+            start = time.perf_counter()
+            a = solver.assist(b, truth, params, args.threshold)
+            elapsed = time.perf_counter() - start
+            print(
+                f"assist    simulated user: {a.rejections} rejected suggestions, {a.manual} cells "
+                f"placed by hand, {a.confident_wrong}/{a.confident} confident suggestions wrong "
+                f"({elapsed:.1f} s)"
+            )
+            print_calibration(
+                a.confidence,
+                (a.rejected_before == 0).astype(float),
+                "assist",
+                "confidence -> right at first try",
+            )
+    elif args.simulate_user:
+        print("error: --simulate-user needs ground truth", file=sys.stderr)
+        return 1
     if args.debug:
         path = pz.work_dir / "debug" / "solution.png"
         pieces = segment.load(pz)
@@ -673,6 +692,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
         "--threshold", type=float, default=0.99, help="confidence of a 'confident' placement"
+    )
+    p.add_argument(
+        "--method", choices=("lookahead", "greedy"), default="lookahead", help="solver variant"
+    )
+    p.add_argument(
+        "--simulate-user",
+        action="store_true",
+        help="also run the assisted mode against a user simulated from the ground truth",
     )
     p.add_argument("--debug", action="store_true", help="write work/debug/solution.png")
     p.set_defaults(func=cmd_solve)

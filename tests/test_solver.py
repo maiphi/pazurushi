@@ -16,7 +16,7 @@ def truth_board(frame, kinds, scores, truth):
 def test_greedy_solves_clean_puzzle() -> None:
     frame, kinds, scores, truth = logical_puzzle(4, 5, seed=3)
     board = bd.Board(frame, kinds, bd.PairTable(scores))
-    result = solver.solve_greedy(board)
+    result = solver.solve(board)
     ev = solver.evaluate(result, truth_board(frame, kinds, scores, truth))
     assert ev.placed == 20 and not result.unfilled
     assert ev.true_seams == ev.seams == ev.truth_seams == 31
@@ -30,7 +30,7 @@ def test_noisy_scores_lower_confidence_and_are_evaluated() -> None:
     rng = np.random.default_rng(0)
     noisy = [PairScore(s.tab, s.blank, 0, 0, 0, 0, s.llr + rng.normal(0, 4.0)) for s in scores]
     board = bd.Board(frame, kinds, bd.PairTable(noisy))
-    result = solver.solve_greedy(board)
+    result = solver.solve(board)
     ev = solver.evaluate(result, truth_board(frame, kinds, noisy, truth))
     assert ev.placed == len(result.steps) == len(ev.confidence) + 1
     assert ev.true_seams <= ev.seams
@@ -44,7 +44,7 @@ def test_save_writes_every_placement(tmp_path) -> None:
     from puzzled.puzzle import Puzzle
 
     frame, kinds, scores, truth = logical_puzzle(3, 3, seed=5)
-    result = solver.solve_greedy(bd.Board(frame, kinds, bd.PairTable(scores)))
+    result = solver.solve(bd.Board(frame, kinds, bd.PairTable(scores)))
     pz = Puzzle(root=tmp_path, name="t", piece_count=9, dpi=100.0, scans=())
     solver.save(pz, result, "truth")
     import json
@@ -52,3 +52,65 @@ def test_save_writes_every_placement(tmp_path) -> None:
     doc = json.loads((tmp_path / "work" / solver.SOLUTION_FILE).read_text())
     assert len(doc["placements"]) == 9
     assert {tuple(p["cell"]) for p in doc["placements"]} == set(frame.cells())
+
+
+def noisy_puzzle(rows, cols, seed, sigma):
+    frame, kinds, scores, truth = logical_puzzle(
+        rows, cols, seed=seed, true_llr=2.0, wrong_llr=-2.0
+    )
+    rng = np.random.default_rng(seed)
+    noisy = [PairScore(s.tab, s.blank, 0, 0, 0, 0, s.llr + rng.normal(0, sigma)) for s in scores]
+    return frame, kinds, noisy, truth
+
+
+def test_assist_ends_with_the_true_layout() -> None:
+    frame, kinds, scores, truth = noisy_puzzle(4, 5, seed=6, sigma=2.0)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    true_board = truth_board(frame, kinds, scores, truth)
+    for params in (solver.SolverParams(), solver.SolverParams(lookahead=True)):
+        a = solver.assist(board, true_board, params)
+        assert a.board.cells == true_board.cells
+        assert len(a.confidence) == len(a.rejected_before) == 19
+        assert a.rejections == a.rejected_before.sum()
+
+
+def test_assist_without_noise_needs_no_rejections() -> None:
+    frame, kinds, scores, truth = logical_puzzle(4, 4, seed=7)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    a = solver.assist(
+        board, truth_board(frame, kinds, scores, truth), solver.SolverParams(lookahead=True)
+    )
+    assert a.rejections == 0 and a.manual == 0
+
+
+def loop_situation():
+    """A 4 x 4 puzzle with (0, 0) and (1, 0) placed and a wrong piece that fits the side
+    constraints of (0, 1) (the first seed that has one)."""
+    for seed in range(50):
+        frame, kinds, scores, truth = logical_puzzle(4, 4, seed=seed)
+        board = bd.Board(frame, kinds, bd.PairTable(scores))
+        board.place((0, 0), truth[0, 0])
+        board.place((1, 0), truth[1, 0])
+        for pid in board.free_pieces():
+            for r in range(4):
+                p = bd.Placement(pid, r)
+                if pid != truth[0, 1].piece and board.placement_llr((0, 1), p) > -np.inf:
+                    return board, truth, p
+    raise AssertionError("no seed with a competitor")
+
+
+def test_lookahead_prefers_the_piece_that_closes_a_loop() -> None:
+    board, truth, wrong = loop_situation()
+    true = truth[0, 1]
+    # The wrong piece gets a better seam to (0, 0) than the true one (5).
+    left = truth[0, 0]
+    a = f"{left.piece}/{left.side(bd.RIGHT)}"
+    b = f"{wrong.piece}/{wrong.side(bd.LEFT)}"
+    key = (a, b) if (a, b) in board.table.llr else (b, a)
+    board.table.llr[key] = 6.0
+    greedy = solver.Search(board, solver.SolverParams()).hypotheses((0, 1))
+    lookahead = solver.Search(board, solver.SolverParams(lookahead=True)).hypotheses((0, 1))
+    assert greedy[0].placement == wrong
+    # With the true piece placed, the true piece of (1, 1) fits both its neighbours.
+    assert lookahead[0].placement == true
+    assert lookahead[0].confidence > 0.5

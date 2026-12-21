@@ -1,6 +1,6 @@
 """Phase 7: solver.
 
-Greedy baseline: start with a corner piece in the top left cell, then repeatedly fill the
+Start with a corner piece in the top left cell, then repeatedly fill the
 frontier cell whose best hypothesis is most certain. A hypothesis is a free piece with a
 rotation on an empty cell, scored by ``Board.placement_llr`` (side constraints plus the LLR of
 the seams to all occupied neighbours). The confidence of a cell's best hypothesis is its
@@ -15,6 +15,9 @@ Without a reference image the solution is defined only up to turning the whole p
 180 degrees (90 for square grids): of the four corners only two can end up top left. The
 greedy run is therefore started from every corner piece and the run with the highest total
 LLR is kept.
+
+``assist`` runs the assisted mode against a simulated user (ground truth) and counts the
+suggestions the user had to reject.
 """
 
 import json
@@ -35,7 +38,8 @@ FORMAT_VERSION = 1
 @dataclass
 class Hypothesis:
     placement: Placement
-    llr: float
+    llr: float  # placement LLR (seams to occupied neighbours)
+    score: float = 0.0  # llr plus lookahead evidence
     confidence: float = 0.0
 
 
@@ -60,6 +64,12 @@ class Result:
 @dataclass(frozen=True)
 class SolverParams:
     alternatives: int = 3  # alternatives stored per step
+    lookahead: bool = False
+    # Hypotheses per cell (best by placement LLR) refined by the lookahead.
+    lookahead_top: int = 10
+    # An empty neighbour of the cell enters the lookahead if, with the hypothesis placed, it has
+    # at least this many occupied neighbours (2: it closes a corner, i.e. a 2x2 loop).
+    loop_neighbours: int = 2
 
 
 class Candidates:
@@ -83,76 +93,189 @@ def cell_class(board: Board, cell: Cell) -> int:
     return sum(d in board.frame.border for d in board.frame.outer_edges(cell))
 
 
-def hypotheses(board: Board, cell: Cell, candidates: Candidates) -> tuple[list[Hypothesis], float]:
-    """Scored hypotheses for an empty cell, best first, with confidences. Also returns the
-    softmax weight lumped onto pieces that are not stored candidates of any neighbour (as
-    log-weight)."""
+def enumerate_hypotheses(
+    board: Board, cell: Cell, candidates: Candidates
+) -> tuple[list[Hypothesis], float]:
+    """Valid hypotheses for an empty cell from the stored candidates of its occupied
+    neighbours (unsorted, without confidence), and the log-weight of all other free pieces of
+    the right class (one rotation each, at the floor LLR of every seam)."""
     explicit: set[str] = set()
     floor = 0.0
     for d in STEP:
         other = board.cells.get(neighbour(cell, d))
         if other is None:
             continue
-        side = other.side((d + 2) % 4)
-        key = f"{other.piece}/{side}"
+        key = f"{other.piece}/{other.side((d + 2) % 4)}"
         for partner in candidates.partners.get(key, []):
             pid = partner.split("/")[0]
             if pid not in board.where:
                 explicit.add(pid)
         floor += board.table.lowest.get(key, board.table.global_lowest) - board.table.floor_margin
-    need = cell_class(board, cell)
     out = []
     for pid in explicit:
         for r in range(4):
             p = Placement(pid, r)
             llr = board.placement_llr(cell, p)
             if llr > -math.inf:
-                out.append(Hypothesis(p, llr))
-    # Free pieces of the right class that are no candidate of any neighbour: one rotation each.
+                out.append(Hypothesis(p, llr, llr))
+    need = cell_class(board, cell)
     rest = sum(
         1
         for pid in board.free_pieces()
         if pid not in explicit and piece_class(board.kinds[pid]) == need
     )
     lump = math.log(rest) + floor if rest else -math.inf
-    if out:
-        llrs = np.array([h.llr for h in out])
-        top = max(llrs.max(), lump)
-        weights = np.exp(llrs - top)
-        total = weights.sum() + math.exp(lump - top)
-        for h, w in zip(out, weights, strict=True):
-            h.confidence = float(w / total)
-    out.sort(key=lambda h: -h.llr)
     return out, lump
 
 
-def greedy_from(board: Board, start: Placement, params: SolverParams) -> Result:
-    board = board.empty_copy()
-    candidates = Candidates(board)
-    board.place((0, 0), start)
-    steps = [Step((0, 0), start, 0.0, float("nan"), [])]
-    dead: set[Cell] = set()
-    while True:
-        best = None
-        for cell in board.frontier():
-            if cell in dead:
+def log_evidence(board: Board, cell: Cell, candidates: Candidates) -> float:
+    """log of the summed likelihood ratio of all free pieces on an empty cell: how well
+    *some* piece fits there."""
+    hyps, lump = enumerate_hypotheses(board, cell, candidates)
+    values = np.array([h.llr for h in hyps] + [lump])
+    top = values.max()
+    if top == -math.inf:
+        return -math.inf
+    return float(top + math.log(np.exp(values - top).sum()))
+
+
+def set_confidences(hyps: list[Hypothesis], lump: float) -> None:
+    """Softmax of the scores, with the lump of all other pieces in the denominator."""
+    if not hyps:
+        return
+    scores = np.array([h.score for h in hyps])
+    top = max(scores.max(), lump)
+    if top == -math.inf:
+        for h in hyps:
+            h.confidence = 0.0
+        return
+    weights = np.exp(scores - top)
+    total = weights.sum() + math.exp(lump - top)
+    for h, w in zip(hyps, weights, strict=True):
+        h.confidence = float(w / total)
+
+
+class Search:
+    """Hypotheses per frontier cell, cached until the neighbourhood changes, with excluded
+    placements (rejected by the user) and optional lookahead.
+
+    Lookahead: for the best ``lookahead_top`` hypotheses of a cell, every empty neighbour that
+    would then have ``loop_neighbours`` occupied neighbours contributes the log-evidence that
+    some free piece fits there with the hypothesis placed, relative to the evidence without
+    it. A true placement usually lets a true neighbour close the loop; a wrong one leaves only
+    pieces that fit worse. The remaining hypotheses and the lump get the median lookahead term
+    of the refined ones (mostly wrong hypotheses); the minimum made the best overconfident.
+    """
+
+    def __init__(
+        self,
+        board: Board,
+        params: SolverParams,
+        excluded: set[tuple[Cell, Placement]] | None = None,
+    ):
+        self.board = board
+        self.params = params
+        self.candidates = Candidates(board)
+        self.excluded = excluded if excluded is not None else set()
+        self.cache: dict[Cell, tuple[list[Hypothesis], float]] = {}
+
+    def hypotheses(self, cell: Cell) -> list[Hypothesis]:
+        """Hypotheses for an empty cell, best first, with confidences."""
+        if cell not in self.cache:
+            hyps, lump = enumerate_hypotheses(self.board, cell, self.candidates)
+            hyps = [h for h in hyps if (cell, h.placement) not in self.excluded]
+            if self.params.lookahead and hyps:
+                lump += self._lookahead(cell, hyps)
+            set_confidences(hyps, lump)
+            hyps.sort(key=lambda h: -h.score)
+            self.cache[cell] = (hyps, lump)
+        return self.cache[cell][0]
+
+    def _lookahead(self, cell: Cell, hyps: list[Hypothesis]) -> float:
+        board = self.board
+        hyps.sort(key=lambda h: -h.llr)
+        refined = hyps[: self.params.lookahead_top]
+        # Empty neighbours that close a loop with the cell, and their evidence without it.
+        loops = []
+        for d in STEP:
+            n = neighbour(cell, d)
+            if not board.frame.contains(n) or n in board.cells:
                 continue
-            hyps, _ = hypotheses(board, cell, candidates)
+            if board.occupied_neighbours(n) + 1 >= self.params.loop_neighbours:
+                loops.append((n, log_evidence(board, n, self.candidates)))
+        if not loops:
+            return 0.0
+        terms = []
+        for h in refined:
+            board.place(cell, h.placement)
+            term = sum(log_evidence(board, n, self.candidates) - base for n, base in loops)
+            board.remove(cell)
+            h.score = h.llr + term
+            terms.append(term)
+        # Hypotheses that make a loop cell unfillable are impossible (-inf); the others and the
+        # lump get the typical term of a refined hypothesis.
+        finite = [t for t in terms if t > -math.inf]
+        rest = float(np.median(finite)) if finite else 0.0
+        for h in hyps[len(refined) :]:
+            h.score = h.llr + rest
+        return rest
+
+    def best(self) -> tuple[Cell, list[Hypothesis]] | None:
+        """The frontier cell whose best hypothesis is most certain."""
+        best = None
+        for cell in self.board.frontier():
+            hyps = self.hypotheses(cell)
             if not hyps:
                 continue
-            key = (hyps[0].confidence, board.occupied_neighbours(cell), hyps[0].llr)
+            key = (hyps[0].confidence, self.board.occupied_neighbours(cell), hyps[0].score)
             if best is None or key > best[0]:
                 best = (key, cell, hyps)
-        if best is None:
-            break
-        _, cell, hyps = best
+        return None if best is None else (best[1], best[2])
+
+    def place(self, cell: Cell, placement: Placement) -> None:
+        self.board.place(cell, placement)
+        self._invalidate(cell, placement.piece)
+
+    def remove(self, cell: Cell) -> Placement:
+        placement = self.board.remove(cell)
+        self._invalidate(cell, None)
+        return placement
+
+    def exclude(self, cell: Cell, placement: Placement) -> None:
+        self.excluded.add((cell, placement))
+        self.cache.pop(cell, None)
+
+    def _invalidate(self, cell: Cell, piece: str | None) -> None:
+        # Seams change within distance 1, lookahead evidence within distance 2 (and through the
+        # set of free pieces everywhere, which is ignored except for the piece itself).
+        reach = 2 if self.params.lookahead else 1
+        for c in list(self.cache):
+            near = abs(c[0] - cell[0]) <= reach and abs(c[1] - cell[1]) <= reach
+            uses = piece is not None and any(
+                h.placement.piece == piece for h in self.cache[c][0][: self.params.lookahead_top]
+            )
+            if near or uses or piece is None:
+                del self.cache[c]
+
+
+def method_name(params: SolverParams) -> str:
+    return "lookahead" if params.lookahead else "greedy"
+
+
+def greedy_from(board: Board, start: Placement, params: SolverParams) -> Result:
+    search = Search(board.empty_copy(), params)
+    search.place((0, 0), start)
+    steps = [Step((0, 0), start, 0.0, float("nan"), [])]
+    while (found := search.best()) is not None:
+        cell, hyps = found
         h = hyps[0]
-        board.place(cell, h.placement)
+        search.place(cell, h.placement)
         steps.append(
             Step(cell, h.placement, h.llr, h.confidence, hyps[1 : 1 + params.alternatives])
         )
-    unfilled = [c for c in board.frame.cells() if c not in board.cells]
-    return Result(board, steps, "greedy", unfilled)
+    b = search.board
+    unfilled = [c for c in b.frame.cells() if c not in b.cells]
+    return Result(b, steps, method_name(params), unfilled)
 
 
 def corner_starts(board: Board) -> list[Placement]:
@@ -168,13 +291,87 @@ def corner_starts(board: Board) -> list[Placement]:
     return out
 
 
-def solve_greedy(board: Board, params: SolverParams | None = None) -> Result:
+def solve(board: Board, params: SolverParams | None = None) -> Result:
+    """Free run (no user) from every corner start; the run with the highest total LLR wins."""
     params = params or SolverParams()
     starts = corner_starts(board)
     if not starts:
         raise ValueError("no corner piece fits the top left cell")
     runs = [greedy_from(board, s, params) for s in starts]
     return max(runs, key=lambda r: (len(r.board.cells), r.board.total_llr()))
+
+
+# --- assisted mode with a simulated user ------------------------------------------------------
+
+
+@dataclass
+class Assist:
+    board: Board
+    # Per accepted suggestion: confidence and number of rejections before it.
+    confidence: np.ndarray
+    rejected_before: np.ndarray
+    rejections: int
+    # Cells the user had to fill without help (no correct suggestion among the hypotheses).
+    manual: int
+    # Rejected suggestions with confidence >= threshold.
+    confident_wrong: int
+    confident: int
+
+
+def assist(board: Board, truth: Board, params: SolverParams, threshold: float = 0.99) -> Assist:
+    """Assisted mode against a simulated user who tries every suggestion physically: a wrong
+    suggestion does not fit and is rejected (the hypothesis is excluded), a right one is kept.
+    The board therefore stays correct. If no hypothesis of the cell is right, the user places
+    the right piece by hand.
+
+    The start is the truth's corner piece in the top left cell, in whichever turn of the whole
+    puzzle the solver's grid allows (the solver could also suggest corners; that costs at most
+    a few rejections and is left out).
+    """
+    turned = truth
+    for _ in range(4):
+        if (turned.frame.rows, turned.frame.cols) == (board.frame.rows, board.frame.cols):
+            break
+        turned = turned.rotated()
+    truth = turned
+    search = Search(board.empty_copy(), params)
+    search.place((0, 0), truth.cells[(0, 0)])
+    conf, before = [], []
+    rejections = manual = confident_wrong = confident = 0
+    pending = 0
+    while len(search.board.cells) < len(truth.cells):
+        found = search.best()
+        if found is None:
+            # Nothing fits anywhere: the user fills the frontier cell with most neighbours.
+            cell = max(search.board.frontier(), key=search.board.occupied_neighbours)
+            search.place(cell, truth.cells[cell])
+            manual += 1
+            pending = 0
+            continue
+        cell, hyps = found
+        h = hyps[0]
+        if h.confidence >= threshold:
+            confident += 1
+        if h.placement == truth.cells.get(cell):
+            search.place(cell, h.placement)
+            conf.append(h.confidence)
+            before.append(pending)
+            pending = 0
+        else:
+            rejections += 1
+            pending += 1
+            if h.confidence >= threshold:
+                confident_wrong += 1
+            search.exclude(cell, h.placement)
+    return Assist(
+        board=search.board,
+        confidence=np.array(conf),
+        rejected_before=np.array(before),
+        rejections=rejections,
+        manual=manual,
+        confident_wrong=confident_wrong,
+        confident=confident,
+    )
 
 
 # --- evaluation ------------------------------------------------------------------------------
