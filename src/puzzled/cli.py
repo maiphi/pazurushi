@@ -1,0 +1,108 @@
+"""Command line interface: ``puzzled <command> <puzzle-dir>``."""
+
+import argparse
+import sys
+from pathlib import Path
+
+from puzzled import puzzle
+from puzzled.images import image_info
+
+REFERENCE_STEM = "reference"
+# Embedded dpi may be stored with rounding error (e.g. PNG stores pixels per metre).
+DPI_TOLERANCE = 0.5
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root: Path = args.puzzle_dir
+    if not root.is_dir():
+        print(f"error: {root} is not a directory", file=sys.stderr)
+        return 1
+    if (root / puzzle.PUZZLE_FILE).exists() and not args.force:
+        print(f"error: {root / puzzle.PUZZLE_FILE} exists (use --force)", file=sys.stderr)
+        return 1
+
+    images = sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in puzzle.IMAGE_SUFFIXES
+        and p.relative_to(root).parts[0] not in {"pieces", "ground_truth", "work"}
+    )
+    reference = next((p for p in images if p.stem == REFERENCE_STEM), None)
+    scans = [p for p in images if p != reference]
+    if not scans:
+        print(f"error: no scan images found in {root}", file=sys.stderr)
+        return 1
+
+    dpi = args.dpi
+    if dpi is None:
+        embedded = image_info(scans[0]).dpi
+        if embedded is None:
+            print("error: scans carry no resolution metadata, pass --dpi", file=sys.stderr)
+            return 1
+        dpi = round(embedded[0])
+
+    toml_path = puzzle.write_template(
+        root,
+        scans=[p.relative_to(root).as_posix() for p in scans],
+        reference=reference.relative_to(root).as_posix() if reference else None,
+        dpi=dpi,
+    )
+    print(f"wrote {toml_path}: {len(scans)} scan(s), dpi {dpi:g}; set piece_count before use")
+    return 0
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    pz = puzzle.load(args.puzzle_dir)
+    print(f"puzzle    {pz.name} ({pz.root})")
+    grid = f", grid {pz.rows} x {pz.cols}" if pz.rows else ""
+    print(f"pieces    {pz.piece_count}{grid}")
+    if pz.width_mm and pz.height_mm:
+        print(f"size      {pz.width_mm:g} x {pz.height_mm:g} mm")
+    print(f"dpi       {pz.dpi:g} ({pz.px_to_mm(1) * 1000:.1f} um/px)")
+
+    for scan in pz.scans:
+        info = image_info(scan.path)
+        w_mm, h_mm = pz.px_to_mm(info.width), pz.px_to_mm(info.height)
+        print(
+            f"scan      {scan.tray:<8} {info.width} x {info.height} px "
+            f"({w_mm:.0f} x {h_mm:.0f} mm) {info.mode}  {scan.path.name}"
+        )
+        if info.dpi and abs(info.dpi[0] - pz.dpi) > DPI_TOLERANCE:
+            print(f"warning   {scan.path.name}: embedded dpi {info.dpi[0]:.1f} != {pz.dpi:g}")
+    if pz.reference:
+        info = image_info(pz.reference)
+        print(f"reference {info.width} x {info.height} px {info.mode}  {pz.reference.name}")
+    else:
+        print("reference (none)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="puzzled", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("init", help="create puzzle.toml from the images in a directory")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument("--dpi", type=float, help="scan resolution (default: from image metadata)")
+    p.add_argument("--force", action="store_true", help="overwrite an existing puzzle.toml")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("info", help="validate a puzzle directory and show a summary")
+    p.add_argument("puzzle_dir", type=Path)
+    p.set_defaults(func=cmd_info)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except puzzle.PuzzleError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

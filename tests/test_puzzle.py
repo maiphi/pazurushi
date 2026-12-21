@@ -1,0 +1,130 @@
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from puzzled import puzzle
+from puzzled.cli import main
+
+
+def make_image(path: Path, size=(40, 30), dpi=100) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size).save(path, dpi=(dpi, dpi))
+    return path
+
+
+def write_toml(root: Path, body: str) -> None:
+    (root / puzzle.PUZZLE_FILE).write_text(body)
+
+
+BASE = """\
+name = "test"
+piece_count = 24
+dpi = 100
+scans = ["scans/*.png"]
+"""
+
+
+@pytest.fixture
+def puzzle_dir(tmp_path: Path) -> Path:
+    make_image(tmp_path / "scans" / "T001.png")
+    make_image(tmp_path / "scans" / "T002.png")
+    make_image(tmp_path / "reference.png")
+    return tmp_path
+
+
+def test_load_minimal(puzzle_dir: Path) -> None:
+    write_toml(puzzle_dir, BASE)
+    pz = puzzle.load(puzzle_dir)
+    assert pz.name == "test"
+    assert pz.piece_count == 24
+    assert [s.tray for s in pz.scans] == ["T001", "T002"]
+    assert pz.reference is None
+    assert pz.px_to_mm(100) == pytest.approx(25.4)
+
+
+def test_load_full(puzzle_dir: Path) -> None:
+    write_toml(
+        puzzle_dir,
+        BASE + 'reference = "reference.png"\nrows = 4\ncols = 6\nwidth_mm = 240\nheight_mm = 160\n',
+    )
+    pz = puzzle.load(puzzle_dir)
+    assert pz.reference == puzzle_dir.resolve() / "reference.png"
+    assert (pz.rows, pz.cols, pz.width_mm) == (4, 6, 240.0)
+
+
+def test_reference_excluded_from_scans(puzzle_dir: Path) -> None:
+    write_toml(
+        puzzle_dir,
+        BASE.replace('"scans/*.png"', '"*.png", "scans/*.png"') + 'reference = "reference.png"\n',
+    )
+    assert [s.tray for s in puzzle.load(puzzle_dir).scans] == ["T001", "T002"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ("rows = 4\ncols = 5\n", "does not match piece_count"),
+        ("rows = 4\n", "must be given together"),
+        ('reference = "missing.png"\n', "not found"),
+    ],
+)
+def test_load_invalid(puzzle_dir: Path, extra: str, message: str) -> None:
+    write_toml(puzzle_dir, BASE + extra)
+    with pytest.raises(puzzle.PuzzleError, match=message):
+        puzzle.load(puzzle_dir)
+
+
+def test_load_wrong_type(puzzle_dir: Path) -> None:
+    write_toml(puzzle_dir, BASE.replace("piece_count = 24", 'piece_count = "24"'))
+    with pytest.raises(puzzle.PuzzleError, match="wrong type"):
+        puzzle.load(puzzle_dir)
+
+
+def test_pattern_without_match(puzzle_dir: Path) -> None:
+    write_toml(puzzle_dir, BASE.replace("scans/*.png", "nothing/*.png"))
+    with pytest.raises(puzzle.PuzzleError, match="matches no image"):
+        puzzle.load(puzzle_dir)
+
+
+def test_duplicate_tray(puzzle_dir: Path) -> None:
+    make_image(puzzle_dir / "more" / "T001.png")
+    write_toml(puzzle_dir, BASE.replace('"scans/*.png"', '"scans/*.png", "more/*.png"'))
+    with pytest.raises(puzzle.PuzzleError, match="duplicate tray id 'T001'"):
+        puzzle.load(puzzle_dir)
+
+
+def test_missing_toml(tmp_path: Path) -> None:
+    with pytest.raises(puzzle.PuzzleError, match="puzzled init"):
+        puzzle.load(tmp_path)
+
+
+def test_init_then_load(puzzle_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["init", str(puzzle_dir)]) == 0
+    text = (puzzle_dir / puzzle.PUZZLE_FILE).read_text()
+    assert 'reference = "reference.png"' in text
+    assert "dpi = 100" in text
+
+    # The template leaves piece_count at 0 on purpose: it must be set by hand.
+    with pytest.raises(puzzle.PuzzleError, match="piece_count"):
+        puzzle.load(puzzle_dir)
+    (puzzle_dir / puzzle.PUZZLE_FILE).write_text(
+        text.replace("piece_count = 0", "piece_count = 24")
+    )
+    pz = puzzle.load(puzzle_dir)
+    assert [s.tray for s in pz.scans] == ["T001", "T002"]
+
+    assert main(["info", str(puzzle_dir)]) == 0
+    assert "warning" not in capsys.readouterr().out
+
+
+def test_init_refuses_overwrite(puzzle_dir: Path) -> None:
+    write_toml(puzzle_dir, BASE)
+    assert main(["init", str(puzzle_dir)]) == 1
+    assert main(["init", "--force", str(puzzle_dir)]) == 0
+
+
+def test_info_warns_on_dpi_mismatch(puzzle_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    write_toml(puzzle_dir, BASE.replace("dpi = 100", "dpi = 400"))
+    assert main(["info", str(puzzle_dir)]) == 0
+    assert "embedded dpi 100.0 != 400" in capsys.readouterr().out

@@ -1,0 +1,186 @@
+"""Puzzle directory layout and metadata (``puzzle.toml``).
+
+A puzzle directory contains the scans, the reference image and everything derived from them::
+
+    <puzzle>/
+      puzzle.toml     # metadata, see Puzzle
+      <scans>         # one image per tray, located via glob patterns in puzzle.toml
+      <reference>     # scanned box image
+      pieces/         # segmentation results
+      ground_truth/   # solved-puzzle scans and piece-to-cell assignment
+      work/           # matching results, solver state
+
+Each scan corresponds to one physical tray; the tray id is the scan's file stem.
+"""
+
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+PUZZLE_FILE = "puzzle.toml"
+IMAGE_SUFFIXES = frozenset({".png", ".tif", ".tiff"})
+MM_PER_INCH = 25.4
+
+
+class PuzzleError(Exception):
+    """Invalid or inconsistent puzzle directory."""
+
+
+@dataclass(frozen=True)
+class Scan:
+    tray: str
+    path: Path
+
+
+@dataclass(frozen=True)
+class Puzzle:
+    root: Path
+    name: str
+    piece_count: int
+    dpi: float
+    scans: tuple[Scan, ...]
+    reference: Path | None = None
+    rows: int | None = None
+    cols: int | None = None
+    width_mm: float | None = None
+    height_mm: float | None = None
+
+    @property
+    def pieces_dir(self) -> Path:
+        return self.root / "pieces"
+
+    @property
+    def ground_truth_dir(self) -> Path:
+        return self.root / "ground_truth"
+
+    @property
+    def work_dir(self) -> Path:
+        return self.root / "work"
+
+    def px_to_mm(self, px: float) -> float:
+        return px * MM_PER_INCH / self.dpi
+
+
+def load(root: Path) -> Puzzle:
+    """Load and validate ``puzzle.toml`` in ``root``."""
+    root = root.resolve()
+    toml_path = root / PUZZLE_FILE
+    try:
+        with toml_path.open("rb") as f:
+            data = tomllib.load(f)
+    except FileNotFoundError:
+        raise PuzzleError(f"{toml_path} not found (create it with 'puzzled init')") from None
+    except tomllib.TOMLDecodeError as e:
+        raise PuzzleError(f"{toml_path}: {e}") from None
+
+    def get(key: str, kind: type | tuple[type, ...], required: bool = True):
+        value = data.get(key)
+        if value is None:
+            if required:
+                raise PuzzleError(f"{toml_path}: missing key '{key}'")
+            return None
+        # bool is a subclass of int; reject it explicitly for numeric keys.
+        if not isinstance(value, kind) or isinstance(value, bool):
+            raise PuzzleError(f"{toml_path}: '{key}' has wrong type {type(value).__name__}")
+        return value
+
+    name = get("name", str)
+    piece_count = get("piece_count", int)
+    dpi = float(get("dpi", (int, float)))
+    rows = get("rows", int, required=False)
+    cols = get("cols", int, required=False)
+    width_mm = get("width_mm", (int, float), required=False)
+    height_mm = get("height_mm", (int, float), required=False)
+    reference_rel = get("reference", str, required=False)
+    scan_patterns = get("scans", list)
+
+    if piece_count <= 0:
+        raise PuzzleError(f"{toml_path}: 'piece_count' must be positive")
+    if dpi <= 0:
+        raise PuzzleError(f"{toml_path}: 'dpi' must be positive")
+    if (rows is None) != (cols is None):
+        raise PuzzleError(f"{toml_path}: 'rows' and 'cols' must be given together")
+    if rows is not None and rows * cols != piece_count:
+        raise PuzzleError(
+            f"{toml_path}: rows * cols = {rows * cols} does not match piece_count {piece_count}"
+        )
+
+    reference = None
+    if reference_rel is not None:
+        reference = root / reference_rel
+        if not reference.is_file():
+            raise PuzzleError(f"{toml_path}: reference image {reference} not found")
+
+    scans = _resolve_scans(root, scan_patterns, toml_path, exclude=reference)
+
+    return Puzzle(
+        root=root,
+        name=name,
+        piece_count=piece_count,
+        dpi=dpi,
+        scans=scans,
+        reference=reference,
+        rows=rows,
+        cols=cols,
+        width_mm=None if width_mm is None else float(width_mm),
+        height_mm=None if height_mm is None else float(height_mm),
+    )
+
+
+def _resolve_scans(
+    root: Path, patterns: list, toml_path: Path, exclude: Path | None
+) -> tuple[Scan, ...]:
+    if not patterns or not all(isinstance(p, str) for p in patterns):
+        raise PuzzleError(f"{toml_path}: 'scans' must be a non-empty list of glob patterns")
+
+    paths: list[Path] = []
+    for pattern in patterns:
+        matches = sorted(
+            p for p in root.glob(pattern) if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+        )
+        if not matches:
+            raise PuzzleError(f"{toml_path}: scan pattern '{pattern}' matches no image")
+        paths.extend(p for p in matches if p not in paths and p != exclude)
+
+    scans = tuple(Scan(tray=p.stem, path=p) for p in paths)
+    seen: dict[str, Path] = {}
+    for scan in scans:
+        if scan.tray in seen:
+            raise PuzzleError(
+                f"{toml_path}: duplicate tray id '{scan.tray}' ({seen[scan.tray]}, {scan.path})"
+            )
+        seen[scan.tray] = scan.path
+    return scans
+
+
+def write_template(
+    root: Path,
+    scans: list[str],
+    reference: str | None,
+    dpi: float,
+    name: str | None = None,
+) -> Path:
+    """Write an initial ``puzzle.toml``; unknown values are left as commented placeholders."""
+    toml_path = root / PUZZLE_FILE
+    scan_list = ", ".join(f'"{s}"' for s in scans)
+    ref_line = f'reference = "{reference}"' if reference else '# reference = "reference.png"'
+    dpi_text = f"{dpi:g}"
+    text = f"""\
+name = "{name or root.name}"
+piece_count = 0  # TODO: set
+
+# Scan resolution; must match the actual scanner setting.
+dpi = {dpi_text}
+
+# Glob patterns relative to this directory; tray id = file stem.
+scans = [{scan_list}]
+{ref_line}
+
+# Optional: grid layout and finished size of the puzzle.
+# rows = 0
+# cols = 0
+# width_mm = 0.0
+# height_mm = 0.0
+"""
+    toml_path.write_text(text)
+    return toml_path

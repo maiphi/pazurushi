@@ -1,0 +1,31 @@
+[project]
+name = "puzzled"
+version = "0.1.0"
+description = "Computer-assisted assembly of large jigsaw puzzles from flatbed scans"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "pillow>=13.0.0",
+]
+
+[project.scripts]
+puzzled = "puzzled.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.14,<0.15"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
