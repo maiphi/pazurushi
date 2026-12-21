@@ -83,3 +83,37 @@ def test_tiled_ground_truth_matches_single_image(tmp_path: Path) -> None:
     assert tiled.warnings == []
     assert tiled.pairs == single.pairs
     assert tiled.cells == single.cells
+
+
+def test_mosaic_prefers_tile_showing_the_puzzle(tmp_path: Path) -> None:
+    # Pieces lifted off the glass at a scan border appear black, connected to the background.
+    # The mosaic must take that area from the other tile even where it lies deeper in this one.
+    synth.puzzle_dir(tmp_path)
+    assembled = cv2.imread(str(tmp_path / "ground_truth" / "assembled.png"))
+    h, w = assembled.shape[:2]
+    t0, _ = make_tile(assembled, 0, int(0.62 * w), 0.0, (40, 40), 1)
+    t1, _ = make_tile(assembled, int(0.38 * w), w, 0.0, (40, 40), 2)
+    x0, x1, depth = int(0.42 * w), int(0.5 * w), 80
+    t0[: 40 + depth, 40 + x0 : 40 + x1] = 3
+    stitched = mosaic.stitch([t0, t1])
+    back = cv2.warpAffine(
+        stitched.image, cv2.invertAffineTransform(stitched.transforms[0]), t0.shape[1::-1]
+    )
+    region = (slice(40, 40 + depth), slice(40 + x0 + 4, 40 + x1 - 4))
+    diff = np.abs(back[region].astype(float) - assembled[0:depth, x0 + 4 : x1 - 4])
+    assert diff.mean() < 5
+
+
+def test_load_image_resamples_to_puzzle_dpi(tmp_path: Path) -> None:
+    from PIL import Image
+
+    img = np.round(synth.motif((100, 160), seed=3)).astype(np.uint8)
+    path = tmp_path / "tile.png"
+    Image.fromarray(img).save(path, dpi=(100, 100))
+    loaded, scale = groundtruth.load_image(path, 150.0)
+    assert scale == pytest.approx(1.5)
+    assert loaded.shape[:2] == (150, 240)
+    same, scale = groundtruth.load_image(path, 100.0)
+    assert scale == 1.0 and same.shape[:2] == (100, 160)
+    _, scale = groundtruth.load_image(path, 150.0, image_dpi=75.0)
+    assert scale == pytest.approx(2.0)

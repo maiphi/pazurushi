@@ -370,7 +370,8 @@ def load_image(path: Path, dpi: float, image_dpi: float | None = None) -> tuple[
         raise ValueError(f"cannot read image {path}")
     if image_dpi is None:
         embedded = image_info(path).dpi
-        image_dpi = embedded[0] if embedded else dpi
+        # PNG stores pixels per metre, so 100 dpi reads back as 99.9998.
+        image_dpi = round(embedded[0], 1) if embedded else dpi
     scale = dpi / image_dpi
     if abs(scale - 1.0) <= DPI_RTOL:
         return img, 1.0
