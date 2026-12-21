@@ -402,8 +402,8 @@ def cmd_score(args: argparse.Namespace) -> int:
             print(
                 f"pseudo    round {n}: {r.positives} positives, {r.negatives} negatives{precision}"
             )
-        state = "converged" if result.converged else "NOT converged"
-        print(f"em        {result.em_iterations} iterations, {state}")
+        if not result.converged:
+            print("warning   pseudo-labels still changing after the last round")
         calibrate.save_model(model_path, model)
         print(f"model     self-calibrated -> {model_path}")
     weights = ", ".join(f"{f} {w:.2f}" for f, w in zip(model.features, model.weights, strict=True))

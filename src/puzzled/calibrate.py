@@ -19,7 +19,7 @@ statistics, which are stored with the model.
 Without ground truth the model is fitted on pseudo-labels (self-calibration, see
 ``self_calibrate``): every side has exactly one partner, so a pair that is the clear best for
 both of its sides is taken as true and all other candidates of those two sides as wrong. On
-3x24_1 and 150 this reproduces the ground-truth model (labels 100 % precise, weights within 0.1).
+3x24_1 and 150 this reproduces the ground-truth model (labels 100 % precise, weights within 0.3).
 """
 
 import json
@@ -223,27 +223,11 @@ def pseudo_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: f
     return labels
 
 
-def candidate_posteriors(llr: np.ndarray, tabs: list[str], blanks: list[str]) -> np.ndarray:
-    """Probability of each pair being true, given that every side has exactly one partner among
-    its candidates: mean of the softmax over the tab's candidates and over the blank's."""
-    q = np.zeros(len(llr))
-    for keys in (tabs, blanks):
-        by_side: dict[str, list[int]] = defaultdict(list)
-        for k, key in enumerate(keys):
-            by_side[key].append(k)
-        for ks in by_side.values():
-            e = np.exp(llr[ks] - llr[ks].max())
-            q[ks] += 0.5 * e / e.sum()
-    return q
-
-
 @dataclass
 class SelfCalibration:
     model: Model
-    # Pseudo-label rounds used as the starting point.
     rounds: list[Round]
-    em_iterations: int
-    converged: bool
+    converged: bool  # labels stopped changing within max_rounds
 
 
 def self_calibrate(
@@ -254,30 +238,31 @@ def self_calibrate(
     reg: float = 1.0,
     margin: float = 1.0,
     max_rounds: int = 5,
-    max_em_iterations: int = 200,
-    tolerance: float = 1e-4,
     truth: np.ndarray | None = None,
 ) -> SelfCalibration:
-    """Fit a model without ground truth.
+    """Fit a model without ground truth: pseudo-labels (``pseudo_labels``) alternating with
+    fitting until the labels no longer change. The first labels come from ``initial_llr``.
+    ``margin`` is in LLR units (in the first round in units of the summed standardized scores,
+    which are of similar size). ``truth`` (1 for true pairs) only serves to report the
+    precision of the pseudo-labels.
 
-    1. Pseudo-labels (``pseudo_labels``), alternating with fitting until the labels no longer
-       change. The first labels come from ``initial_llr``. ``margin`` is in LLR units (in the
-       first round in units of the summed standardized scores, which are of similar size).
-    2. EM under "every side has exactly one partner": soft labels from
-       ``candidate_posteriors``, refit with them, until the LLR change less than ``tolerance``.
-
-    Step 1 alone is overconfident when many sides are ambiguous: only clear winners become
-    positives, so true pairs look better than they are (synthetic data with 60 % top-1:
-    predicted 95 %, actual 66 % for confident sides). EM removes this selection bias; on the
-    real puzzles, where nearly all pairs are clear, it changes the weights by < 10 %.
-    ``truth`` (1 for true pairs) only serves to report the precision of the pseudo-labels.
+    Known limit: only clear winners become positives, so when many sides are ambiguous true
+    pairs look better than they are and the model is too steep (synthetic data with 60 % top-1:
+    95 % predicted, 66 % actual for confident sides). Refining with EM under "every side has
+    exactly one partner" (soft labels from the softmax over each side's candidates) fixes this
+    on synthetic data but is unstable on real ones: the linear logit is underconfident there,
+    its posteriors as soft labels give a flatter model, and EM collapses to the uninformative
+    model, even when started from the ground-truth fit.
     """
     llr = initial_llr(x)
     labels = None
     rounds = []
+    model = None
+    converged = False
     for _ in range(max_rounds):
         new = pseudo_labels(llr, tabs, blanks, margin)
         if labels is not None and np.array_equal(new, labels):
+            converged = True
             break
         labels = new
         used = labels >= 0
@@ -285,20 +270,9 @@ def self_calibrate(
         precision = float(truth[labels == 1].mean()) if truth is not None else float("nan")
         rounds.append(Round(model.positives, model.negatives, precision))
         llr = model.llr(x)
-
-    converged = False
-    iterations = 0
-    while iterations < max_em_iterations:
-        iterations += 1
-        model = fit(x, candidate_posteriors(llr, tabs, blanks), features, reg)
-        new_llr = model.llr(x)
-        change = np.abs(new_llr - llr).max()
-        llr = new_llr
-        if change < tolerance:
-            converged = True
-            break
+    assert model is not None
     model.labels = "pseudo"
-    return SelfCalibration(model, rounds, iterations, converged)
+    return SelfCalibration(model, rounds, converged)
 
 
 def rank1_posteriors(
