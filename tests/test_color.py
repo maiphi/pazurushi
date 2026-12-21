@@ -53,7 +53,7 @@ def strip(lab: np.ndarray, piece: str, points: np.ndarray) -> color.SideStrip:
 
 def test_gradient_continuing_across_the_seam_is_compatible() -> None:
     # Lab colour depends linearly on the signed distance s across the seam (s > 0 in the blank's
-    # piece). Strips at depths 3 and 6 px: tab at s = -3, -6, blank at s = +3, +6.
+    # piece). Strips at depths d0, d1 (px at 100 dpi): tab at s = -d0, -d1, blank at +d0, +d1.
     rng = np.random.default_rng(0)
     n = 100
     x = np.linspace(-40, 40, n)
@@ -64,12 +64,13 @@ def test_gradient_continuing_across_the_seam_is_compatible() -> None:
     def lab(s):
         return base + s * slope + rng.normal(0, 0.3, (n, 3))
 
-    tab = strip(np.stack([lab(-3), lab(-6)]).astype(np.float32), "A", points)
+    params = color.ColorParams()
+    d0, d1 = (d * 100 / 25.4 for d in params.depths_mm)
+    tab = strip(np.stack([lab(-d0), lab(-d1)]).astype(np.float32), "A", points)
     # The blank's frame is the tab's negated (and traversed backwards).
     blank_points = -points[::-1]
-    blank = strip(np.stack([lab(3), lab(6)])[:, ::-1].astype(np.float32), "B", blank_points)
+    blank = strip(np.stack([lab(d0), lab(d1)])[:, ::-1].astype(np.float32), "B", blank_points)
     m = geometry.Match("A/0", "B/0", 0, 0, 0, 0, 0, angle_deg=0.0, shift=(0.0, 0.0))
-    params = color.ColorParams()
 
     good = color.compare(tab, blank, m, params)
     shifted = strip(blank.lab + np.float32([8, 0, 0]), "B", blank_points)

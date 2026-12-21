@@ -389,6 +389,13 @@ def cmd_score(args: argparse.Namespace) -> int:
     if not has_truth:
         return 0
 
+    if args.model:
+        # The given model was fitted elsewhere: its scores need no cross-validation.
+        print(f"truth     {len(truth)} pairs; given model:")
+        ev = geometry.evaluate(sorted(scores, key=lambda s: s.score), truth)
+        print_evaluation(ev, "model", negate=True)
+        print_misranked(ev, "model")
+
     # Out-of-fold scores (one fold per tab side), so that the evaluation is not optimistic.
     print(f"truth     {len(truth)} pairs; cross-validated (leave one tab side out):")
     groups = np.array([s.tab for s in scores])

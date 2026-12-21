@@ -60,6 +60,9 @@ class Puzzle:
     def px_to_mm(self, px: float) -> float:
         return px * MM_PER_INCH / self.dpi
 
+    def mm_to_px(self, mm: float) -> float:
+        return mm * self.dpi / MM_PER_INCH
+
 
 def load(root: Path) -> Puzzle:
     """Load and validate ``puzzle.toml`` in ``root``."""

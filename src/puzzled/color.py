@@ -1,8 +1,10 @@
 """Phase 5: colour compatibility of side pairs.
 
 For every non-flat side, colour strips are sampled along the contour at several depths inside
-the piece (CIE Lab, bilinear). The cut edge leaves a light/grey fringe of 1-2.5 px (at 100 dpi)
-that does not belong to the motif, so the shallowest strip lies just beyond it.
+the piece (CIE Lab, bilinear). The cut edge leaves a light/grey fringe that does not belong to
+the motif (about 0.6 mm, wider on thicker cardboard and on edges facing across the scan
+direction), so the shallowest strip lies just beyond it. Depths are physical (mm) and converted
+with the puzzle's dpi.
 
 Two sides are compared in the pose found by geometric matching (phase 4): the blank's samples
 are mapped into the tab's side frame with the ICP transform, and every tab sample is paired with
@@ -38,9 +40,10 @@ FEATURES = ("diff", "mgc")
 
 @dataclass(frozen=True)
 class ColorParams:
-    # Strip depths inside the contour (px): the first lies just beyond the cut-edge fringe, the
-    # second gives the gradient. Scale with the fringe width (in px) when the dpi changes.
-    depths_px: tuple[float, float] = (3.0, 6.0)
+    # Strip depths inside the contour (mm): the first lies just beyond the cut-edge fringe, the
+    # second gives the gradient. Chosen on 3x24_1 (100 dpi) and 150 (150 dpi): 0.5-0.85 mm for
+    # the first and 1.2-1.5 mm for the second are equally good; 0.5 mm at 150 dpi is too shallow.
+    depths_mm: tuple[float, float] = (0.7, 1.3)
     # Sample spacing along the contour (px).
     step_px: float = 1.0
     # Samples closer than this to a corner (along the side) are dropped: their strips run into
@@ -97,6 +100,7 @@ def sample_side(
     ps: PieceSides,
     index: int,
     params: ColorParams,
+    depths_px: tuple[float, ...],
 ) -> SideStrip:
     side = ps.sides[index]
     a, b = ps.corners[index], ps.corners[(index + 1) % 4]
@@ -109,8 +113,8 @@ def sample_side(
     pts, inward, frame = pts[keep], inward[keep], frame[keep]
     frame[:, 0] -= side.length / 2
 
-    strips = np.full((len(params.depths_px), len(pts), 3), np.nan, np.float32)
-    for k, depth in enumerate(params.depths_px):
+    strips = np.full((len(depths_px), len(pts), 3), np.nan, np.float32)
+    for k, depth in enumerate(depths_px):
         q = (pts + depth * inward).astype(np.float32)
         values = cv2.remap(
             lab, q[:, 0].copy(), q[:, 1].copy(), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
@@ -125,6 +129,7 @@ def side_strips(
     puzzle: Puzzle, pieces: list[Piece], all_sides: list[PieceSides], params: ColorParams
 ) -> dict[str, SideStrip]:
     piece_by_id = {p.id: p for p in pieces}
+    depths_px = tuple(puzzle.mm_to_px(d) for d in params.depths_mm)
     out = {}
     for ps in all_sides:
         piece = piece_by_id[ps.id]
@@ -133,7 +138,7 @@ def side_strips(
         tree = cKDTree(dense)
         for i, side in enumerate(ps.sides):
             if side.kind != sides_mod.FLAT:
-                strip = sample_side(lab, piece.contour, tree, ps, i, params)
+                strip = sample_side(lab, piece.contour, tree, ps, i, params, depths_px)
                 out[strip.key] = strip
     return out
 
@@ -177,7 +182,8 @@ def compare(
     if ok.sum() < 10:
         return None
     t0, t1, b0, b1 = t0[ok], t1[ok], b0[ok], b1[ok]
-    d0, d1 = params.depths_px[0], params.depths_px[1]
+    # Only the ratio of the depths matters, so the units do not.
+    d0, d1 = params.depths_mm
 
     diff = float(np.median(np.linalg.norm(t0 - b0, axis=1)))
 
