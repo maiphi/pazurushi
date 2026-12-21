@@ -150,6 +150,54 @@ def cmd_sides(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_groundtruth(args: argparse.Namespace) -> int:
+    from puzzled import groundtruth, segment, sides
+
+    pz = puzzle.load(args.puzzle_dir)
+    image = args.image or pz.ground_truth_dir / groundtruth.DEFAULT_IMAGE
+    assembled = cv2_imread(image)
+    pieces = segment.load(pz)
+    all_sides = sides.load(pz)
+    params = groundtruth.GroundTruthParams()
+    solution = groundtruth.solve(pz, pieces, all_sides, assembled, params)
+    path = groundtruth.save(pz, solution, image.resolve())
+
+    scores = [p.score for p in solution.poses.values()]
+    worst = min(solution.poses.values(), key=lambda p: p.score)
+    print(
+        f"located   {len(solution.poses)} pieces, score {min(scores):.3f}-{max(scores):.3f} "
+        f"(worst {worst.id})"
+    )
+    if pz.rows:
+        expected = pz.rows * (pz.cols - 1) + pz.cols * (pz.rows - 1)
+        print(f"pairs     {len(solution.pairs)} (expected {expected})")
+    else:
+        print(f"pairs     {len(solution.pairs)}")
+    seams = groundtruth.seam_residuals(pieces, all_sides, solution)
+    if seams:
+        values = sorted(seams.values())
+        print(f"seam rms  median {values[len(values) // 2]:.2f} px, max {values[-1]:.2f} px")
+    if solution.cells:
+        rows = 1 + max(r for r, _ in solution.cells.values())
+        cols = 1 + max(c for _, c in solution.cells.values())
+        print(f"grid      {rows} x {cols}")
+    for warning in solution.warnings:
+        print(f"warning   {warning}")
+    if args.debug:
+        print(f"debug     {groundtruth.write_debug(pz, pieces, all_sides, solution, assembled)}")
+    print(f"saved     {path}")
+    return 0
+
+
+def cv2_imread(path: Path):
+    import cv2
+
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise puzzle.PuzzleError(f"cannot read image {path}")
+    return img
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="puzzled", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -176,6 +224,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument("--debug", action="store_true", help="write pieces/debug/sides.png")
     p.set_defaults(func=cmd_sides)
+
+    p = sub.add_parser("groundtruth", help="locate pieces in the assembled puzzle (phase 3)")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument(
+        "--image", type=Path, help="assembled scan (default: ground_truth/assembled.png)"
+    )
+    p.add_argument("--debug", action="store_true", help="write ground_truth/debug/solution.png")
+    p.set_defaults(func=cmd_groundtruth)
 
     return parser
 

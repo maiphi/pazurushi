@@ -89,3 +89,45 @@ def render(outlines: list[np.ndarray], shape=(500, 500), seed: int = 0, ss: int 
         color = np.array([120 + (20 * k) % 100, 150, 180], np.float64)
         img = img * (1 - coverage) + color * coverage
     return np.round(img).astype(np.uint8)
+
+
+def coverage(outline: np.ndarray, shape: tuple[int, int], ss: int = 8) -> np.ndarray:
+    """Exact-ish area coverage (0..1) of a polygon per pixel, by supersampling."""
+    h, w = shape
+    shift = 4
+    big = np.zeros((h * ss, w * ss), np.uint8)
+    pts = np.round((outline * ss + (ss - 1) / 2) * (1 << shift)).astype(np.int32)
+    cv2.fillPoly(big, [pts], 1, lineType=cv2.LINE_8, shift=shift)
+    return big.reshape(h, ss, w, ss).mean(axis=(1, 3))
+
+
+def motif(shape: tuple[int, int], seed: int = 0) -> np.ndarray:
+    """Smooth random colour texture, bright enough to stand out from a black background."""
+    rng = np.random.default_rng(seed)
+    h, w = shape
+    noise = rng.random((h // 8 + 2, w // 8 + 2, 3)).astype(np.float32)
+    smooth = cv2.resize(noise, (w, h), interpolation=cv2.INTER_CUBIC)
+    detail = cv2.GaussianBlur(rng.random((h, w, 3)).astype(np.float32), (0, 0), 1.5)
+    return np.clip(60 + 150 * smooth + 60 * (detail - 0.5), 40, 255).astype(np.float32)
+
+
+def grid_puzzle(rows: int, cols: int, cell: float, seed: int = 0):
+    """Outlines (assembled coordinates, origin at the puzzle's top-left) of a rows x cols puzzle
+    with consistent tabs and blanks. Returns {(r, c): (outline, kinds)}."""
+    rng = np.random.default_rng(seed)
+    # vertical[r][c]: joint below (r, c); horizontal[r][c]: joint right of (r, c). True: tab on
+    # the first piece.
+    vertical = rng.random((rows - 1, cols)) < 0.5
+    horizontal = rng.random((rows, cols - 1)) < 0.5
+    pieces = {}
+    for r in range(rows):
+        for c in range(cols):
+            top = "flat" if r == 0 else ("blank" if vertical[r - 1, c] else "tab")
+            bottom = "flat" if r == rows - 1 else ("tab" if vertical[r, c] else "blank")
+            left = "flat" if c == 0 else ("blank" if horizontal[r, c - 1] else "tab")
+            right = "flat" if c == cols - 1 else ("tab" if horizontal[r, c] else "blank")
+            kinds = [top, right, bottom, left]
+            center = ((c + 0.5) * cell, (r + 0.5) * cell)
+            outline, _ = piece_outline(kinds, cell, cell, 0.0, center)
+            pieces[(r, c)] = (outline, kinds)
+    return pieces

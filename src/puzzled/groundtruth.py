@@ -1,0 +1,430 @@
+"""Phase 3: ground truth from a scan of the assembled puzzle.
+
+Every piece is located in the assembled scan by template matching (same scale, so only position
+and rotation are unknown):
+
+1. Coarse search on a downscaled image for the 4 orientations of the canonically oriented piece.
+2. Refinement at full resolution: position and a small residual angle (pieces are not exact
+   rectangles and the assembled puzzle may lie slightly rotated).
+
+Neighbours are then derived geometrically: two sides are adjacent when their corners coincide in
+the assembled scan (corner i of one side on corner i+1 of the other, since all contours run
+clockwise). This needs no grid assumption and yields the (piece, side) pairs used to evaluate
+matching. Grid cells are derived from the neighbour graph afterwards.
+
+A pose maps crop coordinates p of a piece to assembled coordinates:
+``R(angle_deg) @ (p - center) + position``, with R rotating counter-clockwise on screen (OpenCV
+convention) and center the mean of the piece's 4 refined corners.
+"""
+
+import json
+import math
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+from scipy.spatial import cKDTree
+
+from puzzled import sides as sides_mod
+from puzzled.puzzle import Puzzle
+from puzzled.segment import DEBUG_DIR, Piece
+from puzzled.sides import PieceSides
+
+SOLUTION_FILE = "solution.json"
+DEFAULT_IMAGE = "assembled.png"
+FORMAT_VERSION = 1
+
+
+@dataclass(frozen=True)
+class GroundTruthParams:
+    # Downscale factor for the coarse search.
+    coarse_factor: int = 4
+    # Residual angle search range and step at full resolution (degrees).
+    angle_range_deg: float = 2.0
+    angle_step_deg: float = 0.25
+    # The piece mask is eroded by this many px so that seams in the assembled scan are ignored.
+    mask_erode_px: int = 3
+    # Corners of adjacent sides must coincide within this fraction of the median side length.
+    corner_tolerance: float = 0.12
+    # Matches with a lower normalized correlation are reported.
+    min_score: float = 0.7
+
+
+@dataclass
+class Pose:
+    id: str
+    position: tuple[float, float]
+    angle_deg: float
+    score: float
+    # Assembled-scan coordinates of the piece's 4 corners (same order as PieceSides.corners).
+    corners: np.ndarray
+
+
+@dataclass
+class Solution:
+    poses: dict[str, Pose]
+    # Adjacent sides: (piece a, side a, piece b, side b) with a < b.
+    pairs: list[tuple[str, int, str, int]]
+    # Grid cell (row, col) per piece, if the neighbour graph forms a consistent grid.
+    cells: dict[str, tuple[int, int]]
+    warnings: list[str]
+
+
+def rotation(angle_deg: float) -> np.ndarray:
+    """2x2 rotation, counter-clockwise on screen (y down), like cv2.getRotationMatrix2D."""
+    t = math.radians(angle_deg)
+    return np.array([[math.cos(t), math.sin(t)], [-math.sin(t), math.cos(t)]])
+
+
+def transform(points: np.ndarray, center: np.ndarray, angle_deg: float, position) -> np.ndarray:
+    return (points - center) @ rotation(angle_deg).T + np.asarray(position)
+
+
+def _template(
+    crop_bgra: np.ndarray, center: np.ndarray, angle_deg: float, erode_px: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rotated piece image and mask on a square canvas; returns (bgr, mask, canvas centre)."""
+    h, w = crop_bgra.shape[:2]
+    size = int(math.ceil(math.hypot(w, h))) + 2
+    half = np.array([size / 2, size / 2])
+    m = cv2.getRotationMatrix2D((float(center[0]), float(center[1])), angle_deg, 1.0)
+    m[:, 2] += half - center
+    warped = cv2.warpAffine(crop_bgra, m, (size, size), flags=cv2.INTER_LINEAR)
+    mask = (warped[:, :, 3] > 250).astype(np.uint8)
+    if erode_px > 0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1, 2 * erode_px + 1))
+        mask = cv2.erode(mask, k)
+    ys, xs = np.nonzero(mask)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    bgr = np.ascontiguousarray(warped[y0:y1, x0:x1, :3])
+    mask = np.ascontiguousarray(mask[y0:y1, x0:x1])
+    return bgr, mask, half - (x0, y0)
+
+
+def _match(image: np.ndarray, templ: np.ndarray, mask: np.ndarray) -> tuple[float, np.ndarray]:
+    """Best normalized correlation and the top-left location (sub-pixel)."""
+    mask3 = cv2.merge([mask.astype(np.float32)] * 3)
+    res = cv2.matchTemplate(image, templ, cv2.TM_CCOEFF_NORMED, mask=mask3)
+    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, score, _, (x, y) = cv2.minMaxLoc(res)
+    return float(score), np.array([x, y], float) + _subpixel_peak(res, x, y)
+
+
+def _subpixel_peak(res: np.ndarray, x: int, y: int) -> np.ndarray:
+    def parabola(a: float, b: float, c: float) -> float:
+        d = a - 2 * b + c
+        return 0.0 if d >= 0 else 0.5 * (a - c) / d
+
+    dx = parabola(res[y, x - 1], res[y, x], res[y, x + 1]) if 0 < x < res.shape[1] - 1 else 0.0
+    dy = parabola(res[y - 1, x], res[y, x], res[y + 1, x]) if 0 < y < res.shape[0] - 1 else 0.0
+    return np.array([dx, dy])
+
+
+def locate_piece(
+    assembled: np.ndarray,
+    assembled_small: np.ndarray,
+    crop_bgra: np.ndarray,
+    ps: PieceSides,
+    params: GroundTruthParams,
+) -> Pose:
+    center = ps.corners.mean(axis=0)
+    f = params.coarse_factor
+
+    # Coarse: 4 orientations on the downscaled image.
+    best = None
+    for k in range(4):
+        angle = ps.angle_deg + 90.0 * k
+        templ, mask, _ = _template(crop_bgra, center, angle, params.mask_erode_px)
+        small_t = cv2.resize(templ, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+        small_m = cv2.resize(mask, small_t.shape[1::-1], interpolation=cv2.INTER_AREA) > 0.99
+        if (
+            small_t.shape[0] >= assembled_small.shape[0]
+            or small_t.shape[1] >= assembled_small.shape[1]
+        ):
+            continue
+        score, loc = _match(assembled_small, small_t, small_m.astype(np.uint8))
+        if best is None or score > best[0]:
+            best = (score, angle, loc * f)
+    if best is None:
+        raise ValueError(f"{ps.id}: piece larger than the assembled scan")
+    _, coarse_angle, coarse_loc = best
+
+    # Fine: residual angle and position at full resolution in a window around the coarse hit.
+    margin = 2 * f + 2
+    best_fine = None
+    steps = int(round(params.angle_range_deg / params.angle_step_deg))
+    for i in range(-steps, steps + 1):
+        angle = coarse_angle + i * params.angle_step_deg
+        templ, mask, tcenter = _template(crop_bgra, center, angle, params.mask_erode_px)
+        th, tw = mask.shape
+        x0 = int(max(coarse_loc[0] - margin, 0))
+        y0 = int(max(coarse_loc[1] - margin, 0))
+        x1 = int(min(coarse_loc[0] + margin + tw, assembled.shape[1]))
+        y1 = int(min(coarse_loc[1] + margin + th, assembled.shape[0]))
+        window = assembled[y0:y1, x0:x1]
+        if window.shape[0] < th or window.shape[1] < tw:
+            continue
+        score, loc = _match(window, templ, mask)
+        if best_fine is None or score > best_fine[0]:
+            best_fine = (score, angle, loc + (x0, y0) + tcenter)
+    if best_fine is None:
+        raise ValueError(f"{ps.id}: refinement window outside the assembled scan")
+    score, angle, position = best_fine
+    return Pose(
+        id=ps.id,
+        position=(float(position[0]), float(position[1])),
+        angle_deg=float(angle),
+        score=score,
+        corners=transform(ps.corners, center, angle, position),
+    )
+
+
+def find_pairs(
+    poses: dict[str, Pose], all_sides: dict[str, PieceSides], tolerance_ratio: float
+) -> list[tuple[str, int, str, int]]:
+    """Adjacent sides: corner i of one side on corner i+1 of the other, both within tolerance."""
+    entries = []  # (piece id, side index, start corner, end corner)
+    for pid, pose in poses.items():
+        for i, side in enumerate(all_sides[pid].sides):
+            if side.kind != sides_mod.FLAT:
+                entries.append((pid, i, pose.corners[i], pose.corners[(i + 1) % 4]))
+    if not entries:
+        return []
+    lengths = [s.length for ps in all_sides.values() for s in ps.sides]
+    tol = tolerance_ratio * float(np.median(lengths))
+    mids = np.array([(a + b) / 2 for _, _, a, b in entries])
+    tree = cKDTree(mids)
+    pairs = set()
+    for k, (pid, i, a0, a1) in enumerate(entries):
+        for m in tree.query_ball_point(mids[k], tol):
+            qid, j, b0, b1 = entries[m]
+            if qid == pid:
+                continue
+            if np.linalg.norm(a0 - b1) < tol and np.linalg.norm(a1 - b0) < tol:
+                pairs.add(tuple(sorted([(pid, i), (qid, j)])))
+    return sorted((a[0], a[1], b[0], b[1]) for a, b in pairs)
+
+
+# Screen directions of a chord (clockwise contour): left-to-right = top side, etc.
+_DIRECTION_STEP = {0: (-1, 0), 1: (0, 1), 2: (1, 0), 3: (0, -1)}  # (drow, dcol) across the side
+
+
+def side_direction(pose: Pose, side: int) -> int:
+    """0 = top, 1 = right, 2 = bottom, 3 = left in the assembled scan."""
+    chord = pose.corners[(side + 1) % 4] - pose.corners[side]
+    angle = math.degrees(math.atan2(chord[1], chord[0]))  # 0 = left-to-right
+    return int(round(angle / 90.0)) % 4
+
+
+def grid_cells(
+    poses: dict[str, Pose], pairs: list[tuple[str, int, str, int]]
+) -> tuple[dict[str, tuple[int, int]], list[str]]:
+    """Grid cells by walking the neighbour graph; reports inconsistencies."""
+    adjacency: dict[str, list[tuple[str, int]]] = {pid: [] for pid in poses}
+    for a, i, b, j in pairs:
+        adjacency[a].append((b, side_direction(poses[a], i)))
+        adjacency[b].append((a, side_direction(poses[b], j)))
+    warnings = []
+    cells: dict[str, tuple[int, int]] = {}
+    for start in poses:
+        if start in cells:
+            continue
+        if cells:
+            warnings.append(f"neighbour graph is not connected (component at {start})")
+        cells[start] = (0, 0)
+        queue = deque([start])
+        while queue:
+            pid = queue.popleft()
+            r, c = cells[pid]
+            for other, direction in adjacency[pid]:
+                dr, dc = _DIRECTION_STEP[direction]
+                cell = (r + dr, c + dc)
+                if other not in cells:
+                    cells[other] = cell
+                    queue.append(other)
+                elif cells[other] != cell:
+                    warnings.append(f"inconsistent cells for {pid} and {other}")
+    r0 = min(r for r, _ in cells.values())
+    c0 = min(c for _, c in cells.values())
+    cells = {pid: (r - r0, c - c0) for pid, (r, c) in cells.items()}
+    occupied: dict[tuple[int, int], str] = {}
+    for pid, cell in cells.items():
+        if cell in occupied:
+            warnings.append(f"{pid} and {occupied[cell]} share cell {cell}")
+        occupied[cell] = pid
+    return cells, warnings
+
+
+def check(
+    puzzle: Puzzle,
+    poses: dict[str, Pose],
+    all_sides: dict[str, PieceSides],
+    pairs: list[tuple[str, int, str, int]],
+    cells: dict[str, tuple[int, int]],
+    params: GroundTruthParams,
+) -> list[str]:
+    warnings = []
+    for pose in poses.values():
+        if pose.score < params.min_score:
+            warnings.append(f"{pose.id}: low match score {pose.score:.2f}")
+    for a, i, b, j in pairs:
+        ka, kb = all_sides[a].sides[i].kind, all_sides[b].sides[j].kind
+        if {ka, kb} != {sides_mod.TAB, sides_mod.BLANK}:
+            warnings.append(f"{a}/{i} ({ka}) adjacent to {b}/{j} ({kb})")
+    paired = {(a, i) for a, i, _, _ in pairs} | {(b, j) for _, _, b, j in pairs}
+    for pid, ps in all_sides.items():
+        if pid not in poses:
+            continue
+        for i, side in enumerate(ps.sides):
+            if side.kind != sides_mod.FLAT and (pid, i) not in paired:
+                warnings.append(f"{pid}/{i} ({side.kind}) has no neighbour")
+    if puzzle.rows and cells:
+        rows = 1 + max(r for r, _ in cells.values())
+        cols = 1 + max(c for _, c in cells.values())
+        if {rows, cols} != {puzzle.rows, puzzle.cols} or len(cells) != puzzle.piece_count:
+            warnings.append(
+                f"grid {rows} x {cols} with {len(cells)} pieces, expected "
+                f"{puzzle.rows} x {puzzle.cols} with {puzzle.piece_count}"
+            )
+    return warnings
+
+
+def solve(
+    puzzle: Puzzle,
+    pieces: list[Piece],
+    all_sides: list[PieceSides],
+    assembled: np.ndarray,
+    params: GroundTruthParams,
+) -> Solution:
+    f = params.coarse_factor
+    small = cv2.resize(assembled, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+    by_id = {ps.id: ps for ps in all_sides}
+    poses = {}
+    for piece in pieces:
+        if piece.id not in by_id:
+            continue
+        crop = cv2.imread(str(puzzle.pieces_dir / f"{piece.id}.png"), cv2.IMREAD_UNCHANGED)
+        poses[piece.id] = locate_piece(assembled, small, crop, by_id[piece.id], params)
+    pairs = find_pairs(poses, by_id, params.corner_tolerance)
+    cells, warnings = grid_cells(poses, pairs)
+    warnings += check(puzzle, poses, by_id, pairs, cells, params)
+    return Solution(poses=poses, pairs=pairs, cells=cells, warnings=warnings)
+
+
+def seam_residuals(
+    pieces: list[Piece], all_sides: list[PieceSides], solution: Solution
+) -> dict[tuple[str, int, str, int], float]:
+    """RMS distance (px) between the contours of each adjacent side pair in the assembled scan.
+
+    Includes the physical seam between the pieces and pose errors; a lower bound for how well
+    true neighbours can match geometrically.
+    """
+    piece_by_id = {p.id: p for p in pieces}
+    by_id = {ps.id: ps for ps in all_sides}
+
+    def side_points(pid: str, i: int) -> np.ndarray:
+        ps, pose = by_id[pid], solution.poses[pid]
+        side = ps.sides[i]
+        pts = sides_mod.side_points(piece_by_id[pid].contour, side.start, side.end)
+        return transform(pts, ps.corners.mean(axis=0), pose.angle_deg, pose.position)
+
+    out = {}
+    for pair in solution.pairs:
+        a, i, b, j = pair
+        d, _ = cKDTree(side_points(b, j)).query(side_points(a, i))
+        out[pair] = float(np.sqrt(np.mean(d**2)))
+    return out
+
+
+# --- persistence -----------------------------------------------------------------------------
+
+
+def save(puzzle: Puzzle, solution: Solution, image: Path) -> Path:
+    doc = {
+        "version": FORMAT_VERSION,
+        "image": image.relative_to(puzzle.root).as_posix(),
+        "pieces": {
+            pid: {
+                "position": pose.position,
+                "angle_deg": pose.angle_deg,
+                "score": pose.score,
+                "corners": pose.corners.tolist(),
+                "cell": solution.cells.get(pid),
+            }
+            for pid, pose in solution.poses.items()
+        },
+        "pairs": solution.pairs,
+    }
+    path = puzzle.ground_truth_dir / SOLUTION_FILE
+    path.write_text(json.dumps(doc, indent=1))
+    return path
+
+
+def load(puzzle: Puzzle) -> Solution:
+    path = puzzle.ground_truth_dir / SOLUTION_FILE
+    doc = json.loads(path.read_text())
+    if doc.get("version") != FORMAT_VERSION:
+        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    poses = {
+        pid: Pose(
+            id=pid,
+            position=tuple(e["position"]),
+            angle_deg=e["angle_deg"],
+            score=e["score"],
+            corners=np.array(e["corners"]),
+        )
+        for pid, e in doc["pieces"].items()
+    }
+    cells = {pid: tuple(e["cell"]) for pid, e in doc["pieces"].items() if e["cell"] is not None}
+    pairs = [tuple(p) for p in doc["pairs"]]
+    return Solution(poses=poses, pairs=pairs, cells=cells, warnings=[])
+
+
+# --- debug output ----------------------------------------------------------------------------
+
+
+def write_debug(
+    puzzle: Puzzle,
+    pieces: list[Piece],
+    all_sides: list[PieceSides],
+    solution: Solution,
+    assembled: np.ndarray,
+) -> Path:
+    """Two panels: pieces pasted at their poses (left) and the assembled scan with outlines,
+    ids and neighbour links (right)."""
+    by_id = {ps.id: ps for ps in all_sides}
+    piece_by_id = {p.id: p for p in pieces}
+    h, w = assembled.shape[:2]
+    reconstruction = np.zeros_like(assembled)
+    overlay = (assembled * 0.6).astype(np.uint8)
+    shift = 4
+    for pid, pose in solution.poses.items():
+        piece, ps = piece_by_id[pid], by_id[pid]
+        center = ps.corners.mean(axis=0)
+        crop = cv2.imread(str(puzzle.pieces_dir / f"{pid}.png"), cv2.IMREAD_UNCHANGED)
+        m = cv2.getRotationMatrix2D((float(center[0]), float(center[1])), pose.angle_deg, 1.0)
+        m[:, 2] += np.asarray(pose.position) - center
+        warped = cv2.warpAffine(crop, m, (w, h), flags=cv2.INTER_LINEAR)
+        alpha = warped[:, :, 3:] / 255.0
+        reconstruction = (reconstruction * (1 - alpha) + warped[:, :, :3] * alpha).astype(np.uint8)
+
+        outline = transform(piece.contour, center, pose.angle_deg, pose.position)
+        pts = np.round(outline * (1 << shift)).astype(np.int32)
+        cv2.polylines(overlay, [pts], True, (0, 255, 0), 1, cv2.LINE_AA, shift)
+        x, y = np.round(pose.position).astype(int)
+        label = pid if pid not in solution.cells else f"{pid} {solution.cells[pid]}"
+        for color, thickness in (((0, 0, 0), 3), ((255, 255, 255), 1)):
+            cv2.putText(
+                overlay, label, (x - 40, y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, thickness
+            )
+    for a, _, b, _ in solution.pairs:
+        pa = np.round(solution.poses[a].position).astype(int)
+        pb = np.round(solution.poses[b].position).astype(int)
+        cv2.line(overlay, tuple(pa), tuple(pb), (0, 200, 255), 1, cv2.LINE_AA)
+    out = puzzle.ground_truth_dir / DEBUG_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "solution.png"
+    cv2.imwrite(str(path), np.hstack([reconstruction, overlay]))
+    return path
