@@ -183,6 +183,7 @@ class Round:
     negatives: int
     # Fraction of pseudo-positives that are true pairs (NaN without ground truth).
     precision: float = float("nan")
+    kind: str = "pairs"  # "pairs" (clear pairs) or "loops" (loop labels)
 
 
 def side_index(tabs: list[str], blanks: list[str]) -> dict[str, np.ndarray]:
@@ -200,9 +201,9 @@ def initial_llr(x: np.ndarray) -> np.ndarray:
     return -((t - t.mean(axis=0)) / np.maximum(t.std(axis=0), 1e-9)).sum(axis=1)
 
 
-def pseudo_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: float) -> np.ndarray:
-    """1 for pairs that are the best candidate of both sides, ahead of each side's second best
-    by at least ``margin``; 0 for all other candidates of those sides; -1 (unlabelled) else."""
+def clear_pairs(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: float) -> list[int]:
+    """Pairs that are the best candidate of both sides, ahead of each side's second best by at
+    least ``margin``."""
     index = side_index(tabs, blanks)
     best: dict[str, int] = {}
     gap: dict[str, float] = {}
@@ -210,12 +211,19 @@ def pseudo_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: f
         order = np.argsort(-llr[ks])
         best[key] = int(ks[order[0]])
         gap[key] = llr[ks[order[0]]] - llr[ks[order[1]]] if len(ks) > 1 else np.inf
-    labels = np.full(len(llr), -1)
-    positives = [
+    return [
         k
         for k, (t, b) in enumerate(zip(tabs, blanks, strict=True))
         if best[t] == k and best[b] == k and min(gap[t], gap[b]) >= margin
     ]
+
+
+def labels_from_positives(positives, tabs: list[str], blanks: list[str]) -> np.ndarray:
+    """1 for the positives, 0 for all other candidates of their sides (every side has exactly
+    one partner), -1 (unlabelled) else."""
+    index = side_index(tabs, blanks)
+    labels = np.full(len(tabs), -1)
+    positives = list(positives)
     for k in positives:
         for key in (tabs[k], blanks[k]):
             labels[index[key]] = 0
@@ -223,11 +231,92 @@ def pseudo_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: f
     return labels
 
 
+def pseudo_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: float) -> np.ndarray:
+    """Labels from the clear pairs (``clear_pairs``)."""
+    return labels_from_positives(clear_pairs(llr, tabs, blanks, margin), tabs, blanks)
+
+
+def loop_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: float) -> np.ndarray:
+    """Labels from 2x2 loops with one seam left out.
+
+    If three seams A-B, B-C, C-D of a 2x2 loop are right, the fourth, D-A, is right as well;
+    its own score plays no part in selecting it. Positives chosen like this are not biased
+    towards good scores, unlike clear pairs (``clear_pairs``), which are selected on their own
+    score and make the model too steep when many sides are ambiguous. The three chained seams
+    must be clear pairs with ``margin``. The left-out seam must be a stored candidate; it then
+    is a positive, and the other candidates of its two sides are negatives.
+
+    Directions are numbered clockwise (0 = top); a piece with rotation r has side
+    ``(d - r) % 4`` facing direction d.
+    """
+    partner: dict[str, str] = {}
+    for k in clear_pairs(llr, tabs, blanks, margin):
+        partner[tabs[k]] = blanks[k]
+        partner[blanks[k]] = tabs[k]
+    index = {(t, b): k for k, (t, b) in enumerate(zip(tabs, blanks, strict=True))}
+    pieces = sorted({key.rsplit("/", 1)[0] for key in partner})
+    positives = set()
+    for start in pieces:
+        for first in range(4):
+            # Start piece with rotation 0; walk clockwise around the loop.
+            piece, rotation, chain = start, 0, [start]
+            for step in range(3):
+                d = (first + step) % 4
+                key = partner.get(f"{piece}/{(d - rotation) % 4}")
+                if key is None:
+                    break
+                piece, side = key.rsplit("/", 1)
+                rotation = ((d + 2) % 4 - int(side)) % 4
+                chain.append(piece)
+            if len(chain) < 4 or len(set(chain)) < 4:
+                continue
+            last = (first + 3) % 4
+            a, b = f"{piece}/{(last - rotation) % 4}", f"{start}/{(last + 2) % 4}"
+            k = index.get((a, b), index.get((b, a)))
+            if k is not None:
+                positives.add(k)
+    return labels_from_positives(sorted(positives), tabs, blanks)
+
+
 @dataclass
 class SelfCalibration:
     model: Model
     rounds: list[Round]
     converged: bool  # labels stopped changing within max_rounds
+    # Whether the final model is fitted on loop labels (else on clear pairs).
+    loops: bool = False
+
+
+def _iterate(
+    llr: np.ndarray,
+    x: np.ndarray,
+    features: tuple[str, ...],
+    reg: float,
+    max_rounds: int,
+    labelling,
+    kind: str,
+    truth: np.ndarray | None,
+    min_positives: int = 1,
+) -> tuple[Model | None, list[Round], bool]:
+    """Alternate labelling and fitting until the labels stop changing. Returns no model if a
+    round has fewer than ``min_positives`` positives."""
+    labels = None
+    rounds: list[Round] = []
+    model = None
+    for _ in range(max_rounds):
+        new = labelling(llr)
+        if labels is not None and np.array_equal(new, labels):
+            return model, rounds, True
+        labels = new
+        positives = int((labels == 1).sum())
+        if positives < min_positives or positives == (labels >= 0).sum():
+            return None, rounds, False
+        used = labels >= 0
+        model = fit(x[used], labels[used].astype(float), features, reg)
+        precision = float(truth[labels == 1].mean()) if truth is not None else float("nan")
+        rounds.append(Round(model.positives, model.negatives, precision, kind))
+        llr = model.llr(x)
+    return model, rounds, False
 
 
 def self_calibrate(
@@ -238,41 +327,60 @@ def self_calibrate(
     reg: float = 1.0,
     margin: float = 1.0,
     max_rounds: int = 5,
+    loop_margin: float = 0.5,
+    min_loop_positives: int = 20,
     truth: np.ndarray | None = None,
 ) -> SelfCalibration:
-    """Fit a model without ground truth: pseudo-labels (``pseudo_labels``) alternating with
-    fitting until the labels no longer change. The first labels come from ``initial_llr``.
-    ``margin`` is in LLR units (in the first round in units of the summed standardized scores,
-    which are of similar size). ``truth`` (1 for true pairs) only serves to report the
-    precision of the pseudo-labels.
+    """Fit a model without ground truth.
 
-    Known limit: only clear winners become positives, so when many sides are ambiguous true
-    pairs look better than they are and the model is too steep (synthetic data with 60 % top-1:
-    95 % predicted, 66 % actual for confident sides). Refining with EM under "every side has
-    exactly one partner" (soft labels from the softmax over each side's candidates) fixes this
-    on synthetic data but is unstable on real ones: the linear logit is underconfident there,
-    its posteriors as soft labels give a flatter model, and EM collapses to the uninformative
-    model, even when started from the ground-truth fit.
+    1. Clear pairs (``pseudo_labels``) alternating with fitting until the labels no longer
+       change. The first labels come from ``initial_llr``. ``margin`` is in LLR units (in the
+       first round in units of the summed standardized scores, which are of similar size).
+    2. Starting from that model, loop labels (``loop_labels``, chained seams with
+       ``loop_margin``) alternating with fitting, if every round has at least
+       ``min_loop_positives`` positives; otherwise the model of step 1 is kept.
+
+    Step 1 alone is too steep when many sides are ambiguous: only clear winners become
+    positives, so true pairs look better than they are (150, geometry only with noise, 60 %
+    top-1: weight -5.3 instead of -3.1 with ground truth). Loop labels are not selected on
+    their own score and come close to the ground-truth fit (-2.1 to -3.4); on clean data they
+    are slightly worse than step 1 (log-loss 0.382 vs 0.371, ground truth 0.365).
+
+    Also tried: EM under "every side has exactly one partner" (soft labels from the softmax
+    over each side's candidates). Fixes the bias on synthetic data but collapses to the
+    uninformative model on real ones, even from the ground-truth fit: the linear logit is
+    underconfident there, and its posteriors as soft labels give an ever flatter model.
+
+    ``truth`` (1 for true pairs) only serves to report the precision of the labels.
     """
-    llr = initial_llr(x)
-    labels = None
-    rounds = []
-    model = None
-    converged = False
-    for _ in range(max_rounds):
-        new = pseudo_labels(llr, tabs, blanks, margin)
-        if labels is not None and np.array_equal(new, labels):
-            converged = True
-            break
-        labels = new
-        used = labels >= 0
-        model = fit(x[used], labels[used].astype(float), features, reg)
-        precision = float(truth[labels == 1].mean()) if truth is not None else float("nan")
-        rounds.append(Round(model.positives, model.negatives, precision))
-        llr = model.llr(x)
-    assert model is not None
+    model, rounds, converged = _iterate(
+        initial_llr(x),
+        x,
+        features,
+        reg,
+        max_rounds,
+        lambda llr: pseudo_labels(llr, tabs, blanks, margin),
+        "pairs",
+        truth,
+    )
+    if model is None:
+        raise ValueError("no clear pairs to start the self-calibration")
+    looped, loop_rounds, loop_converged = _iterate(
+        model.llr(x),
+        x,
+        features,
+        reg,
+        max_rounds,
+        lambda llr: loop_labels(llr, tabs, blanks, loop_margin),
+        "loops",
+        truth,
+        min_loop_positives,
+    )
+    rounds += loop_rounds
+    if looped is not None:
+        model, converged = looped, loop_converged
     model.labels = "pseudo"
-    return SelfCalibration(model, rounds, converged)
+    return SelfCalibration(model, rounds, converged, looped is not None)
 
 
 def rank1_posteriors(

@@ -400,8 +400,11 @@ def cmd_score(args: argparse.Namespace) -> int:
         for n, r in enumerate(result.rounds):
             precision = f", precision {r.precision:.1%}" if has_truth else ""
             print(
-                f"pseudo    round {n}: {r.positives} positives, {r.negatives} negatives{precision}"
+                f"pseudo    round {n} ({r.kind}): {r.positives} positives, {r.negatives} "
+                f"negatives{precision}"
             )
+        if not result.loops:
+            print("pseudo    too few loop labels, model from clear pairs")
         if not result.converged:
             print("warning   pseudo-labels still changing after the last round")
         calibrate.save_model(model_path, model)

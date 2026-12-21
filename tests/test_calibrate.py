@@ -123,3 +123,25 @@ def test_self_calibration_matches_ground_truth_fit() -> None:
     table = calibrate.calibration_table(post, y[best])
     assert sum(row[2] for row in table) == len(keys)
     assert all(0.0 <= row[3] <= 1.0 and 0.0 <= row[4] <= 1.0 for row in table)
+
+
+def test_loop_labels_use_only_the_other_seams_of_a_loop() -> None:
+    from test_board import logical_puzzle
+
+    _, _, scores, _ = logical_puzzle(3, 4, seed=0)
+    tabs = [s.tab for s in scores]
+    blanks = [s.blank for s in scores]
+    llr = np.array([s.llr for s in scores])
+    true = llr > 0
+    labels = calibrate.loop_labels(llr, tabs, blanks, margin=1.0)
+    # Every seam of a 3 x 4 grid lies in a 2 x 2 loop: all 17 true pairs become positives.
+    assert (labels == 1).sum() == 17 and true[labels == 1].all()
+    assert not true[labels == 0].any()
+
+    # A seam whose own score is useless is still labelled through its loop...
+    k = int(np.flatnonzero(true)[0])
+    llr[k] = -3.0
+    labels = calibrate.loop_labels(llr, tabs, blanks, margin=1.0)
+    assert labels[k] == 1
+    # ...but not as a clear pair.
+    assert calibrate.pseudo_labels(llr, tabs, blanks, margin=1.0)[k] != 1
