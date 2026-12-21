@@ -311,7 +311,9 @@ def print_misranked(ev, prefix: str = "") -> None:
         )
 
 
-def print_calibration(posterior, correct, prefix: str = "") -> None:
+def print_calibration(
+    posterior, correct, prefix: str = "", what: str = "rank-1    posterior per side"
+) -> None:
     """Rank-1 posterior per side in bins; with ground truth (correct per side) against the
     actual hit rate."""
     from puzzled import calibrate
@@ -323,7 +325,7 @@ def print_calibration(posterior, correct, prefix: str = "") -> None:
     ):
         hit = f" -> {actual:.3f}" if correct is not None else ""
         parts.append(f"[{lo:g}, {hi:g}) {n}: {pred:.3f}{hit}")
-    print(f"{p}rank-1    posterior per side: " + "; ".join(parts))
+    print(f"{p}{what}: " + "; ".join(parts))
 
 
 def cmd_score(args: argparse.Namespace) -> int:
@@ -514,6 +516,69 @@ def cmd_locate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_solve(args: argparse.Namespace) -> int:
+    import time
+
+    import numpy as np
+
+    from puzzled import board, calibrate, groundtruth, segment, sides, solver
+
+    pz = puzzle.load(args.puzzle_dir)
+    all_sides = sides.load(pz)
+    scores = calibrate.load_scores(pz)
+    labels = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE).labels
+    if pz.rows:
+        rows, cols = pz.rows, pz.cols
+    else:
+        border_pieces = sum(ps.flats > 0 for ps in all_sides)
+        shapes = board.grid_shapes(len(all_sides), border_pieces)
+        if not shapes:
+            print(f"error: no grid for {len(all_sides)} pieces", file=sys.stderr)
+            return 1
+        rows, cols = shapes[0]
+        others = ", ".join(f"{r} x {c}" for r, c in shapes[1:4])
+        print(f"grid      {rows} x {cols} from {border_pieces} border pieces (other: {others})")
+    b = board.Board.create(board.Frame(rows, cols), all_sides, scores)
+    start = time.perf_counter()
+    result = solver.solve_greedy(b)
+    elapsed = time.perf_counter() - start
+    solver.save(pz, result, labels)
+    conf = np.array([s.confidence for s in result.steps[1:]])
+    confident = int((conf >= args.threshold).sum())
+    print(
+        f"solved    {len(result.board.cells)}/{rows * cols} cells ({result.method}, {labels} LLR) "
+        f"in {elapsed:.1f} s, total llr {result.board.total_llr():.1f}; "
+        f"{confident}/{len(conf)} placements with confidence >= {args.threshold:g}"
+    )
+    if result.unfilled:
+        print(f"warning   no piece fits {len(result.unfilled)} cells: {result.unfilled[:10]}")
+    print(f"written   {pz.work_dir / solver.SOLUTION_FILE}")
+
+    wrong = None
+    if (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists():
+        truth = board.truth_board(b, groundtruth.load(pz))
+        ev = solver.evaluate(result, truth)
+        wrong = ev.wrong_cells
+        print(
+            f"truth     seams {ev.true_seams}/{ev.seams} correct ({ev.truth_seams} true seams), "
+            f"cells {ev.cells}/{ev.pieces} right (up to turning), first error at step "
+            f"{ev.first_error if ev.first_error is not None else '-'}"
+        )
+        sure = ev.confidence >= args.threshold
+        if sure.any():
+            print(
+                f"truth     confident placements: {int(ev.correct[sure].sum())}/{int(sure.sum())} "
+                f"correct; others {int(ev.correct[~sure].sum())}/{int((~sure).sum())}"
+            )
+        print_calibration(ev.confidence, ev.correct, "truth", "confidence per placement")
+    if args.debug:
+        path = pz.work_dir / "debug" / "solution.png"
+        pieces = segment.load(pz)
+        cv2_imwrite(path, solver.render(pz, result, pieces, all_sides, wrong))
+        print(f"debug     {path}")
+    return 0
+
+
 def cv2_imwrite(path: Path, img) -> None:
     import cv2
 
@@ -603,6 +668,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument("--debug", action="store_true", help="write work/debug/reference.png")
     p.set_defaults(func=cmd_locate)
+
+    p = sub.add_parser("solve", help="assemble the puzzle from the pair scores (phase 7)")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument(
+        "--threshold", type=float, default=0.99, help="confidence of a 'confident' placement"
+    )
+    p.add_argument("--debug", action="store_true", help="write work/debug/solution.png")
+    p.set_defaults(func=cmd_solve)
 
     return parser
 
