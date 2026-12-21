@@ -1,0 +1,251 @@
+"""Phase 7: the puzzle board, a fixed grid of cells holding placed pieces.
+
+Directions are numbered clockwise: 0 = top, 1 = right, 2 = bottom, 3 = left. A placement is a
+piece and its rotation, the direction its side 0 faces (as ``rotation`` in reference.json).
+Sides are numbered clockwise too, so side i faces ``(rotation + i) % 4`` and the side facing
+direction d is ``(d - rotation) % 4``.
+
+The grid size is fixed (rows x cols). Each of its four outer edges is either the puzzle border
+(sides facing out must be flat) or open: a segment of a larger puzzle that is assembled from
+several segments, whose sides facing out have neighbours in another segment.
+
+Seams between occupied neighbours are scored with the calibrated pair LLR of phase 5. Pairs that
+are not among the stored candidates get a floor value below every stored candidate of the two
+sides. Placements that violate the side kinds (a flat side inside the puzzle, tab against tab,
+a non-flat side on the border) get ``BoardParams.violation_llr``, by default -inf. Puzzles with
+wavy cuts (instead of tabs and blanks) or interior sides that look flat will need a finite value
+and further side kinds; all such rules are in ``seam_llr`` and ``edge_llr``.
+"""
+
+import math
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from puzzled import sides as sides_mod
+from puzzled.calibrate import PairScore
+from puzzled.sides import PieceSides
+
+TOP, RIGHT, BOTTOM, LEFT = 0, 1, 2, 3
+STEP = {TOP: (-1, 0), RIGHT: (0, 1), BOTTOM: (1, 0), LEFT: (0, -1)}  # (drow, dcol)
+ALL_EDGES = frozenset(STEP)
+
+Cell = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class Placement:
+    piece: str
+    rotation: int  # direction side 0 faces
+
+    def side(self, direction: int) -> int:
+        """Index of the side facing ``direction``."""
+        return (direction - self.rotation) % 4
+
+
+@dataclass(frozen=True)
+class Frame:
+    rows: int
+    cols: int
+    # Outer edges of the grid that are the puzzle border (directions).
+    border: frozenset[int] = ALL_EDGES
+
+    def contains(self, cell: Cell) -> bool:
+        return 0 <= cell[0] < self.rows and 0 <= cell[1] < self.cols
+
+    def outer_edges(self, cell: Cell) -> list[int]:
+        """Directions in which the cell lies on the outer edge of the grid."""
+        r, c = cell
+        out = []
+        if r == 0:
+            out.append(TOP)
+        if c == self.cols - 1:
+            out.append(RIGHT)
+        if r == self.rows - 1:
+            out.append(BOTTOM)
+        if c == 0:
+            out.append(LEFT)
+        return out
+
+    def cells(self) -> list[Cell]:
+        return [(r, c) for r in range(self.rows) for c in range(self.cols)]
+
+
+def neighbour(cell: Cell, direction: int) -> Cell:
+    dr, dc = STEP[direction]
+    return cell[0] + dr, cell[1] + dc
+
+
+def grid_shapes(pieces: int, border_pieces: int) -> list[tuple[int, int]]:
+    """Grids (rows <= cols) with the given number of pieces, ordered by how far their number of
+    border pieces (corners and edges) is from the counted one; exact fits first."""
+    shapes = [(r, pieces // r) for r in range(2, math.isqrt(pieces) + 1) if pieces % r == 0]
+    return sorted(shapes, key=lambda s: abs(2 * (s[0] + s[1]) - 4 - border_pieces))
+
+
+@dataclass(frozen=True)
+class BoardParams:
+    # LLR of a placement that violates the side kinds.
+    violation_llr: float = -math.inf
+    # Pairs that are not among the stored candidates: this much below the lowest stored LLR
+    # of either side.
+    floor_margin: float = 1.0
+
+
+class PairTable:
+    """Calibrated LLR of every pair of sides (tab key, blank key)."""
+
+    def __init__(self, scores: list[PairScore], floor_margin: float = 1.0):
+        self.llr = {(s.tab, s.blank): s.llr for s in scores}
+        lowest: dict[str, float] = defaultdict(lambda: math.inf)
+        for s in scores:
+            lowest[s.tab] = min(lowest[s.tab], s.llr)
+            lowest[s.blank] = min(lowest[s.blank], s.llr)
+        self.lowest = dict(lowest)
+        self.global_lowest = min(self.lowest.values(), default=0.0)
+        self.floor_margin = floor_margin
+
+    def get(self, tab: str, blank: str) -> float:
+        v = self.llr.get((tab, blank))
+        if v is not None:
+            return v
+        low = min(self.lowest.get(tab, math.inf), self.lowest.get(blank, math.inf))
+        if low == math.inf:
+            low = self.global_lowest
+        return low - self.floor_margin
+
+
+@dataclass
+class Board:
+    frame: Frame
+    kinds: dict[str, list[str]]  # side kinds per piece
+    table: PairTable
+    params: BoardParams = field(default_factory=BoardParams)
+    cells: dict[Cell, Placement] = field(default_factory=dict)
+    where: dict[str, Cell] = field(default_factory=dict)
+
+    @staticmethod
+    def create(
+        frame: Frame,
+        all_sides: list[PieceSides],
+        scores: list[PairScore],
+        params: BoardParams | None = None,
+    ) -> "Board":
+        params = params or BoardParams()
+        return Board(
+            frame=frame,
+            kinds={ps.id: [s.kind for s in ps.sides] for ps in all_sides},
+            table=PairTable(scores, params.floor_margin),
+            params=params,
+        )
+
+    def empty_copy(self) -> "Board":
+        return Board(self.frame, self.kinds, self.table, self.params)
+
+    # --- state ---
+
+    def place(self, cell: Cell, placement: Placement) -> None:
+        if not self.frame.contains(cell):
+            raise ValueError(f"cell {cell} outside the {self.frame.rows} x {self.frame.cols} grid")
+        if cell in self.cells:
+            raise ValueError(f"cell {cell} is occupied by {self.cells[cell].piece}")
+        if placement.piece in self.where:
+            raise ValueError(
+                f"{placement.piece} is already placed at {self.where[placement.piece]}"
+            )
+        self.cells[cell] = placement
+        self.where[placement.piece] = cell
+
+    def remove(self, cell: Cell) -> Placement:
+        placement = self.cells.pop(cell)
+        del self.where[placement.piece]
+        return placement
+
+    def free_pieces(self) -> list[str]:
+        return [p for p in self.kinds if p not in self.where]
+
+    def frontier(self) -> list[Cell]:
+        """Empty cells next to at least one occupied cell."""
+        out = set()
+        for cell in self.cells:
+            for d in STEP:
+                n = neighbour(cell, d)
+                if self.frame.contains(n) and n not in self.cells:
+                    out.add(n)
+        return sorted(out)
+
+    def occupied_neighbours(self, cell: Cell) -> int:
+        return sum(neighbour(cell, d) in self.cells for d in STEP)
+
+    # --- scores ---
+
+    def seam_llr(self, a: Placement, direction: int, b: Placement) -> float:
+        """LLR of piece a and its neighbour b in ``direction`` (b's side faces the opposite)."""
+        ia, ib = a.side(direction), b.side((direction + 2) % 4)
+        ka, kb = self.kinds[a.piece][ia], self.kinds[b.piece][ib]
+        key_a, key_b = f"{a.piece}/{ia}", f"{b.piece}/{ib}"
+        if ka == sides_mod.TAB and kb == sides_mod.BLANK:
+            return self.table.get(key_a, key_b)
+        if ka == sides_mod.BLANK and kb == sides_mod.TAB:
+            return self.table.get(key_b, key_a)
+        return self.params.violation_llr
+
+    def edge_llr(self, cell: Cell, placement: Placement) -> float:
+        """Side-kind constraints of a placement independent of its neighbours: flat sides
+        exactly on the puzzle border; on open outer edges and inside, no flat sides."""
+        kinds = self.kinds[placement.piece]
+        outer = self.frame.outer_edges(cell)
+        for d in STEP:
+            flat = kinds[placement.side(d)] == sides_mod.FLAT
+            on_border = d in outer and d in self.frame.border
+            if flat != on_border:
+                return self.params.violation_llr
+        return 0.0
+
+    def placement_llr(self, cell: Cell, placement: Placement) -> float:
+        """LLR of putting ``placement`` on the (empty) cell: side constraints plus the seams to
+        all occupied neighbours."""
+        total = self.edge_llr(cell, placement)
+        if total == -math.inf:
+            return total
+        for d in STEP:
+            other = self.cells.get(neighbour(cell, d))
+            if other is not None:
+                total += self.seam_llr(placement, d, other)
+        return total
+
+    def total_llr(self) -> float:
+        """Sum over all occupied cells' side constraints and all seams between them."""
+        total = 0.0
+        for cell, placement in self.cells.items():
+            total += self.edge_llr(cell, placement)
+            for d in (RIGHT, BOTTOM):
+                other = self.cells.get(neighbour(cell, d))
+                if other is not None:
+                    total += self.seam_llr(placement, d, other)
+        return total
+
+    def rotated(self) -> "Board":
+        """The whole board turned by 90 degrees clockwise."""
+        f = self.frame
+        frame = Frame(f.cols, f.rows, frozenset((d + 1) % 4 for d in f.border))
+        out = Board(frame, self.kinds, self.table, self.params)
+        for (r, c), p in self.cells.items():
+            out.place((c, f.rows - 1 - r), Placement(p.piece, (p.rotation + 1) % 4))
+        return out
+
+
+def truth_board(board: Board, solution) -> Board:
+    """The ground-truth layout (groundtruth.Solution) on an empty copy of ``board``, turned by
+    90 degrees if the assembled scan has rows and columns the other way round."""
+    from puzzled import groundtruth
+
+    out = board.empty_copy()
+    rows = 1 + max(r for r, _ in solution.cells.values())
+    if rows != board.frame.rows:
+        out.frame = Frame(board.frame.cols, board.frame.rows, board.frame.border)
+    for pid, cell in solution.cells.items():
+        out.place(cell, Placement(pid, groundtruth.side_direction(solution.poses[pid], 0)))
+    if rows != board.frame.rows:
+        out = out.rotated()
+        out.frame = board.frame
+    return out

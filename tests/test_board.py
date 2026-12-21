@@ -1,0 +1,129 @@
+import math
+
+import numpy as np
+import pytest
+
+from puzzled import board as bd
+from puzzled import sides as sm
+from puzzled.calibrate import PairScore
+
+
+def logical_puzzle(rows, cols, seed=0, true_llr=5.0, wrong_llr=-3.0, border=bd.ALL_EDGES):
+    """Side kinds of a rows x cols puzzle with random tab/blank per joint and random piece
+    rotations, plus pair scores (true pairs true_llr, all other compatible pairs wrong_llr).
+    Returns (frame, kinds, scores, truth placements)."""
+    rng = np.random.default_rng(seed)
+    frame = bd.Frame(rows, cols, border)
+    # Kind of the side facing direction d in each cell, before rotating the pieces.
+    facing: dict[tuple, str] = {}
+    for cell in frame.cells():
+        for d in bd.STEP:
+            n = bd.neighbour(cell, d)
+            if not frame.contains(n):
+                facing[cell, d] = sm.FLAT if d in border else sm.TAB
+            elif (cell, d) not in facing:
+                k = sm.TAB if rng.random() < 0.5 else sm.BLANK
+                facing[cell, d] = k
+                facing[n, (d + 2) % 4] = sm.BLANK if k == sm.TAB else sm.TAB
+    kinds, truth, true_pairs = {}, {}, set()
+    for cell in frame.cells():
+        pid = f"p{cell[0]}{cell[1]}"
+        rot = int(rng.integers(4))
+        p = bd.Placement(pid, rot)
+        truth[cell] = p
+        kinds[pid] = [facing[cell, (rot + i) % 4] for i in range(4)]
+    for cell, p in truth.items():
+        for d in (bd.RIGHT, bd.BOTTOM):
+            n = bd.neighbour(cell, d)
+            if frame.contains(n):
+                q = truth[n]
+                a, b = f"{p.piece}/{p.side(d)}", f"{q.piece}/{q.side((d + 2) % 4)}"
+                if kinds[p.piece][p.side(d)] == sm.BLANK:
+                    a, b = b, a
+                true_pairs.add((a, b))
+    keys = [(f"{pid}/{i}", k) for pid, ks in kinds.items() for i, k in enumerate(ks)]
+    tabs = [key for key, k in keys if k == sm.TAB]
+    blanks = [key for key, k in keys if k == sm.BLANK]
+    scores = [
+        PairScore(t, b, 0.0, 0.0, 0.0, 0, true_llr if (t, b) in true_pairs else wrong_llr)
+        for t in tabs
+        for b in blanks
+        if t.split("/")[0] != b.split("/")[0]
+    ]
+    return frame, kinds, scores, truth
+
+
+def make_board(frame, kinds, scores):
+    b = bd.Board(frame, kinds, bd.PairTable(scores))
+    return b
+
+
+def test_truth_layout_is_valid_and_scores_every_seam() -> None:
+    frame, kinds, scores, truth = logical_puzzle(3, 4)
+    board = make_board(frame, kinds, scores)
+    for cell, p in truth.items():
+        assert board.placement_llr(cell, p) > -math.inf
+        board.place(cell, p)
+    seams = 3 * 3 + 2 * 4
+    assert board.total_llr() == pytest.approx(5.0 * seams)
+    # Turning the whole board keeps every seam and border constraint.
+    turned = board.rotated()
+    assert (turned.frame.rows, turned.frame.cols) == (4, 3)
+    assert turned.total_llr() == pytest.approx(board.total_llr())
+
+
+def test_side_kind_violations() -> None:
+    frame, kinds, scores, truth = logical_puzzle(3, 3, seed=1)
+    board = make_board(frame, kinds, scores)
+    corner = truth[0, 0]
+    # A corner piece fits its corner in exactly one rotation and nowhere inside.
+    fits = [r for r in range(4) if board.edge_llr((0, 0), bd.Placement(corner.piece, r)) == 0]
+    assert fits == [corner.rotation]
+    assert board.edge_llr((1, 1), corner) == -math.inf
+    # The interior piece cannot go to the border.
+    centre = truth[1, 1]
+    assert all(board.edge_llr((0, 1), bd.Placement(centre.piece, r)) < 0 for r in range(4))
+    # Tab against tab: the true neighbour turned by 180 degrees.
+    board.place((1, 1), centre)
+    right = truth[1, 2]
+    wrong = bd.Placement(right.piece, (right.rotation + 2) % 4)
+    assert board.seam_llr(centre, bd.RIGHT, wrong) == -math.inf
+
+
+def test_open_edges_need_non_flat_sides() -> None:
+    border = frozenset({bd.TOP, bd.LEFT})
+    frame, kinds, scores, truth = logical_puzzle(3, 3, seed=2, border=border)
+    board = make_board(frame, kinds, scores)
+    for cell, p in truth.items():
+        board.place(cell, p)
+    assert board.total_llr() == pytest.approx(5.0 * 12)
+    # The piece at the bottom right corner has no flat side.
+    assert sm.FLAT not in kinds[truth[2, 2].piece]
+
+
+def test_unknown_pairs_get_floor_below_stored_candidates() -> None:
+    scores = [PairScore("a/0", "b/0", 0, 0, 0, 0, 2.0), PairScore("a/0", "c/0", 0, 0, 0, 0, -4.0)]
+    table = bd.PairTable(scores, floor_margin=1.0)
+    assert table.get("a/0", "b/0") == 2.0
+    assert table.get("a/0", "d/0") == -5.0
+    assert table.get("x/0", "b/0") == 1.0
+
+
+def test_place_and_frontier() -> None:
+    frame, kinds, scores, truth = logical_puzzle(3, 3)
+    board = make_board(frame, kinds, scores)
+    board.place((0, 0), truth[0, 0])
+    assert board.frontier() == [(0, 1), (1, 0)]
+    with pytest.raises(ValueError):
+        board.place((0, 1), truth[0, 0])
+    with pytest.raises(ValueError):
+        board.place((0, 0), truth[0, 1])
+    assert board.remove((0, 0)) == truth[0, 0]
+    assert len(board.free_pieces()) == 9
+
+
+def test_grid_shapes() -> None:
+    assert bd.grid_shapes(150, 46) == [(10, 15), (6, 25), (5, 30), (3, 50), (2, 75)]
+    assert bd.grid_shapes(24, 16)[0] == (4, 6)
+    # Square and near-square candidates for a miscounted border.
+    assert bd.grid_shapes(1000, 127)[0] == (25, 40)
