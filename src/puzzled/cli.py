@@ -311,6 +311,21 @@ def print_misranked(ev, prefix: str = "") -> None:
         )
 
 
+def print_calibration(posterior, correct, prefix: str = "") -> None:
+    """Rank-1 posterior per side in bins; with ground truth (correct per side) against the
+    actual hit rate."""
+    from puzzled import calibrate
+
+    p = f"{prefix:<10}" if prefix else ""
+    parts = []
+    for lo, hi, n, pred, actual in calibrate.calibration_table(
+        posterior, correct if correct is not None else posterior
+    ):
+        hit = f" -> {actual:.3f}" if correct is not None else ""
+        parts.append(f"[{lo:g}, {hi:g}) {n}: {pred:.3f}{hit}")
+    print(f"{p}rank-1    posterior per side: " + "; ".join(parts))
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     import time
 
@@ -336,7 +351,7 @@ def cmd_score(args: argparse.Namespace) -> int:
             calibrate.PairScore(
                 tab=m.tab,
                 blank=m.blank,
-                geo=m.score,
+                geo=pz.px_to_mm(m.score),
                 diff=f["diff"],
                 mgc=f["mgc"],
                 overlap=f["overlap"],
@@ -356,27 +371,47 @@ def cmd_score(args: argparse.Namespace) -> int:
         truth_map[f"{b}/{j}"] = f"{a}/{i}"
 
     features = calibrate.DEFAULT_FEATURES
+    tabs = [s.tab for s in scores]
+    blanks = [s.blank for s in scores]
     x = np.array([s.values(features) for s in scores])
     y = np.array([truth_map.get(s.tab) == s.blank for s in scores], float)
+    model_path = pz.work_dir / calibrate.MODEL_FILE
     if args.model:
         model = calibrate.load_model(args.model)
-        print(f"model     {args.model} ({model.positives} true pairs)")
+        print(f"model     {args.model} ({model.positives} {model.labels} positives)")
         x = np.array([s.values(model.features) for s in scores])
-    elif has_truth:
+    elif args.truth:
+        if not has_truth:
+            print("error: --truth needs ground truth", file=sys.stderr)
+            return 1
         model = calibrate.fit(x, y, features, args.reg)
-        path = pz.work_dir / calibrate.MODEL_FILE
-        calibrate.save_model(path, model)
+        calibrate.save_model(model_path, model)
         print(
-            f"model     fitted on {model.positives} true / {model.negatives} wrong pairs -> {path}"
+            f"model     fitted on {model.positives} true / {model.negatives} wrong pairs "
+            f"-> {model_path}"
         )
     else:
-        print("error: no ground truth to fit a model, pass --model", file=sys.stderr)
-        return 1
+        result = calibrate.self_calibrate(
+            x, tabs, blanks, features, args.reg, args.margin, truth=y if has_truth else None
+        )
+        model = result.model
+        for n, r in enumerate(result.rounds):
+            precision = f", precision {r.precision:.1%}" if has_truth else ""
+            print(
+                f"pseudo    round {n}: {r.positives} positives, {r.negatives} negatives{precision}"
+            )
+        state = "converged" if result.converged else "NOT converged"
+        print(f"em        {result.em_iterations} iterations, {state}")
+        calibrate.save_model(model_path, model)
+        print(f"model     self-calibrated -> {model_path}")
     weights = ", ".join(f"{f} {w:.2f}" for f, w in zip(model.features, model.weights, strict=True))
     print(f"model     weights (standardized log inputs): {weights}, bias {model.bias:.2f}")
-    for s, v in zip(scores, model.llr(x), strict=True):
+    llr = model.llr(x)
+    for s, v in zip(scores, llr, strict=True):
         s.llr = float(v)
     calibrate.save_scores(pz, scores, model)
+    _, posterior, best = calibrate.rank1_posteriors(llr, tabs, blanks)
+    print_calibration(posterior, y[best] if has_truth else None, "model")
 
     if args.show:
         by_pair = {(m.tab, m.blank): m for m in matches}
@@ -389,12 +424,18 @@ def cmd_score(args: argparse.Namespace) -> int:
     if not has_truth:
         return 0
 
-    if args.model:
-        # The given model was fitted elsewhere: its scores need no cross-validation.
-        print(f"truth     {len(truth)} pairs; given model:")
-        ev = geometry.evaluate(sorted(scores, key=lambda s: s.score), truth)
-        print_evaluation(ev, "model", negate=True)
-        print_misranked(ev, "model")
+    print(f"truth     {len(truth)} pairs; {model.labels} model:")
+    ev = geometry.evaluate(sorted(scores, key=lambda s: s.score), truth)
+    print_evaluation(ev, "model", negate=True)
+    print_misranked(ev, "model")
+    if model.labels != "truth" or args.model:
+        reference = calibrate.fit(x, y, model.features, args.reg)
+        _, posterior, best = calibrate.rank1_posteriors(reference.llr(x), tabs, blanks)
+        weights = ", ".join(f"{w:.2f}" for w in reference.weights)
+        print(
+            f"truth     model fitted on ground truth: weights {weights}, bias {reference.bias:.2f}"
+        )
+        print_calibration(posterior, y[best], "truth")
 
     # Out-of-fold scores (one fold per tab side), so that the evaluation is not optimistic.
     print(f"truth     {len(truth)} pairs; cross-validated (leave one tab side out):")
@@ -539,9 +580,20 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("score", help="colour features and calibrated pair scores (phase 5)")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
-        "--model", type=Path, help="calibration model (default: fit on this puzzle's ground truth)"
+        "--model", type=Path, help="calibration model (default: self-calibrate on this puzzle)"
+    )
+    p.add_argument(
+        "--truth",
+        action="store_true",
+        help="fit the model on ground truth (default: self-calibrate)",
     )
     p.add_argument("--reg", type=float, default=1.0, help="L2 regularization of the model fit")
+    p.add_argument(
+        "--margin",
+        type=float,
+        default=1.0,
+        help="self-calibration: LLR lead over the second best candidate for a pseudo-label",
+    )
     p.add_argument(
         "--show", action="append", metavar="SIDE", help="write seam strips of a side, e.g. 1-04/0"
     )

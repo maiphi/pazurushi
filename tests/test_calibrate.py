@@ -40,6 +40,21 @@ def test_regularization_shrinks_weights() -> None:
     assert np.abs(strong.weights).sum() < 0.5 * np.abs(weak.weights).sum()
 
 
+def test_soft_labels_equal_duplicated_samples() -> None:
+    rng = np.random.default_rng(5)
+    z = rng.normal(0.0, 1.0, (300, 2))
+    # Soft targets q are the same as a positive copy of every sample with weight q and a
+    # negative one with weight 1 - q; emulate the weights by repetition (q in steps of 0.1).
+    reps = rng.integers(0, 11, 300)
+    z2 = np.vstack([np.repeat(z, reps, axis=0), np.repeat(z, 10 - reps, axis=0)])
+    y2 = np.concatenate([np.ones(reps.sum()), np.zeros((10 - reps).sum())])
+    w_soft, b_soft = calibrate.fit_logistic(z, reps / 10, reg=0.5)
+    # Ten times the samples: the log-loss is ten times larger, so is the equivalent penalty.
+    w_dup, b_dup = calibrate.fit_logistic(z2, y2, reg=0.5 * 10)
+    np.testing.assert_allclose(w_soft, w_dup, atol=1e-6)
+    assert abs(b_soft - b_dup) < 1e-6
+
+
 def test_cross_validation_and_model_roundtrip(tmp_path: Path) -> None:
     rng = np.random.default_rng(3)
     x, y = gaussian_data(rng, 50, 500)
@@ -54,3 +69,56 @@ def test_cross_validation_and_model_roundtrip(tmp_path: Path) -> None:
     loaded = calibrate.load_model(path)
     np.testing.assert_allclose(loaded.llr(x), model.llr(x))
     assert loaded.features == ("a", "b")
+
+
+def matching_candidates(rng, n_pairs=200, k=10):
+    """Tab i's partner is blank i; each tab also gets k - 1 random wrong blanks. Scores as in
+    gaussian_data (log space: true N(-1, 1), wrong N(1, 1))."""
+    tabs, blanks, y = [], [], []
+    for i in range(n_pairs):
+        others = rng.choice(np.delete(np.arange(n_pairs), i), k - 1, replace=False)
+        for j in [i, *others]:
+            tabs.append(f"t{i}")
+            blanks.append(f"b{j}")
+            y.append(float(i == j))
+    y = np.array(y)
+    z = np.where(
+        y[:, None] > 0.5, rng.normal(-1.0, 1.0, (len(y), 2)), rng.normal(1.0, 1.0, (len(y), 2))
+    )
+    return np.exp(z), tabs, blanks, y
+
+
+def test_pseudo_labels_take_clear_mutual_best_and_their_rivals() -> None:
+    tabs = ["A", "A", "C", "C"]
+    blanks = ["B", "D", "B", "D"]
+    llr = np.array([5.0, 1.0, 2.0, 1.5])
+    # A-B is best for A and B with margin >= 3; C-D is best for D (1.5 > 1.0) and for C? No:
+    # C prefers B (2.0), which is not mutual.
+    labels = calibrate.pseudo_labels(llr, tabs, blanks, margin=1.0)
+    np.testing.assert_array_equal(labels, [1, 0, 0, -1])
+    # A margin larger than B's lead over its second best (5 - 2 = 3) leaves nothing labelled.
+    np.testing.assert_array_equal(calibrate.pseudo_labels(llr, tabs, blanks, 3.5), [-1] * 4)
+
+
+def test_self_calibration_matches_ground_truth_fit() -> None:
+    rng = np.random.default_rng(4)
+    x, tabs, blanks, y = matching_candidates(rng)
+    result = calibrate.self_calibrate(x, tabs, blanks, ("a", "b"), truth=y)
+    model = result.model
+    reference = calibrate.fit(x, y, ("a", "b"))
+    assert model.labels == "pseudo"
+    assert result.converged
+    assert result.rounds[0].precision > 0.98
+    assert result.rounds[-1].positives > 0.5 * len(set(tabs))
+    # Same LLR as with ground truth (slope and intercept in log space), although only ~89 % of
+    # the sides have their partner ranked first: the pseudo-labels alone would be too steep.
+    slope = model.weights / model.std
+    np.testing.assert_allclose(slope, reference.weights / reference.std, rtol=0.15)
+    grid = np.exp(rng.uniform(-2, 2, (200, 2)))
+    np.testing.assert_allclose(model.llr(grid), reference.llr(grid), atol=0.7)
+
+    keys, post, best = calibrate.rank1_posteriors(model.llr(x), tabs, blanks)
+    assert len(keys) == len(set(tabs)) + len(set(blanks))
+    table = calibrate.calibration_table(post, y[best])
+    assert sum(row[2] for row in table) == len(keys)
+    assert all(0.0 <= row[3] <= 1.0 and 0.0 <= row[4] <= 1.0 for row in table)
