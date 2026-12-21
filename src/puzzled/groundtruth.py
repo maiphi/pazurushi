@@ -1,5 +1,8 @@
 """Phase 3: ground truth from a scan of the assembled puzzle.
 
+Puzzles larger than the scanner are scanned in overlapping tiles, which are stitched into one
+mosaic first (see mosaic.py); everything below works on that mosaic.
+
 Every piece is located in the assembled scan by template matching (same scale, so only position
 and rotation are unknown):
 
@@ -28,13 +31,14 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from puzzled import sides as sides_mod
-from puzzled.puzzle import Puzzle
+from puzzled.puzzle import IMAGE_SUFFIXES, Puzzle
 from puzzled.segment import DEBUG_DIR, Piece
 from puzzled.sides import PieceSides
 
 SOLUTION_FILE = "solution.json"
-DEFAULT_IMAGE = "assembled.png"
-FORMAT_VERSION = 1
+# Version 2: list of images (tiles) with their transforms into the mosaic.
+FORMAT_VERSION = 2
+READABLE_VERSIONS = (1, 2)
 
 
 @dataclass(frozen=True)
@@ -341,10 +345,25 @@ def seam_residuals(
 # --- persistence -----------------------------------------------------------------------------
 
 
-def save(puzzle: Puzzle, solution: Solution, image: Path) -> Path:
+def default_images(puzzle: Puzzle) -> list[Path]:
+    """Images of the assembled puzzle: all images directly in ground_truth/, sorted by name.
+    Several images are tiles that are stitched into a mosaic."""
+    d = puzzle.ground_truth_dir
+    if not d.is_dir():
+        return []
+    return sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
+
+
+def save(
+    puzzle: Puzzle, solution: Solution, images: list[Path], transforms: list[np.ndarray]
+) -> Path:
+    """Poses are in mosaic coordinates; transforms map each image's pixels into the mosaic."""
     doc = {
         "version": FORMAT_VERSION,
-        "image": image.relative_to(puzzle.root).as_posix(),
+        "images": [
+            {"path": _relative(puzzle, p), "transform": m.tolist()}
+            for p, m in zip(images, transforms, strict=True)
+        ],
         "pieces": {
             pid: {
                 "position": pose.position,
@@ -362,10 +381,17 @@ def save(puzzle: Puzzle, solution: Solution, image: Path) -> Path:
     return path
 
 
+def _relative(puzzle: Puzzle, path: Path) -> str:
+    path = path.resolve()
+    return (
+        path.relative_to(puzzle.root).as_posix() if path.is_relative_to(puzzle.root) else str(path)
+    )
+
+
 def load(puzzle: Puzzle) -> Solution:
     path = puzzle.ground_truth_dir / SOLUTION_FILE
     doc = json.loads(path.read_text())
-    if doc.get("version") != FORMAT_VERSION:
+    if doc.get("version") not in READABLE_VERSIONS:
         raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
     poses = {
         pid: Pose(

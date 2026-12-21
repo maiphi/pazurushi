@@ -41,7 +41,7 @@ def test_ground_truth_end_to_end(tmp_path: Path) -> None:
     seams = groundtruth.seam_residuals(pieces, all_sides, solution)
     assert max(seams.values()) < 0.5
 
-    groundtruth.save(pz, solution, pz.ground_truth_dir / "assembled.png")
+    groundtruth.save(pz, solution, [pz.ground_truth_dir / "assembled.png"], [np.eye(2, 3)])
     loaded = groundtruth.load(pz)
     assert loaded.pairs == solution.pairs
     assert loaded.cells == solution.cells

@@ -151,16 +151,35 @@ def cmd_sides(args: argparse.Namespace) -> int:
 
 
 def cmd_groundtruth(args: argparse.Namespace) -> int:
-    from puzzled import groundtruth, segment, sides
+    from puzzled import groundtruth, mosaic, segment, sides
 
     pz = puzzle.load(args.puzzle_dir)
-    image = args.image or pz.ground_truth_dir / groundtruth.DEFAULT_IMAGE
-    assembled = cv2_imread(image)
+    images = args.image or groundtruth.default_images(pz)
+    if not images:
+        print(f"error: no images in {pz.ground_truth_dir}", file=sys.stderr)
+        return 1
+    tiles = [cv2_imread(p) for p in images]
+    try:
+        stitched = mosaic.stitch(tiles)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if len(tiles) > 1:
+        h, w = stitched.image.shape[:2]
+        print(f"mosaic    {len(tiles)} tiles -> {w} x {h} px")
+        for link in stitched.links:
+            print(
+                f"link      {images[link.i].name} - {images[link.j].name}: "
+                f"{link.inliers} matches, residual {link.rms:.2f} px"
+            )
+        for warning in stitched.warnings:
+            print(f"warning   {warning}")
+    assembled = stitched.image
     pieces = segment.load(pz)
     all_sides = sides.load(pz)
     params = groundtruth.GroundTruthParams()
     solution = groundtruth.solve(pz, pieces, all_sides, assembled, params)
-    path = groundtruth.save(pz, solution, image.resolve())
+    path = groundtruth.save(pz, solution, images, stitched.transforms)
 
     scores = [p.score for p in solution.poses.values()]
     worst = min(solution.poses.values(), key=lambda p: p.score)
@@ -185,6 +204,10 @@ def cmd_groundtruth(args: argparse.Namespace) -> int:
         print(f"warning   {warning}")
     if args.debug:
         print(f"debug     {groundtruth.write_debug(pz, pieces, all_sides, solution, assembled)}")
+        if len(tiles) > 1:
+            out = pz.ground_truth_dir / "debug" / "mosaic.png"
+            cv2_imwrite(out, mosaic.draw_tiles(stitched, [t.shape[:2] for t in tiles]))
+            print(f"debug     {out}")
     print(f"saved     {path}")
     return 0
 
@@ -384,6 +407,14 @@ def cv2_imread(path: Path):
     return img
 
 
+def cv2_imwrite(path: Path, img) -> None:
+    import cv2
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(path), img):
+        raise puzzle.PuzzleError(f"cannot write image {path}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="puzzled", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -414,7 +445,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("groundtruth", help="locate pieces in the assembled puzzle (phase 3)")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
-        "--image", type=Path, help="assembled scan (default: ground_truth/assembled.png)"
+        "--image",
+        type=Path,
+        action="append",
+        help="scan of the assembled puzzle, repeat for overlapping tiles "
+        "(default: all images directly in ground_truth/)",
     )
     p.add_argument("--debug", action="store_true", help="write ground_truth/debug/solution.png")
     p.set_defaults(func=cmd_groundtruth)

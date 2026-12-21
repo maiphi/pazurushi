@@ -1,0 +1,270 @@
+"""Stitching of overlapping scans (tiles) of the assembled puzzle into one mosaic.
+
+Large assembled puzzles do not fit on the scanner and are scanned in overlapping tiles at the
+same resolution, so tiles differ only by a rigid transform (rotation + translation):
+
+1. SIFT features on the puzzle area of each tile. The scan background is masked out: dust or
+   lid edges at the same scanner position in every tile would otherwise support the identity
+   transform.
+2. Every tile pair: ratio-test matches, RANSAC similarity, then a rigid least-squares fit to the
+   inliers (scale is fixed by the scan resolution; a scale far from 1 rejects the link).
+3. Global adjustment: rigid transforms of all tiles (tile 0 fixed) minimizing the distances of
+   all inlier pairs of all links at once, so that errors do not accumulate around loops of
+   tiles.
+4. Compositing without blending: every mosaic pixel comes from the tile in which it lies
+   farthest from the tile's border. Blending slightly misregistered tiles would blur seams
+   and motif.
+
+The mosaic has the orientation of tile 0; positions in it are what phase 3 reports.
+"""
+
+import math
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from scipy.optimize import least_squares
+
+from puzzled.segment import background_level, max_channel
+
+# Scans use a black background; its level is searched below this value.
+DARK_LIMIT = 64
+
+
+@dataclass(frozen=True)
+class MosaicParams:
+    max_features: int = 20000
+    # Lowe's ratio test.
+    ratio: float = 0.75
+    ransac_px: float = 3.0
+    # A tile pair is linked if at least this many matches agree.
+    min_inliers: int = 30
+    # Links with a similarity scale further from 1 are rejected (different dpi or wrong match).
+    max_scale_error: float = 0.02
+    # Puzzle area: brightest channel above the scan background + margin, eroded.
+    foreground_margin: float = 20.0
+    mask_erode_px: int = 8
+    # Inlier pairs per link used in the global adjustment.
+    adjust_points: int = 500
+
+
+@dataclass
+class Link:
+    i: int
+    j: int
+    inliers: int
+    # RMS distance of the inlier pairs after the global adjustment (px).
+    rms: float
+    # Inlier positions in tile i and tile j.
+    points_i: np.ndarray
+    points_j: np.ndarray
+
+
+@dataclass
+class Mosaic:
+    image: np.ndarray
+    # Per tile: 2x3 affine (rigid) mapping tile pixel coordinates to mosaic coordinates.
+    transforms: list[np.ndarray]
+    links: list[Link]
+    warnings: list[str]
+
+
+def rigid(angle: float, tx: float, ty: float) -> np.ndarray:
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, -s, tx], [s, c, ty]])
+
+
+def apply(m: np.ndarray, points: np.ndarray) -> np.ndarray:
+    return points @ m[:, :2].T + m[:, 2]
+
+
+def fit_rigid(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Least-squares rigid transform (Kabsch, 2D) mapping src onto dst."""
+    cs, cd = src.mean(axis=0), dst.mean(axis=0)
+    h = (src - cs).T @ (dst - cd)
+    angle = math.atan2(h[0, 1] - h[1, 0], h[0, 0] + h[1, 1])
+    m = rigid(angle, 0.0, 0.0)
+    m[:, 2] = cd - m[:, :2] @ cs
+    return m
+
+
+def foreground_mask(img: np.ndarray, params: MosaicParams) -> np.ndarray:
+    """Puzzle area of a tile: largest bright component with holes filled.
+
+    The background level is the most frequent value among dark pixels: a tile may be almost
+    entirely covered by the puzzle, whose most frequent value can be anything. Dark motif parts
+    (text, outlines) inside the puzzle become holes and are filled.
+    """
+    v = max_channel(img)
+    dark = v[v < DARK_LIMIT]
+    background = background_level(dark) if dark.size else 0.0
+    bright = (v > background + params.foreground_margin).astype(np.uint8)
+    contours, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    mask = np.zeros_like(bright)
+    if contours:
+        cv2.drawContours(mask, [max(contours, key=cv2.contourArea)], -1, 255, cv2.FILLED)
+    if params.mask_erode_px > 0:
+        k = 2 * params.mask_erode_px + 1
+        mask = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return mask
+
+
+def _features(img: np.ndarray, params: MosaicParams):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    sift = cv2.SIFT_create(nfeatures=params.max_features)
+    keypoints, descriptors = sift.detectAndCompute(gray, foreground_mask(img, params))
+    points = np.array([k.pt for k in keypoints], np.float64).reshape(-1, 2)
+    return points, descriptors
+
+
+def match_tiles(
+    a: tuple[np.ndarray, np.ndarray], b: tuple[np.ndarray, np.ndarray], params: MosaicParams
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Inlier point pairs (in a, in b) of a consistent rigid transform, or None."""
+    pa, da = a
+    pb, db = b
+    if da is None or db is None or len(pa) < 2 or len(pb) < 2:
+        return None
+    knn = cv2.BFMatcher(cv2.NORM_L2).knnMatch(db, da, k=2)
+    good = [m[0] for m in knn if len(m) == 2 and m[0].distance < params.ratio * m[1].distance]
+    if len(good) < params.min_inliers:
+        return None
+    src = pb[[m.queryIdx for m in good]]
+    dst = pa[[m.trainIdx for m in good]]
+    sim, inliers = cv2.estimateAffinePartial2D(
+        src, dst, method=cv2.RANSAC, ransacReprojThreshold=params.ransac_px, maxIters=5000
+    )
+    if sim is None:
+        return None
+    scale = math.hypot(sim[0, 0], sim[1, 0])
+    inl = inliers.ravel().astype(bool)
+    if abs(scale - 1.0) > params.max_scale_error or inl.sum() < params.min_inliers:
+        return None
+    # Rigid refit; drop matches that only fitted thanks to the scale freedom.
+    src, dst = src[inl], dst[inl]
+    m = fit_rigid(src, dst)
+    ok = np.linalg.norm(apply(m, src) - dst, axis=1) < params.ransac_px
+    if ok.sum() < params.min_inliers:
+        return None
+    return dst[ok], src[ok]
+
+
+def _spanning_transforms(n: int, links: list[Link]) -> list[np.ndarray | None]:
+    """Initial tile -> tile 0 transforms along a maximum spanning tree (by inlier count)."""
+    transforms: list[np.ndarray | None] = [None] * n
+    transforms[0] = rigid(0.0, 0.0, 0.0)
+    while True:
+        best = None
+        for link in links:
+            for known, new, pk, pn in (
+                (link.i, link.j, link.points_i, link.points_j),
+                (link.j, link.i, link.points_j, link.points_i),
+            ):
+                if (
+                    transforms[known] is not None
+                    and transforms[new] is None
+                    and (best is None or link.inliers > best[0])
+                ):
+                    best = (link.inliers, known, new, pk, pn)
+        if best is None:
+            return transforms
+        _, known, new, pk, pn = best
+        transforms[new] = fit_rigid(pn, apply(transforms[known], pk))
+
+
+def _adjust(
+    transforms: list[np.ndarray], links: list[Link], params: MosaicParams
+) -> list[np.ndarray]:
+    """Joint refinement of all tile transforms except tile 0."""
+    n = len(transforms)
+    rng = np.random.default_rng(0)
+    subsets = []
+    for link in links:
+        k = len(link.points_i)
+        idx = rng.choice(k, min(k, params.adjust_points), replace=False)
+        subsets.append((link.i, link.j, link.points_i[idx], link.points_j[idx]))
+
+    def unpack(x: np.ndarray) -> list[np.ndarray]:
+        out = [transforms[0]]
+        for t in range(1, n):
+            out.append(rigid(*x[3 * (t - 1) : 3 * t]))
+        return out
+
+    def residuals(x: np.ndarray) -> np.ndarray:
+        ms = unpack(x)
+        return np.concatenate(
+            [(apply(ms[i], pi) - apply(ms[j], pj)).ravel() for i, j, pi, pj in subsets]
+        )
+
+    x0 = np.concatenate([[math.atan2(m[1, 0], m[0, 0]), m[0, 2], m[1, 2]] for m in transforms[1:]])
+    if len(x0) == 0:
+        return transforms
+    result = least_squares(residuals, x0, loss="soft_l1", f_scale=1.0)
+    return unpack(result.x)
+
+
+def _composite(tiles: list[np.ndarray], transforms: list[np.ndarray]) -> tuple:
+    corners = []
+    for tile, m in zip(tiles, transforms, strict=True):
+        h, w = tile.shape[:2]
+        corners.append(apply(m, np.array([[0, 0], [w, 0], [w, h], [0, h]], float)))
+    allc = np.vstack(corners)
+    lo = np.floor(allc.min(axis=0))
+    hi = np.ceil(allc.max(axis=0))
+    size = (int(hi[0] - lo[0]), int(hi[1] - lo[1]))
+    shifted = []
+    image = np.zeros((size[1], size[0], 3), np.uint8)
+    best = np.zeros((size[1], size[0]), np.float32)
+    for tile, m in zip(tiles, transforms, strict=True):
+        m = m.copy()
+        m[:, 2] -= lo
+        shifted.append(m)
+        h, w = tile.shape[:2]
+        inside = np.zeros((h + 2, w + 2), np.uint8)
+        inside[1:-1, 1:-1] = 1
+        dist = cv2.distanceTransform(inside, cv2.DIST_L2, 5)[1:-1, 1:-1]
+        wd = cv2.warpAffine(dist, m, size, flags=cv2.INTER_LINEAR)
+        wi = cv2.warpAffine(tile, m, size, flags=cv2.INTER_LINEAR)
+        take = wd > best
+        image[take] = wi[take]
+        best[take] = wd[take]
+    return image, shifted
+
+
+def stitch(tiles: list[np.ndarray], params: MosaicParams | None = None) -> Mosaic:
+    params = params or MosaicParams()
+    if len(tiles) == 1:
+        return Mosaic(image=tiles[0], transforms=[rigid(0.0, 0.0, 0.0)], links=[], warnings=[])
+    features = [_features(t, params) for t in tiles]
+    links = []
+    for i in range(len(tiles)):
+        for j in range(i + 1, len(tiles)):
+            pairs = match_tiles(features[i], features[j], params)
+            if pairs is not None:
+                links.append(Link(i, j, len(pairs[0]), math.nan, pairs[0], pairs[1]))
+    initial = _spanning_transforms(len(tiles), links)
+    missing = [k for k, m in enumerate(initial) if m is None]
+    if missing:
+        raise ValueError(f"tiles {missing} share no consistent overlap with tile 0")
+    transforms = _adjust(initial, links, params)
+    warnings = []
+    for link in links:
+        d = apply(transforms[link.i], link.points_i) - apply(transforms[link.j], link.points_j)
+        link.rms = float(np.sqrt(np.mean(np.sum(d**2, axis=1))))
+        if link.rms > params.ransac_px / 2:
+            warnings.append(f"tiles {link.i}-{link.j}: residual {link.rms:.2f} px after adjustment")
+    image, transforms = _composite(tiles, transforms)
+    return Mosaic(image=image, transforms=transforms, links=links, warnings=warnings)
+
+
+def draw_tiles(mosaic: Mosaic, shapes: list[tuple[int, int]]) -> np.ndarray:
+    """Mosaic with the outline and number of every tile."""
+    img = mosaic.image.copy()
+    colors = [(0, 255, 255), (255, 0, 255), (255, 255, 0), (0, 128, 255), (128, 255, 0)]
+    for k, (m, (h, w)) in enumerate(zip(mosaic.transforms, shapes, strict=True)):
+        c = apply(m, np.array([[0, 0], [w, 0], [w, h], [0, h]], float))
+        color = colors[k % len(colors)]
+        cv2.polylines(img, [np.round(c).astype(np.int32)], True, color, 2, cv2.LINE_AA)
+        x, y = np.round(c[0] + 10).astype(int)
+        cv2.putText(img, str(k), (x, y + 30), cv2.FONT_HERSHEY_SIMPLEX, 1.2, color, 2)
+    return img
