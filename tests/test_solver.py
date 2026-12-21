@@ -134,3 +134,32 @@ def test_assist_recalibrates_without_changing_the_board() -> None:
     assert seen == sorted(seen)
     assert board.table.llr == before
     assert a.board.cells == true_board.cells
+
+
+def frame_situation():
+    """A 4 x 4 puzzle with only the corner (0, 0) placed and a wrong piece that fits the side
+    constraints of (0, 1)."""
+    for seed in range(50):
+        frame, kinds, scores, truth = logical_puzzle(4, 4, seed=seed)
+        board = bd.Board(frame, kinds, bd.PairTable(scores))
+        board.place((0, 0), truth[0, 0])
+        for pid in board.free_pieces():
+            for r in range(4):
+                p = bd.Placement(pid, r)
+                if pid != truth[0, 1].piece and board.placement_llr((0, 1), p) > -np.inf:
+                    return board, truth, p
+    raise AssertionError("no seed with a competitor")
+
+
+def test_deep_lookahead_closes_loops_with_two_unknown_cells() -> None:
+    board, truth, wrong = frame_situation()
+    left = truth[0, 0]
+    a = f"{left.piece}/{left.side(bd.RIGHT)}"
+    b = f"{wrong.piece}/{wrong.side(bd.LEFT)}"
+    key = (a, b) if (a, b) in board.table.llr else (b, a)
+    board.table.llr[key] = 6.0
+    # Only the corner is placed: no loop with a single unknown cell exists.
+    shallow = solver.Search(board, solver.SolverParams(lookahead=True, lookahead_deep=False))
+    deep = solver.Search(board, solver.SolverParams(lookahead=True))
+    assert shallow.hypotheses((0, 1))[0].placement == wrong
+    assert deep.hypotheses((0, 1))[0].placement == truth[0, 1]

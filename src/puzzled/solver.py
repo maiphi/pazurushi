@@ -72,6 +72,12 @@ class SolverParams:
     loop_neighbours: int = 2
     # Factor on the lookahead term.
     lookahead_weight: float = 0.5
+    # Where no loop has a single unknown cell (e.g. along the frame), loops with two unknown
+    # cells: the best ``deep_top`` pieces for the cell next to the hypothesis are tried.
+    lookahead_deep: bool = True
+    deep_top: int = 5
+    # Extra factor on the term of loops with two unknown cells (noisier than single ones).
+    deep_weight: float = 1.0
 
 
 class Candidates:
@@ -205,15 +211,18 @@ class Search:
                 continue
             if board.occupied_neighbours(n) + 1 >= self.params.loop_neighbours:
                 loops.append((n, log_evidence(board, n, self.candidates)))
-        if not loops:
+        blocks = [] if loops or not self.params.lookahead_deep else self._open_blocks(cell)
+        if not loops and not blocks:
             return 0.0
         terms = []
         for h in refined:
             board.place(cell, h.placement)
-            term = self.params.lookahead_weight * sum(
-                log_evidence(board, n, self.candidates) - base for n, base in loops
+            term = sum(log_evidence(board, n, self.candidates) - base for n, base in loops)
+            term += self.params.deep_weight * sum(
+                self._block_term(v, dg, base) for v, dg, base in blocks
             )
             board.remove(cell)
+            term *= self.params.lookahead_weight
             h.score = h.llr + term
             terms.append(term)
         # Hypotheses that make a loop cell unfillable are impossible (-inf); the others and the
@@ -223,6 +232,54 @@ class Search:
         for h in hyps[len(refined) :]:
             h.score = h.llr + rest
         return rest
+
+    def _open_blocks(self, cell: Cell) -> list[tuple[Cell, Cell, float]]:
+        """2x2 blocks with the cell, one occupied neighbour a of it and two empty cells: v next
+        to the cell and dg diagonal to it (next to v and a). Returns (v, dg, evidence of dg
+        without v)."""
+        board = self.board
+        out = []
+        for da in STEP:
+            a = neighbour(cell, da)
+            if a not in board.cells:
+                continue
+            for dv in ((da + 1) % 4, (da + 3) % 4):
+                v, dg = neighbour(cell, dv), neighbour(a, dv)
+                if not (board.frame.contains(v) and board.frame.contains(dg)):
+                    continue
+                if v in board.cells or dg in board.cells:
+                    continue
+                out.append((v, dg, log_evidence(board, dg, self.candidates)))
+        return out
+
+    def _block_term(self, v: Cell, dg: Cell, base: float) -> float:
+        """Loop with two unknown cells, with the hypothesis placed: expected gain in evidence
+        for dg from a piece x on v, over the posterior of x given the hypothesis. A true
+        hypothesis makes the true x likely, which then lets dg close the loop with a; a wrong
+        one only offers pieces x that belong elsewhere."""
+        board = self.board
+        xs, lump = enumerate_hypotheses(board, v, self.candidates)
+        if not xs:
+            return 0.0
+        xs.sort(key=lambda h: -h.llr)
+        llrs = np.array([x.llr for x in xs] + [lump])
+        gains = np.zeros(len(llrs))
+        for k, x in enumerate(xs[: self.params.deep_top]):
+            board.place(v, x.placement)
+            gains[k] = log_evidence(board, dg, self.candidates) - base
+            board.remove(v)
+        top = llrs.max()
+        if top == -math.inf:
+            return 0.0
+        with np.errstate(invalid="ignore"):
+            weighted = llrs + gains
+        weighted = np.where(np.isnan(weighted), -math.inf, weighted)
+        num = weighted.max()
+        if num == -math.inf:
+            return -math.inf
+        return float(
+            num + math.log(np.exp(weighted - num).sum()) - top - math.log(np.exp(llrs - top).sum())
+        )
 
     def best(self) -> tuple[Cell, list[Hypothesis]] | None:
         """The frontier cell whose best hypothesis is most certain."""
