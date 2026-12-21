@@ -7,58 +7,11 @@ import synth
 
 from puzzled import groundtruth, puzzle, segment, sides
 
-ROWS, COLS, CELL = 2, 3, 120.0
-MARGIN = 60  # around the assembled puzzle
-
-
-def background(shape, seed):
-    return np.random.default_rng(seed).integers(1, 8, size=(*shape, 3)).astype(np.float32)
-
-
-def build(tmp_path: Path) -> dict[tuple[int, int], float]:
-    """Writes a puzzle directory; returns the rotation applied to each piece in the scan."""
-    grid = synth.grid_puzzle(ROWS, COLS, CELL, seed=3)
-    shape = (int(ROWS * CELL) + 2 * MARGIN, int(COLS * CELL) + 2 * MARGIN)
-    texture = synth.motif(shape, seed=4)
-
-    assembled = background(shape, 1)
-    for outline, _ in grid.values():
-        cov = synth.coverage(outline + MARGIN, shape)[..., None]
-        assembled = assembled * (1 - cov) + texture * cov
-
-    # Scan: pieces in reading order of (r, c), each rotated about its centre.
-    slot = 260
-    scan_shape = (ROWS * slot, COLS * slot)
-    scan = background(scan_shape, 2)
-    rng = np.random.default_rng(5)
-    angles = {}
-    for (r, c), (outline, _) in grid.items():
-        angle = float(rng.uniform(-20, 20) + 90 * rng.integers(0, 4))
-        angles[(r, c)] = angle
-        center = np.array([(c + 0.5) * CELL, (r + 0.5) * CELL]) + MARGIN
-        target = np.array([(c + 0.5) * slot, (r + 0.5) * slot])
-        cov = synth.coverage(outline + MARGIN, shape)[..., None]
-        m = cv2.getRotationMatrix2D((float(center[0]), float(center[1])), angle, 1.0)
-        m[:, 2] += target - center
-        size = scan_shape[::-1]
-        piece_rgb = cv2.warpAffine(texture * cov, m, size, flags=cv2.INTER_LINEAR)
-        piece_cov = cv2.warpAffine(cov[..., 0], m, size, flags=cv2.INTER_LINEAR)[..., None]
-        scan = scan * (1 - piece_cov) + piece_rgb
-
-    cv2.imwrite(str(tmp_path / "T1.png"), np.round(scan).astype(np.uint8))
-    (tmp_path / "ground_truth").mkdir()
-    cv2.imwrite(
-        str(tmp_path / "ground_truth" / "assembled.png"), np.round(assembled).astype(np.uint8)
-    )
-    (tmp_path / puzzle.PUZZLE_FILE).write_text(
-        f'name = "synthetic"\npiece_count = {ROWS * COLS}\ndpi = 100\nscans = ["T1.png"]\n'
-        f"rows = {ROWS}\ncols = {COLS}\n"
-    )
-    return angles
+ROWS, COLS, CELL, MARGIN = synth.ROWS, synth.COLS, synth.CELL, synth.MARGIN
 
 
 def test_ground_truth_end_to_end(tmp_path: Path) -> None:
-    angles = build(tmp_path)
+    angles = synth.puzzle_dir(tmp_path)
     pz = puzzle.load(tmp_path)
 
     scan = segment.read_scan(pz.scans[0])

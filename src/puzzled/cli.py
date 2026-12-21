@@ -222,31 +222,156 @@ def cmd_match(args: argparse.Namespace) -> int:
     if not has_truth:
         return 0
     ev = geometry.evaluate(matches, truth)
+    print(f"truth     {ev.pairs} pairs, {ev.sides} sides")
+    print_evaluation(ev)
+    for k in (5, 10):
+        print(f"features  recall@{k} {geometry.feature_recall(curves, truth, k):.1%}")
+    print_misranked(ev)
+    return 0
+
+
+def print_evaluation(ev, prefix: str = "", negate: bool = False) -> None:
+    """Ranking metrics of a geometry.Evaluation. negate: scores are costs of the form -llr and
+    are printed as llr (higher is better)."""
+    p = f"{prefix:<10}" if prefix else ""
     missing = sum(r is None for r in ev.ranks.values())
     ranks = sorted(r for r in ev.ranks.values() if r is not None)
-    print(f"truth     {ev.pairs} pairs, {ev.sides} sides")
     print(
-        f"top-1     {ev.top(1):.1%}   top-3 {ev.top(3):.1%}   top-5 {ev.top(5):.1%}   "
+        f"{p}top-1     {ev.top(1):.1%}   top-3 {ev.top(3):.1%}   top-5 {ev.top(5):.1%}   "
         f"top-20 {ev.top(20):.1%}"
     )
     if ranks:
-        print(f"rank      median {ranks[len(ranks) // 2]}, worst {ranks[-1]}, not found {missing}")
+        print(
+            f"{p}rank      median {ranks[len(ranks) // 2]}, worst {ranks[-1]}, not found {missing}"
+        )
     print(
-        f"mutual    {ev.mutual_best}/{ev.pairs} true pairs are mutual best, "
+        f"{p}mutual    {ev.mutual_best}/{ev.pairs} true pairs are mutual best, "
         f"{ev.false_mutual_best} false mutual best"
     )
-    if ev.true_scores:
+    if not ev.true_scores:
+        return
+    if negate:
+        t = sorted(-v for v in ev.true_scores)
+        f = sorted((-v for v in ev.best_false_scores), reverse=True)
+        print(f"{p}llr       true pairs: min {t[0]:.1f}, median {t[len(t) // 2]:.1f}")
+        print(
+            f"{p}llr       best wrong candidate per side: max {f[0]:.1f}, "
+            f"median {f[len(f) // 2]:.1f}"
+        )
+    else:
         t = sorted(ev.true_scores)
         f = sorted(ev.best_false_scores)
-        print(f"score     true pairs: median {t[len(t) // 2]:.2f}, max {t[-1]:.2f}")
+        print(f"{p}score     true pairs: median {t[len(t) // 2]:.2f}, max {t[-1]:.2f}")
         print(
-            f"score     best wrong candidate per side: min {f[0]:.2f}, median {f[len(f) // 2]:.2f}"
+            f"{p}score     best wrong candidate per side: min {f[0]:.2f}, "
+            f"median {f[len(f) // 2]:.2f}"
         )
-    for k in (5, 10):
-        print(f"features  recall@{k} {geometry.feature_recall(curves, truth, k):.1%}")
+
+
+def print_misranked(ev, prefix: str = "") -> None:
+    p = f"{prefix:<10}" if prefix else ""
     bad = sorted(((r or 999, key) for key, r in ev.ranks.items() if r != 1), reverse=True)
     if bad:
-        print("not top-1 " + ", ".join(f"{key} (rank {r if r != 999 else '-'})" for r, key in bad))
+        print(
+            f"{p}not top-1 " + ", ".join(f"{key} (rank {r if r != 999 else '-'})" for r, key in bad)
+        )
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    import time
+
+    import numpy as np
+
+    from puzzled import calibrate, color, geometry, groundtruth, segment, sides
+
+    pz = puzzle.load(args.puzzle_dir)
+    pieces = segment.load(pz)
+    all_sides = sides.load(pz)
+    matches = geometry.load(pz)
+    params = color.ColorParams()
+    start = time.perf_counter()
+    strips = color.side_strips(pz, pieces, all_sides, params)
+    scores = []
+    skipped = []
+    for m in matches:
+        f = color.compare(strips[m.tab], strips[m.blank], m, params)
+        if f is None:
+            skipped.append(f"{m.tab}+{m.blank}")
+            continue
+        scores.append(
+            calibrate.PairScore(
+                tab=m.tab,
+                blank=m.blank,
+                geo=m.score,
+                diff=f["diff"],
+                mgc=f["mgc"],
+                overlap=f["overlap"],
+                llr=0.0,
+            )
+        )
+    elapsed = time.perf_counter() - start
+    print(f"colour    {len(strips)} sides, {len(scores)} pairs in {elapsed:.1f} s")
+    if skipped:
+        print(f"warning   too little colour overlap, dropped: {', '.join(skipped)}")
+
+    has_truth = (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists()
+    truth = groundtruth.load(pz).pairs if has_truth else []
+    truth_map: dict[str, str] = {}
+    for a, i, b, j in truth:
+        truth_map[f"{a}/{i}"] = f"{b}/{j}"
+        truth_map[f"{b}/{j}"] = f"{a}/{i}"
+
+    features = calibrate.DEFAULT_FEATURES
+    x = np.array([s.values(features) for s in scores])
+    y = np.array([truth_map.get(s.tab) == s.blank for s in scores], float)
+    if args.model:
+        model = calibrate.load_model(args.model)
+        print(f"model     {args.model} ({model.positives} true pairs)")
+        x = np.array([s.values(model.features) for s in scores])
+    elif has_truth:
+        model = calibrate.fit(x, y, features, args.reg)
+        path = pz.work_dir / calibrate.MODEL_FILE
+        calibrate.save_model(path, model)
+        print(
+            f"model     fitted on {model.positives} true / {model.negatives} wrong pairs -> {path}"
+        )
+    else:
+        print("error: no ground truth to fit a model, pass --model", file=sys.stderr)
+        return 1
+    weights = ", ".join(f"{f} {w:.2f}" for f, w in zip(model.features, model.weights, strict=True))
+    print(f"model     weights (standardized log inputs): {weights}, bias {model.bias:.2f}")
+    for s, v in zip(scores, model.llr(x), strict=True):
+        s.llr = float(v)
+    calibrate.save_scores(pz, scores, model)
+
+    if args.show:
+        by_pair = {(m.tab, m.blank): m for m in matches}
+        per_side = geometry.ranked(sorted(scores, key=lambda s: s.score))
+        for key in args.show:
+            path = color.write_seam_report(
+                pz, strips, by_pair, per_side.get(key, []), key, params, truth_map.get(key)
+            )
+            print(f"debug     {path}")
+    if not has_truth:
+        return 0
+
+    # Out-of-fold scores (one fold per tab side), so that the evaluation is not optimistic.
+    print(f"truth     {len(truth)} pairs; cross-validated (leave one tab side out):")
+    groups = np.array([s.tab for s in scores])
+    variants = {"geometry": ("geo",), "colour": ("mgc",), "combined": features}
+    for name, feats in variants.items():
+        xv = np.array([s.values(feats) for s in scores])
+        llr = calibrate.cross_validated_llr(xv, y, groups, feats, args.reg)
+        ranked_scores = sorted(
+            (
+                calibrate.PairScore(**{**vars(s), "llr": float(v)})
+                for s, v in zip(scores, llr, strict=True)
+            ),
+            key=lambda s: s.score,
+        )
+        ev = geometry.evaluate(ranked_scores, truth)
+        print_evaluation(ev, name, negate=True)
+        print_misranked(ev, name)
     return 0
 
 
@@ -303,6 +428,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--show", action="append", metavar="SIDE", help="write candidates of a side, e.g. 1-04/0"
     )
     p.set_defaults(func=cmd_match)
+
+    p = sub.add_parser("score", help="colour features and calibrated pair scores (phase 5)")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument(
+        "--model", type=Path, help="calibration model (default: fit on this puzzle's ground truth)"
+    )
+    p.add_argument("--reg", type=float, default=1.0, help="L2 regularization of the model fit")
+    p.add_argument(
+        "--show", action="append", metavar="SIDE", help="write seam strips of a side, e.g. 1-04/0"
+    )
+    p.set_defaults(func=cmd_score)
 
     return parser
 

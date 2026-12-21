@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -130,11 +131,14 @@ def coverage(outline: np.ndarray, shape: tuple[int, int], ss: int = 8) -> np.nda
     return big.reshape(h, ss, w, ss).mean(axis=(1, 3))
 
 
-def motif(shape: tuple[int, int], seed: int = 0) -> np.ndarray:
-    """Smooth random colour texture, bright enough to stand out from a black background."""
+def motif(shape: tuple[int, int], seed: int = 0, grain: int = 8) -> np.ndarray:
+    """Smooth random colour texture, bright enough to stand out from a black background.
+
+    grain: spacing (px) of the random control points; small values give a busy texture.
+    """
     rng = np.random.default_rng(seed)
     h, w = shape
-    noise = rng.random((h // 8 + 2, w // 8 + 2, 3)).astype(np.float32)
+    noise = rng.random((h // grain + 2, w // grain + 2, 3)).astype(np.float32)
     smooth = cv2.resize(noise, (w, h), interpolation=cv2.INTER_CUBIC)
     detail = cv2.GaussianBlur(rng.random((h, w, 3)).astype(np.float32), (0, 0), 1.5)
     return np.clip(60 + 150 * smooth + 60 * (detail - 0.5), 40, 255).astype(np.float32)
@@ -173,3 +177,54 @@ def grid_puzzle(rows: int, cols: int, cell: float, seed: int = 0, vary: bool = F
             outline, _ = piece_outline(kinds, cell, cell, 0.0, center, shapes)
             pieces[(r, c)] = (outline, kinds)
     return pieces
+
+
+# Synthetic puzzle directory (scan + assembled ground truth), see puzzle_dir().
+ROWS, COLS, CELL = 2, 3, 120.0
+MARGIN = 60  # around the assembled puzzle
+
+
+def _background(shape, seed):
+    return np.random.default_rng(seed).integers(1, 8, size=(*shape, 3)).astype(np.float32)
+
+
+def puzzle_dir(root: Path, grain: int = 8) -> dict[tuple[int, int], float]:
+    """Writes a ROWS x COLS puzzle directory with one scan (pieces in reading order of their
+    cells, rotated) and the assembled image. All joints have the same shape; grain is passed
+    to motif(). Returns the rotation applied to each piece in the scan."""
+    grid = grid_puzzle(ROWS, COLS, CELL, seed=3)
+    shape = (int(ROWS * CELL) + 2 * MARGIN, int(COLS * CELL) + 2 * MARGIN)
+    texture = motif(shape, seed=4, grain=grain)
+
+    assembled = _background(shape, 1)
+    for outline, _ in grid.values():
+        cov = coverage(outline + MARGIN, shape)[..., None]
+        assembled = assembled * (1 - cov) + texture * cov
+
+    # Scan: pieces in reading order of (r, c), each rotated about its centre.
+    slot = 260
+    scan_shape = (ROWS * slot, COLS * slot)
+    scan = _background(scan_shape, 2)
+    rng = np.random.default_rng(5)
+    angles = {}
+    for (r, c), (outline, _) in grid.items():
+        angle = float(rng.uniform(-20, 20) + 90 * rng.integers(0, 4))
+        angles[(r, c)] = angle
+        center = np.array([(c + 0.5) * CELL, (r + 0.5) * CELL]) + MARGIN
+        target = np.array([(c + 0.5) * slot, (r + 0.5) * slot])
+        cov = coverage(outline + MARGIN, shape)[..., None]
+        m = cv2.getRotationMatrix2D((float(center[0]), float(center[1])), angle, 1.0)
+        m[:, 2] += target - center
+        size = scan_shape[::-1]
+        piece_rgb = cv2.warpAffine(texture * cov, m, size, flags=cv2.INTER_LINEAR)
+        piece_cov = cv2.warpAffine(cov[..., 0], m, size, flags=cv2.INTER_LINEAR)[..., None]
+        scan = scan * (1 - piece_cov) + piece_rgb
+
+    cv2.imwrite(str(root / "T1.png"), np.round(scan).astype(np.uint8))
+    (root / "ground_truth").mkdir()
+    cv2.imwrite(str(root / "ground_truth" / "assembled.png"), np.round(assembled).astype(np.uint8))
+    (root / "puzzle.toml").write_text(
+        f'name = "synthetic"\npiece_count = {ROWS * COLS}\ndpi = 100\nscans = ["T1.png"]\n'
+        f"rows = {ROWS}\ncols = {COLS}\n"
+    )
+    return angles
