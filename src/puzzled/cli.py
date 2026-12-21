@@ -189,6 +189,67 @@ def cmd_groundtruth(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_match(args: argparse.Namespace) -> int:
+    import time
+
+    from puzzled import geometry, groundtruth, segment, sides
+
+    pz = puzzle.load(args.puzzle_dir)
+    pieces = segment.load(pz)
+    all_sides = sides.load(pz)
+    params = geometry.MatchParams(prefilter=args.prefilter)
+    start = time.perf_counter()
+    curves = geometry.side_curves(pieces, all_sides, params)
+    matches = geometry.match_all(curves, params)
+    elapsed = time.perf_counter() - start
+    geometry.save(pz, matches, params.keep)
+    tabs = sum(c.kind == sides.TAB for c in curves)
+    print(
+        f"matched   {tabs} tabs x {len(curves) - tabs} blanks: {len(matches)} compatible pairs "
+        f"in {elapsed:.1f} s"
+    )
+
+    truth_map: dict[str, str] = {}
+    has_truth = (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists()
+    if has_truth:
+        truth = groundtruth.load(pz).pairs
+        for a, i, b, j in truth:
+            truth_map[f"{a}/{i}"] = f"{b}/{j}"
+            truth_map[f"{b}/{j}"] = f"{a}/{i}"
+    for key in args.show or []:
+        path = geometry.write_side_report(pz, curves, matches, key, truth_map)
+        print(f"debug     {path}")
+    if not has_truth:
+        return 0
+    ev = geometry.evaluate(matches, truth)
+    missing = sum(r is None for r in ev.ranks.values())
+    ranks = sorted(r for r in ev.ranks.values() if r is not None)
+    print(f"truth     {ev.pairs} pairs, {ev.sides} sides")
+    print(
+        f"top-1     {ev.top(1):.1%}   top-3 {ev.top(3):.1%}   top-5 {ev.top(5):.1%}   "
+        f"top-20 {ev.top(20):.1%}"
+    )
+    if ranks:
+        print(f"rank      median {ranks[len(ranks) // 2]}, worst {ranks[-1]}, not found {missing}")
+    print(
+        f"mutual    {ev.mutual_best}/{ev.pairs} true pairs are mutual best, "
+        f"{ev.false_mutual_best} false mutual best"
+    )
+    if ev.true_scores:
+        t = sorted(ev.true_scores)
+        f = sorted(ev.best_false_scores)
+        print(f"score     true pairs: median {t[len(t) // 2]:.2f}, max {t[-1]:.2f}")
+        print(
+            f"score     best wrong candidate per side: min {f[0]:.2f}, median {f[len(f) // 2]:.2f}"
+        )
+    for k in (5, 10):
+        print(f"features  recall@{k} {geometry.feature_recall(curves, truth, k):.1%}")
+    bad = sorted(((r or 999, key) for key, r in ev.ranks.items() if r != 1), reverse=True)
+    if bad:
+        print("not top-1 " + ", ".join(f"{key} (rank {r if r != 999 else '-'})" for r, key in bad))
+    return 0
+
+
 def cv2_imread(path: Path):
     import cv2
 
@@ -232,6 +293,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--debug", action="store_true", help="write ground_truth/debug/solution.png")
     p.set_defaults(func=cmd_groundtruth)
+
+    p = sub.add_parser("match", help="geometric side matching, evaluated if ground truth exists")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument(
+        "--prefilter", type=int, default=0, help="only match the k nearest blanks in feature space"
+    )
+    p.add_argument(
+        "--show", action="append", metavar="SIDE", help="write candidates of a side, e.g. 1-04/0"
+    )
+    p.set_defaults(func=cmd_match)
 
     return parser
 

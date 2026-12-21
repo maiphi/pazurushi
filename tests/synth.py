@@ -1,25 +1,49 @@
 """Synthetic jigsaw pieces for tests."""
 
 import math
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
 
-def side_profile(kind: str, length: float, n: int = 200) -> np.ndarray:
+@dataclass(frozen=True)
+class TabShape:
+    """Joint shape as seen from the tab's piece, in fractions of the side length."""
+
+    neck: float = 0.07  # half width of the neck
+    radius: float = 0.11  # bulb radius
+    neck_height: float = 0.06  # height of the straight neck
+    offset: float = 0.0  # bulb centre relative to the chord midpoint
+
+    @staticmethod
+    def random(rng: np.random.Generator) -> "TabShape":
+        return TabShape(
+            neck=rng.uniform(0.06, 0.09),
+            radius=rng.uniform(0.10, 0.14),
+            neck_height=rng.uniform(0.03, 0.08),
+            offset=rng.uniform(-0.06, 0.06),
+        )
+
+
+def side_profile(
+    kind: str, length: float, shape: TabShape = TabShape(), n: int = 200
+) -> np.ndarray:
     """Side outline in the side frame (x along the chord 0..length, y outwards), end excluded.
 
     Tabs/blanks: straight shoulders, a neck and a round bulb (overhanging, like real pieces).
+    A blank with the same shape is the exact counterpart of the tab: its piece traverses the
+    joint in the opposite direction, so the bulb offset is mirrored.
     """
     if kind == "flat":
         x = np.linspace(0.0, length, n, endpoint=False)
         return np.column_stack([x, np.zeros_like(x)])
     sign = 1.0 if kind == "tab" else -1.0
-    neck = 0.07 * length
-    radius = 0.11 * length
-    neck_height = 0.06 * length
+    neck = shape.neck * length
+    radius = shape.radius * length
+    neck_height = shape.neck_height * length
     cy = neck_height + math.sqrt(radius**2 - neck**2)
-    mid = length / 2
+    mid = length / 2 + sign * shape.offset * length
     # Arc from the left neck top, around the far side, to the right neck top.
     a0 = math.atan2(neck_height - cy, -neck)
     a1 = math.atan2(neck_height - cy, neck) - 2 * math.pi
@@ -41,7 +65,12 @@ def side_profile(kind: str, length: float, n: int = 200) -> np.ndarray:
 
 
 def piece_outline(
-    kinds: list[str], width: float, height: float, angle_deg: float, center: tuple[float, float]
+    kinds: list[str],
+    width: float,
+    height: float,
+    angle_deg: float,
+    center: tuple[float, float],
+    shapes: list[TabShape] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Closed outline (clockwise on screen) and the 4 body corners, in image coordinates.
 
@@ -62,7 +91,7 @@ def piece_outline(
         length = float(np.linalg.norm(d))
         u = d / length
         normal = np.array([u[1], -u[0]])
-        prof = side_profile(kind, length)
+        prof = side_profile(kind, length, shapes[i] if shapes else TabShape())
         parts.append(a + prof[:, :1] * u + prof[:, 1:] * normal)
     outline = np.vstack(parts)
     t = math.radians(angle_deg)
@@ -111,10 +140,17 @@ def motif(shape: tuple[int, int], seed: int = 0) -> np.ndarray:
     return np.clip(60 + 150 * smooth + 60 * (detail - 0.5), 40, 255).astype(np.float32)
 
 
-def grid_puzzle(rows: int, cols: int, cell: float, seed: int = 0):
+def grid_puzzle(rows: int, cols: int, cell: float, seed: int = 0, vary: bool = False):
     """Outlines (assembled coordinates, origin at the puzzle's top-left) of a rows x cols puzzle
-    with consistent tabs and blanks. Returns {(r, c): (outline, kinds)}."""
+    with consistent tabs and blanks. With vary, every joint gets its own random tab shape.
+    Returns {(r, c): (outline, kinds)}."""
     rng = np.random.default_rng(seed)
+    v_shapes = [
+        [TabShape.random(rng) if vary else TabShape() for _ in range(cols)] for _ in range(rows)
+    ]
+    h_shapes = [
+        [TabShape.random(rng) if vary else TabShape() for _ in range(cols)] for _ in range(rows)
+    ]
     # vertical[r][c]: joint below (r, c); horizontal[r][c]: joint right of (r, c). True: tab on
     # the first piece.
     vertical = rng.random((rows - 1, cols)) < 0.5
@@ -127,7 +163,13 @@ def grid_puzzle(rows: int, cols: int, cell: float, seed: int = 0):
             left = "flat" if c == 0 else ("blank" if horizontal[r, c - 1] else "tab")
             right = "flat" if c == cols - 1 else ("tab" if horizontal[r, c] else "blank")
             kinds = [top, right, bottom, left]
+            shapes = [
+                v_shapes[r - 1][c] if r > 0 else TabShape(),
+                h_shapes[r][c],
+                v_shapes[r][c],
+                h_shapes[r][c - 1] if c > 0 else TabShape(),
+            ]
             center = ((c + 0.5) * cell, (r + 0.5) * cell)
-            outline, _ = piece_outline(kinds, cell, cell, 0.0, center)
+            outline, _ = piece_outline(kinds, cell, cell, 0.0, center, shapes)
             pieces[(r, c)] = (outline, kinds)
     return pieces
