@@ -524,7 +524,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from puzzled import board, calibrate, groundtruth, segment, sides, solver
+    from puzzled import assemble, board, calibrate, groundtruth, segment, sides, solver
 
     pz = puzzle.load(args.puzzle_dir)
     all_sides = sides.load(pz)
@@ -596,7 +596,14 @@ def cmd_solve(args: argparse.Namespace) -> int:
     if args.debug:
         path = pz.work_dir / "debug" / "solution.png"
         pieces = segment.load(pz)
-        cv2_imwrite(path, solver.render(pz, result, pieces, all_sides, wrong))
+        seams = assemble.solution_seams(result.board, pieces, all_sides)
+        assembly = assemble.align_to_board(assemble.assemble(seams), result.board, all_sides)
+        res = np.array([pz.px_to_mm(v) for v in assembly.residuals.values()])
+        print(
+            f"assembled {len(assembly.poses)} pieces from {len(seams)} seams; residual per seam "
+            f"median {np.median(res):.2f} mm, max {res.max():.2f} mm"
+        )
+        cv2_imwrite(path, solver.render(pz, result, assembly, pieces, all_sides, wrong))
         print(f"debug     {path}")
     return 0
 

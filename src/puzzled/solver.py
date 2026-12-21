@@ -498,81 +498,87 @@ def save(puzzle: Puzzle, result: Result, model_labels: str) -> None:
 # --- debug output ----------------------------------------------------------------------------
 
 
+def _confidence_color(conf: float) -> tuple[int, int, int]:
+    if math.isnan(conf):
+        return (200, 200, 200)
+    if conf >= 0.99:
+        return (0, 200, 0)
+    if conf >= 0.9:
+        return (0, 220, 220)
+    return (0, 0, 255)
+
+
 def render(
     puzzle: Puzzle,
     result: Result,
+    assembly,
     pieces,
     all_sides,
     wrong: set[Cell] | None = None,
-    cell_px: int = 100,
+    piece_px: int = 100,
 ) -> np.ndarray:
-    """The solution as an image: every piece turned into its cell, cell outline coloured by
-    confidence (green >= 0.99, yellow >= 0.9, red below), wrong placements crossed out.
-
-    Pieces are not square, and rows and columns differ slightly in size: column widths and row
-    heights are the median chord lengths of the pieces placed in them (sides facing up/down
-    resp. left/right); ``cell_px`` is the median column width in the image."""
+    """The assembled solution (``assemble.Assembly``): every piece at its fitted pose, outline
+    coloured by confidence (green >= 0.99, yellow >= 0.9, red below, grey = start), wrong
+    placements crossed out, a dot per seam coloured by its residual (green < 0.2 mm, yellow
+    < 0.5 mm, red above). ``piece_px`` is the median chord length in the image."""
     import cv2
 
     by_id = {p.id: p for p in pieces}
     sides_by_id = {ps.id: ps for ps in all_sides}
-    f = result.board.frame
-    widths: dict[int, list[float]] = defaultdict(list)
-    heights: dict[int, list[float]] = defaultdict(list)
-    for (r, c), pl in result.board.cells.items():
-        chords = sides_by_id[pl.piece].sides
-        for d in STEP:
-            length = chords[pl.side(d)].length
-            (widths[c] if d in (0, 2) else heights[r]).append(length)
-    all_widths = [v for vs in widths.values() for v in vs]
-    all_heights = [v for vs in heights.values() for v in vs]
-    scale = cell_px / float(np.median(all_widths))
-    col_w = scale * np.array([np.median(widths[c] or all_widths) for c in range(f.cols)])
-    row_h = scale * np.array([np.median(heights[r] or all_heights) for r in range(f.rows)])
-    margin = cell_px // 2
-    xs0 = margin + np.concatenate([[0.0], np.cumsum(col_w)])
-    ys0 = margin + np.concatenate([[0.0], np.cumsum(row_h)])
-    h, w = int(np.ceil(ys0[-1])) + margin, int(np.ceil(xs0[-1])) + margin
+    lengths = [s.length for ps in all_sides for s in ps.sides]
+    scale = piece_px / float(np.median(lengths))
+    margin = piece_px // 2
+    placed = [st for st in result.steps if st.placement.piece in assembly.poses]
+
+    def to_plane(pid: str, pts: np.ndarray | None) -> np.ndarray:
+        # Contours and corners are in crop coordinates, like the crop images.
+        pose = assembly.poses[pid].matrix()
+        local = by_id[pid].contour if pts is None else pts
+        return scale * (local @ pose[:2, :2].T + pose[:2, 2])
+
+    outlines = {st.placement.piece: to_plane(st.placement.piece, None) for st in placed}
+    all_pts = np.vstack(list(outlines.values()))
+    offset = margin - all_pts.min(axis=0)
+    size = np.ceil(all_pts.max(axis=0) + offset + margin).astype(int)
+    w, h = int(size[0]), int(size[1])
     canvas = np.zeros((h, w, 3), np.float32)
-    patch = int(2 * max(col_w.max(), row_h.max()))
-    for step in result.steps:
-        p, ps = by_id[step.placement.piece], sides_by_id[step.placement.piece]
-        crop = cv2.imread(str(puzzle.pieces_dir / f"{p.id}.png"), cv2.IMREAD_UNCHANGED)
-        center = ps.corners.mean(axis=0)
-        # Rotating by angle_deg puts side 0 on top; each step of rotation turns 90 deg clockwise.
-        angle = ps.angle_deg - 90.0 * step.placement.rotation
-        m = cv2.getRotationMatrix2D((float(center[0]), float(center[1])), angle, scale)
-        r, c = step.cell
-        cx, cy = (xs0[c] + xs0[c + 1]) / 2, (ys0[r] + ys0[r + 1]) / 2
-        x0, y0 = int(round(cx)) - patch // 2, int(round(cy)) - patch // 2
-        # Sub-pixel remainder of the cell centre goes into the warp.
-        m[:, 2] += np.array([cx - x0, cy - y0]) - center
-        warped = cv2.warpAffine(crop, m, (patch, patch), flags=cv2.INTER_AREA).astype(np.float32)
-        alpha = warped[:, :, 3:] / 255.0
-        ys, xs = slice(max(y0, 0), min(y0 + patch, h)), slice(max(x0, 0), min(x0 + patch, w))
-        sub = (slice(ys.start - y0, ys.stop - y0), slice(xs.start - x0, xs.stop - x0))
-        a = alpha[sub]
-        canvas[ys, xs] = canvas[ys, xs] * (1 - a) + warped[sub][:, :, :3] * a
+    for st in placed:
+        pid = st.placement.piece
+        crop = cv2.imread(str(puzzle.pieces_dir / f"{pid}.png"), cv2.IMREAD_UNCHANGED)
+        pose = assembly.poses[pid].matrix()
+        m = scale * pose[:2]
+        m[:, 2] += offset
+        # Warp only into the piece's bounding box on the canvas.
+        lo = np.floor(outlines[pid].min(axis=0) + offset).astype(int) - 2
+        hi = np.ceil(outlines[pid].max(axis=0) + offset).astype(int) + 2
+        lo, hi = np.maximum(lo, 0), np.minimum(hi, [w, h])
+        m[:, 2] -= lo
+        bw, bh = int(hi[0] - lo[0]), int(hi[1] - lo[1])
+        warped = cv2.warpAffine(crop, m, (bw, bh), flags=cv2.INTER_AREA).astype(np.float32)
+        a = warped[:, :, 3:] / 255.0
+        region = canvas[lo[1] : hi[1], lo[0] : hi[0]]
+        region[:] = region * (1 - a) + warped[:, :, :3] * a
     img = canvas.astype(np.uint8)
-    for n, step in enumerate(result.steps):
-        r, c = step.cell
-        x, y = int(round(xs0[c])), int(round(ys0[r]))
-        cw, ch = int(round(col_w[c])), int(round(row_h[r]))
-        conf = step.confidence
-        color = (
-            (200, 200, 200)
-            if math.isnan(conf)
-            else (0, 200, 0)
-            if conf >= 0.99
-            else (0, 220, 220)
-            if conf >= 0.9
-            else (0, 0, 255)
-        )
-        cv2.rectangle(img, (x + 3, y + 3), (x + cw - 4, y + ch - 4), color, 1)
-        if wrong and step.cell in wrong:
-            cv2.line(img, (x + 8, y + 8), (x + cw - 9, y + ch - 9), (0, 0, 255), 3)
-            cv2.line(img, (x + cw - 9, y + 8), (x + 8, y + ch - 9), (0, 0, 255), 3)
-        label = str(n)
+
+    shift = 4
+    for n, st in enumerate(result.steps):
+        pid = st.placement.piece
+        if pid not in outlines:
+            continue
+        pts = np.round((outlines[pid] + offset) * (1 << shift)).astype(np.int32)
+        cv2.polylines(img, [pts], True, _confidence_color(st.confidence), 1, cv2.LINE_AA, shift)
+        corners = to_plane(pid, sides_by_id[pid].corners) + offset
+        if wrong and st.cell in wrong:
+            for i, j in ((0, 2), (1, 3)):
+                p0, p1 = corners[i].round().astype(int), corners[j].round().astype(int)
+                cv2.line(img, tuple(p0), tuple(p1), (0, 0, 255), 3)
+        cx, cy = corners.mean(axis=0).round().astype(int)
         for col, th in (((0, 0, 0), 3), ((255, 255, 255), 1)):
-            cv2.putText(img, label, (x + 6, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, th)
+            cv2.putText(img, str(n), (cx - 8, cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, th)
+    for seam in assembly.seams:
+        res_mm = puzzle.px_to_mm(assembly.residuals[(seam.tab, seam.blank)])
+        color = (0, 200, 0) if res_mm < 0.2 else (0, 220, 220) if res_mm < 0.5 else (0, 0, 255)
+        pid = seam.blank.rsplit("/", 1)[0]
+        mid = to_plane(pid, seam.ends).mean(axis=0) + offset
+        cv2.circle(img, tuple(mid.round().astype(int)), 4, color, -1, cv2.LINE_AA)
     return img
