@@ -111,6 +111,45 @@ def cmd_segment(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sides(args: argparse.Namespace) -> int:
+    from puzzled import segment, sides
+
+    pz = puzzle.load(args.puzzle_dir)
+    pieces = segment.load(pz)
+    params = sides.SidesParams()
+    results = []
+    failed = {}
+    for piece in pieces:
+        try:
+            results.append(sides.analyze_piece(piece, params))
+        except sides.SidesError as e:
+            failed[piece.id] = str(e)
+    sides.save(pz, results, failed)
+
+    found = sides.counts(results)
+    expected = sides.expected_counts(pz.rows, pz.cols) if pz.rows else None
+    for key in (
+        sides.CORNER,
+        sides.EDGE,
+        sides.INTERIOR,
+        sides.INVALID,
+        sides.FLAT,
+        sides.TAB,
+        sides.BLANK,
+    ):
+        exp = expected.get(key, 0) if expected else None
+        mark = "" if exp is None or exp == found[key] else "   <-- mismatch"
+        exp_text = "" if exp is None else f" (expected {exp})"
+        print(f"{key:<9} {found[key]:5d}{exp_text}{mark}")
+    for pid, reason in failed.items():
+        print(f"warning   {pid}: {reason}")
+    worst = sorted(results, key=lambda r: r.cost, reverse=True)[:3]
+    print("worst fit " + ", ".join(f"{r.id} ({r.cost:.2f})" for r in worst))
+    if args.debug:
+        print(f"debug     {sides.write_contact_sheet(pz, pieces, results)}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="puzzled", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -132,6 +171,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--debug", action="store_true", help="write overlay images to pieces/debug/")
     p.set_defaults(func=cmd_segment)
+
+    p = sub.add_parser("sides", help="find corners and classify piece sides (phase 2)")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument("--debug", action="store_true", help="write pieces/debug/sides.png")
+    p.set_defaults(func=cmd_sides)
 
     return parser
 
