@@ -416,6 +416,63 @@ def cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_locate(args: argparse.Namespace) -> int:
+    import time
+
+    import cv2
+
+    from puzzled import groundtruth, reference, sides
+
+    pz = puzzle.load(args.puzzle_dir)
+    if pz.reference is None:
+        print("error: no reference image in puzzle.toml", file=sys.stderr)
+        return 1
+    image = cv2.imread(str(pz.reference), cv2.IMREAD_COLOR)
+    if image is None:
+        print(f"error: cannot read {pz.reference}", file=sys.stderr)
+        return 1
+    start = time.perf_counter()
+    try:
+        loc = reference.locate(pz, sides.load(pz), image)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    elapsed = time.perf_counter() - start
+    placements = list(loc.placements.values())
+    confident = sum(p.confident for p in placements)
+    print(
+        f"located   {len(placements)} pieces in {elapsed:.1f} s: {confident} by features, "
+        f"{len(placements) - confident} by correlation"
+    )
+    print(f"scale     {loc.scale:.4f} (reference px per scan px)")
+    if loc.grid:
+        g = loc.grid
+        print(
+            f"grid      cell {g.width:.1f} x {g.height:.1f} px, angle {g.angle_deg:.2f} deg, "
+            f"origin from border pieces: columns {g.from_border[0]}, rows {g.from_border[1]}"
+        )
+    for warning in loc.warnings:
+        print(f"warning   {warning}")
+    path = reference.save(pz, loc)
+
+    wrong: set[str] = set()
+    if (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists() and loc.grid:
+        ev = reference.evaluate(loc, groundtruth.load(pz))
+        print(
+            f"truth     cell {ev.cell}/{ev.pieces} ({ev.cell / ev.pieces:.1%}), "
+            f"within 1 cell {ev.near}/{ev.pieces}, rotation {ev.rotation}/{ev.pieces}"
+        )
+        print(f"truth     by features: cell {ev.confident_cell}/{ev.confident}")
+        if ev.wrong:
+            listed = ", ".join(f"{pid} {got} != {exp} ({m})" for pid, got, exp, m in ev.wrong)
+            print(f"wrong     {listed}")
+        wrong = {w[0] for w in ev.wrong}
+    if args.debug:
+        print(f"debug     {reference.write_debug(pz, loc, image, wrong)}")
+    print(f"saved     {path}")
+    return 0
+
+
 def cv2_imwrite(path: Path, img) -> None:
     import cv2
 
@@ -489,6 +546,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--show", action="append", metavar="SIDE", help="write seam strips of a side, e.g. 1-04/0"
     )
     p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser("locate", help="locate pieces in the reference image (phase 6)")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument("--debug", action="store_true", help="write work/debug/reference.png")
+    p.set_defaults(func=cmd_locate)
 
     return parser
 
