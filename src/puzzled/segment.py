@@ -1,0 +1,326 @@
+"""Phase 1: segment scans into individual pieces.
+
+Pieces lie on a dark background. Per scan:
+
+1. Foreground mask from the brightest colour channel (dark motif areas are mostly not black in all
+   channels) with a threshold relative to the background level.
+2. Connected components; holes are filled, dust is dropped, components touching the scan border or
+   with suspicious area are reported.
+3. Sub-pixel contour per piece: marching squares at half the local edge height, i.e. halfway
+   between the background level and the piece's intensity just inside the edge. A fixed level
+   would shift the contour depending on local contrast (bright motif vs. dark motif at the edge).
+   The search is restricted to a narrow band around the binary outline so that motif features
+   inside the piece and neighbouring pieces cannot affect it.
+
+Contours are stored in pixel coordinates of the piece's crop (x right, y down), closed implicitly
+(first point not repeated), oriented so that the shoelace area in these coordinates is positive.
+"""
+
+import json
+import shutil
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+from skimage import measure
+
+from puzzled.puzzle import Puzzle, Scan
+
+PIECES_FILE = "pieces.json"
+CONTOURS_FILE = "contours.npz"
+DEBUG_DIR = "debug"
+FORMAT_VERSION = 1
+
+
+@dataclass(frozen=True)
+class SegmentParams:
+    # Threshold = background level (histogram peak) + offset, on the max-channel image.
+    threshold_offset: float = 20.0
+    # Absolute threshold; overrides the automatic one when set.
+    threshold: float | None = None
+    # Gaussian sigma (px) applied before thresholding and contour extraction.
+    blur_sigma: float = 0.8
+    # Components smaller than this fraction of the median component area are dust.
+    min_area_ratio: float = 0.2
+    # Components larger than this multiple of the median area are probably merged pieces.
+    max_area_ratio: float = 1.8
+    # Width (px) of the band around the binary outline in which the sub-pixel contour is searched.
+    band_px: int = 2
+    # Gaussian sigma (px) for estimating the piece intensity just inside the edge.
+    inner_sigma: float = 3.0
+    # Margin (px) around the piece's bounding box in the stored crop.
+    crop_margin: int = 4
+
+
+@dataclass
+class Piece:
+    id: str
+    tray: str
+    index: int
+    # Crop rectangle in scan pixel coordinates: x, y, width, height.
+    bbox: tuple[int, int, int, int]
+    # Centroid in scan pixel coordinates.
+    centroid: tuple[float, float]
+    area_px: float
+    perimeter_px: float
+    contour: np.ndarray = field(repr=False)  # (N, 2) float64, crop coordinates (x, y)
+
+
+@dataclass
+class ScanResult:
+    tray: str
+    background: float
+    threshold: float
+    pieces: list[Piece]
+    warnings: list[str]
+
+
+def max_channel(img: np.ndarray) -> np.ndarray:
+    return img.max(axis=2) if img.ndim == 3 else img
+
+
+def background_level(v: np.ndarray) -> float:
+    """Most frequent intensity; the background covers most of a scan."""
+    return float(np.argmax(np.bincount(v.ravel(), minlength=256)))
+
+
+def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResult:
+    """Segment one scan (BGR or grey, uint8) into pieces, ordered in reading order."""
+    v = max_channel(img)
+    background = background_level(v)
+    threshold = (
+        params.threshold if params.threshold is not None else background + params.threshold_offset
+    )
+    smooth = cv2.GaussianBlur(v.astype(np.float32), (0, 0), params.blur_sigma)
+
+    binary = (smooth > threshold).astype(np.uint8)
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # Fill holes: draw every external outline filled.
+    outlines, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    filled = np.zeros_like(binary)
+    cv2.drawContours(filled, outlines, -1, 1, thickness=cv2.FILLED)
+
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(filled, connectivity=8)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    warnings: list[str] = []
+    if n <= 1:
+        return ScanResult(tray, background, threshold, [], [f"tray {tray}: no pieces found"])
+
+    median_area = float(np.median(areas))
+    h, w = v.shape
+    candidates = []
+    for label in range(1, n):
+        x, y, bw, bh, area = stats[label]
+        if area < params.min_area_ratio * median_area:
+            continue
+        cx, cy = x + bw / 2, y + bh / 2
+        if x == 0 or y == 0 or x + bw == w or y + bh == h:
+            warnings.append(f"tray {tray}: piece at ({cx:.0f}, {cy:.0f}) touches the scan border")
+            continue
+        if area > params.max_area_ratio * median_area:
+            warnings.append(
+                f"tray {tray}: component at ({cx:.0f}, {cy:.0f}) has {area / median_area:.1f}x "
+                "the median area (merged pieces?)"
+            )
+        candidates.append(label)
+
+    order = _reading_order([stats[label] for label in candidates])
+    width = max(2, len(str(len(candidates))))
+    pieces = []
+    for index, k in enumerate(order, start=1):
+        label = candidates[k]
+        x, y, bw, bh, _ = stats[label]
+        m = params.crop_margin
+        x0, y0 = max(x - m, 0), max(y - m, 0)
+        x1, y1 = min(x + bw + m, w), min(y + bh + m, h)
+        mask = (labels[y0:y1, x0:x1] == label).astype(np.uint8)
+        contour = _subpixel_contour(
+            smooth[y0:y1, x0:x1], mask, background, threshold - background, params
+        )
+        area = _signed_area(contour)
+        centroid = _centroid(contour) + (x0, y0)
+        pieces.append(
+            Piece(
+                id=f"{tray}-{index:0{width}d}",
+                tray=tray,
+                index=index,
+                bbox=(int(x0), int(y0), int(x1 - x0), int(y1 - y0)),
+                centroid=(float(centroid[0]), float(centroid[1])),
+                area_px=area,
+                perimeter_px=_perimeter(contour),
+                contour=contour,
+            )
+        )
+    return ScanResult(tray, background, threshold, pieces, warnings)
+
+
+def _reading_order(stats: list[np.ndarray]) -> list[int]:
+    """Indices sorted into rows (top to bottom), then left to right within a row.
+
+    A new row starts when a piece's vertical centre lies below the current row's top edge plus
+    half the median piece height.
+    """
+    if not stats:
+        return []
+    centers = [(s[0] + s[2] / 2, s[1] + s[3] / 2) for s in stats]
+    half_height = float(np.median([s[3] for s in stats])) / 2
+    by_y = sorted(range(len(stats)), key=lambda i: centers[i][1])
+    rows: list[list[int]] = []
+    row_start = None
+    for i in by_y:
+        if row_start is None or centers[i][1] > row_start + half_height:
+            rows.append([])
+            row_start = centers[i][1]
+        rows[-1].append(i)
+    return [i for row in rows for i in sorted(row, key=lambda i: centers[i][0])]
+
+
+def _subpixel_contour(
+    smooth: np.ndarray,
+    mask: np.ndarray,
+    background: float,
+    min_contrast: float,
+    params: SegmentParams,
+) -> np.ndarray:
+    b = params.band_px
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * b + 1, 2 * b + 1))
+    inner = cv2.erode(mask, kernel).astype(np.float32)
+    outer = ~cv2.dilate(mask, kernel).astype(bool)
+
+    # Piece intensity near the edge: normalized convolution of the interior, extended outwards.
+    weight = cv2.GaussianBlur(inner, (0, 0), params.inner_sigma)
+    inner_sum = cv2.GaussianBlur(smooth * inner, (0, 0), params.inner_sigma)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        foreground = np.where(weight > 1e-3, inner_sum / weight, background + min_contrast)
+    contrast = np.maximum(foreground - background, min_contrast)
+
+    level = (smooth - background) / contrast
+    level[inner.astype(bool)] = 1.0
+    level[outer] = 0.0
+    # Pad so that the contour is always closed.
+    level = np.pad(level, 1, constant_values=0.0)
+    contours = measure.find_contours(level, 0.5)
+    rc = max(contours, key=len)
+    xy = rc[:, ::-1] - 1.0  # (row, col) -> (x, y), undo padding
+    if np.allclose(xy[0], xy[-1]):
+        xy = xy[:-1]
+    if _signed_area(xy) < 0:
+        xy = xy[::-1]
+    return np.ascontiguousarray(xy)
+
+
+def _signed_area(xy: np.ndarray) -> float:
+    x, y = xy[:, 0], xy[:, 1]
+    return float(0.5 * (np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _centroid(xy: np.ndarray) -> np.ndarray:
+    """Area centroid of the polygon."""
+    x, y = xy[:, 0], xy[:, 1]
+    xn, yn = np.roll(x, -1), np.roll(y, -1)
+    cross = x * yn - xn * y
+    return np.array([((x + xn) * cross).sum(), ((y + yn) * cross).sum()]) / (3 * cross.sum())
+
+
+def _perimeter(xy: np.ndarray) -> float:
+    return float(np.linalg.norm(np.diff(xy, axis=0, append=xy[:1]), axis=1).sum())
+
+
+# --- persistence -----------------------------------------------------------------------------
+
+
+def save(puzzle: Puzzle, results: list[ScanResult], images: dict[str, np.ndarray]) -> None:
+    """Write piece crops, contours and metadata to the puzzle's pieces directory.
+
+    Files of an earlier run are removed first so that no stale pieces remain.
+    """
+    out = puzzle.pieces_dir
+    if out.exists():
+        for p in out.glob("*.png"):
+            p.unlink()
+        for name in (PIECES_FILE, CONTOURS_FILE):
+            (out / name).unlink(missing_ok=True)
+        shutil.rmtree(out / DEBUG_DIR, ignore_errors=True)
+    out.mkdir(parents=True, exist_ok=True)
+
+    meta = []
+    contours = {}
+    for result in results:
+        img = images[result.tray]
+        for piece in result.pieces:
+            _write_crop(out / f"{piece.id}.png", img, piece)
+            contours[piece.id] = piece.contour
+            entry = asdict(piece)
+            del entry["contour"]
+            meta.append(entry)
+
+    np.savez_compressed(out / CONTOURS_FILE, **contours)
+    doc = {
+        "version": FORMAT_VERSION,
+        "dpi": puzzle.dpi,
+        "scans": {r.tray: {"background": r.background, "threshold": r.threshold} for r in results},
+        "pieces": meta,
+    }
+    (out / PIECES_FILE).write_text(json.dumps(doc, indent=1))
+
+
+def _write_crop(path: Path, img: np.ndarray, piece: Piece) -> None:
+    """RGBA crop; alpha is the piece polygon rasterized with anti-aliasing."""
+    x, y, w, h = piece.bbox
+    crop = img[y : y + h, x : x + w]
+    alpha = np.zeros((h, w), np.uint8)
+    shift = 4
+    pts = np.round(piece.contour * (1 << shift)).astype(np.int32)
+    cv2.fillPoly(alpha, [pts], 255, lineType=cv2.LINE_AA, shift=shift)
+    bgra = cv2.cvtColor(crop, cv2.COLOR_BGR2BGRA) if crop.ndim == 3 else cv2.merge([crop] * 4)
+    bgra[:, :, 3] = alpha
+    cv2.imwrite(str(path), bgra)
+
+
+def load(puzzle: Puzzle) -> list[Piece]:
+    out = puzzle.pieces_dir
+    doc = json.loads((out / PIECES_FILE).read_text())
+    if doc.get("version") != FORMAT_VERSION:
+        raise ValueError(f"{out / PIECES_FILE}: unsupported format version {doc.get('version')}")
+    with np.load(out / CONTOURS_FILE) as contours:
+        return [
+            Piece(
+                **{
+                    **entry,
+                    "bbox": tuple(entry["bbox"]),
+                    "centroid": tuple(entry["centroid"]),
+                },
+                contour=contours[entry["id"]],
+            )
+            for entry in doc["pieces"]
+        ]
+
+
+def write_debug(puzzle: Puzzle, result: ScanResult, img: np.ndarray) -> Path:
+    """Scan with contours and piece ids drawn on top, upscaled for readability."""
+    scale = max(1, round(2000 / max(img.shape[:2])))
+    canvas = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    shift = 4
+    for piece in result.pieces:
+        x, y, _, _ = piece.bbox
+        pts = (piece.contour + (x, y) + 0.5) * scale - 0.5
+        pts = np.round(pts * (1 << shift)).astype(np.int32)
+        cv2.polylines(canvas, [pts], True, (0, 255, 0), 1, cv2.LINE_AA, shift)
+        cx, cy = (np.array(piece.centroid) * scale).astype(int)
+        for color, thickness in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+            cv2.putText(
+                canvas, piece.id, (cx - 30, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, thickness
+            )
+    out = puzzle.pieces_dir / DEBUG_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"{result.tray}.png"
+    cv2.imwrite(str(path), canvas)
+    return path
+
+
+def read_scan(scan: Scan) -> np.ndarray:
+    img = cv2.imread(str(scan.path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError(f"cannot read {scan.path}")
+    return img

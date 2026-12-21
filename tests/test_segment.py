@@ -1,0 +1,111 @@
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from puzzled import puzzle, segment
+
+PARAMS = segment.SegmentParams()
+
+
+def blank_scan(h: int = 400, w: int = 500, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return rng.integers(1, 8, size=(h, w, 3), dtype=np.uint8)
+
+
+def draw_disc(img: np.ndarray, center: tuple[float, float], radius: float, color) -> None:
+    """Anti-aliased disc via 4x supersampling, so the true edge is known to sub-pixel accuracy."""
+    s = 4
+    h, w = img.shape[:2]
+    yy, xx = np.mgrid[0 : h * s, 0 : w * s]
+    inside = ((xx + 0.5) / s - 0.5 - center[0]) ** 2 + (
+        (yy + 0.5) / s - 0.5 - center[1]
+    ) ** 2 <= radius**2
+    coverage = inside.reshape(h, s, w, s).mean(axis=(1, 3))[..., None]
+    img[:] = (img * (1 - coverage) + np.array(color) * coverage).astype(np.uint8)
+
+
+def test_disc_contour_is_subpixel_accurate() -> None:
+    img = blank_scan()
+    center, radius = (200.3, 180.7), 60.0
+    draw_disc(img, center, radius, (180, 160, 140))
+    result = segment.segment_scan(img, "T1", PARAMS)
+    assert len(result.pieces) == 1
+    piece = result.pieces[0]
+    x, y, _, _ = piece.bbox
+    r = np.linalg.norm(piece.contour + (x, y) - center, axis=1)
+    assert r.mean() == pytest.approx(radius, abs=0.05)
+    assert r.std() < 0.1
+    assert piece.area_px > 0
+    assert piece.centroid == pytest.approx(center, abs=0.05)
+
+
+def test_dark_motif_holes_are_filled() -> None:
+    img = blank_scan()
+    cv2.rectangle(img, (100, 100), (300, 250), (200, 200, 200), cv2.FILLED)
+    cv2.rectangle(img, (150, 150), (200, 200), (3, 3, 3), cv2.FILLED)  # black motif area
+    result = segment.segment_scan(img, "T1", PARAMS)
+    assert len(result.pieces) == 1
+    assert result.pieces[0].area_px == pytest.approx(201 * 151, rel=0.02)
+
+
+def test_reading_order_dust_and_border() -> None:
+    img = blank_scan(h=600, w=700)
+    # Two rows, slightly misaligned in y, inserted out of order.
+    for x, y in [(450, 110), (100, 90), (300, 100), (110, 330), (440, 320)]:
+        cv2.rectangle(img, (x, y), (x + 120, y + 120), (150, 150, 150), cv2.FILLED)
+    cv2.circle(img, (650, 550), 3, (200, 200, 200), cv2.FILLED)  # dust
+    cv2.rectangle(img, (0, 500), (100, 590), (150, 150, 150), cv2.FILLED)  # touches border
+
+    result = segment.segment_scan(img, "T7", PARAMS)
+    corners = [np.round(p.contour.min(axis=0) + p.bbox[:2]) for p in result.pieces]
+    expected = [(100, 90), (300, 100), (450, 110), (110, 330), (440, 320)]
+    np.testing.assert_allclose(corners, expected, atol=1)
+    assert [p.id for p in result.pieces] == ["T7-01", "T7-02", "T7-03", "T7-04", "T7-05"]
+    assert len(result.warnings) == 1
+    assert "touches the scan border" in result.warnings[0]
+
+
+def test_merged_pieces_are_reported() -> None:
+    img = blank_scan(h=500, w=700)
+    for x in (50, 250):
+        cv2.rectangle(img, (x, 50), (x + 100, 150), (150, 150, 150), cv2.FILLED)
+    cv2.rectangle(img, (450, 50), (650, 150), (150, 150, 150), cv2.FILLED)  # two touching pieces
+    result = segment.segment_scan(img, "T1", PARAMS)
+    assert len(result.pieces) == 3
+    assert any("merged" in w for w in result.warnings)
+
+
+def test_save_and_load_round_trip(tmp_path: Path) -> None:
+    img = blank_scan()
+    draw_disc(img, (120, 120), 50, (90, 160, 200))
+    cv2.rectangle(img, (250, 80), (400, 300), (40, 120, 220), cv2.FILLED)
+    cv2.imwrite(str(tmp_path / "A.png"), img)
+    (tmp_path / puzzle.PUZZLE_FILE).write_text(
+        'name = "t"\npiece_count = 2\ndpi = 100\nscans = ["A.png"]\n'
+    )
+    pz = puzzle.load(tmp_path)
+    images = {"A": segment.read_scan(pz.scans[0])}
+    results = [segment.segment_scan(images["A"], "A", PARAMS)]
+    segment.save(pz, results, images)
+    segment.write_debug(pz, results[0], images["A"])
+
+    loaded = segment.load(pz)
+    assert [p.id for p in loaded] == ["A-01", "A-02"]
+    for original, restored in zip(results[0].pieces, loaded, strict=True):
+        assert restored.bbox == original.bbox
+        np.testing.assert_array_equal(restored.contour, original.contour)
+
+    crop = Image.open(pz.pieces_dir / "A-01.png")
+    assert crop.mode == "RGBA"
+    alpha = np.asarray(crop)[:, :, 3]
+    assert alpha[alpha.shape[0] // 2, alpha.shape[1] // 2] == 255
+    assert alpha[0, 0] == 0
+    assert (pz.pieces_dir / "debug" / "A.png").is_file()
+
+    # A second run must not leave stale piece files behind.
+    results = [segment.segment_scan(images["A"][:, :220].copy(), "A", PARAMS)]
+    segment.save(pz, results, {"A": images["A"][:, :220].copy()})
+    assert sorted(p.name for p in pz.pieces_dir.glob("*.png")) == ["A-01.png"]

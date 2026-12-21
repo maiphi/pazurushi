@@ -78,6 +78,39 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_segment(args: argparse.Namespace) -> int:
+    # Imported here so that light commands do not pay for loading OpenCV.
+    from puzzled import segment
+
+    pz = puzzle.load(args.puzzle_dir)
+    params = segment.SegmentParams(threshold=args.threshold)
+    images = {}
+    results = []
+    for scan in pz.scans:
+        img = segment.read_scan(scan)
+        images[scan.tray] = img
+        results.append(segment.segment_scan(img, scan.tray, params))
+    segment.save(pz, results, images)
+
+    total = 0
+    for result in results:
+        total += len(result.pieces)
+        areas = [pz.px_to_mm(pz.px_to_mm(p.area_px)) for p in result.pieces]
+        area_text = f", area {min(areas):.0f}-{max(areas):.0f} mm2" if areas else ""
+        print(
+            f"tray {result.tray:<8} {len(result.pieces):4d} pieces"
+            f"{area_text}, threshold {result.threshold:g}"
+        )
+        if args.debug:
+            segment.write_debug(pz, result, images[result.tray])
+        for warning in result.warnings:
+            print(f"warning   {warning}")
+    print(f"total     {total} of {pz.piece_count} pieces -> {pz.pieces_dir}")
+    if total != pz.piece_count:
+        print(f"warning   expected {pz.piece_count} pieces, found {total}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="puzzled", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -91,6 +124,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("info", help="validate a puzzle directory and show a summary")
     p.add_argument("puzzle_dir", type=Path)
     p.set_defaults(func=cmd_info)
+
+    p = sub.add_parser("segment", help="find pieces in the scans (phase 1)")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument(
+        "--threshold", type=float, help="absolute foreground threshold (default: background + 20)"
+    )
+    p.add_argument("--debug", action="store_true", help="write overlay images to pieces/debug/")
+    p.set_defaults(func=cmd_segment)
 
     return parser
 

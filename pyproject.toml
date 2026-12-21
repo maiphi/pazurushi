@@ -5,7 +5,10 @@ description = "Computer-assisted assembly of large jigsaw puzzles from flatbed s
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
     "pillow>=13.0.0",
+    "scikit-image>=0.26.0",
 ]
 
 [project.scripts]
