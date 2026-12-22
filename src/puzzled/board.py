@@ -15,6 +15,11 @@ sides. Placements that violate the side kinds (a flat side inside the puzzle, ta
 a non-flat side on the border) get ``BoardParams.violation_llr``, by default -inf. Puzzles with
 wavy cuts (instead of tabs and blanks) or interior sides that look flat will need a finite value
 and further side kinds; all such rules are in ``seam_llr`` and ``edge_llr``.
+
+An optional ``Prior`` from the reference image (phase 6) adds an LLR per placement: high for a
+located piece at its located cell and rotation, low for it anywhere else. Pieces the reference
+could not locate (e.g. on a gold foil border) more likely belong to cells no located piece
+claims.
 """
 
 import math
@@ -83,6 +88,73 @@ def grid_shapes(pieces: int, border_pieces: int) -> list[tuple[int, int]]:
 
 
 @dataclass(frozen=True)
+class PiecePrior:
+    """Where the reference image put a piece, and how much to believe it."""
+
+    cell: Cell
+    rotation: int
+    reliability: float  # probability that cell and rotation are right
+
+
+@dataclass
+class Prior:
+    """Placement prior from the reference image, as LLR relative to a uniform prior over all
+    cells and rotations (so pieces without information get 0 and the pair LLR stay comparable).
+
+    A located piece is at its cell and rotation with probability P (``reliability``), else
+    anywhere: LLR log(P * 4N) there and log((1 - P) * 4N / (4N - 1)) elsewhere, N cells. An
+    unlocated piece is at a cell no located piece claims with probability 1 - eps (eps: the
+    mean unreliability of the claims, since a wrong claim frees a cell for an unlocated
+    piece), uniform within each group, any rotation.
+    """
+
+    cells: int
+    located: dict[str, PiecePrior]
+    at: dict[Cell, list[str]] = field(init=False)
+    claimed_llr: float = field(init=False)
+    unclaimed_llr: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        at: dict[Cell, list[str]] = defaultdict(list)
+        for pid, p in self.located.items():
+            at[p.cell].append(pid)
+        self.at = dict(at)
+        n, m = self.cells, len(self.at)
+        if self.located and m < n:
+            mean = sum(p.reliability for p in self.located.values()) / len(self.located)
+            eps = min(max(1.0 - mean, 1e-6), 0.5)
+            self.claimed_llr = math.log(eps * n / m)
+            self.unclaimed_llr = math.log((1.0 - eps) * n / (n - m))
+        else:
+            # All cells claimed (or none): nothing to say about unlocated pieces.
+            self.claimed_llr = self.unclaimed_llr = 0.0
+
+    def llr(self, cell: Cell, placement: Placement) -> float:
+        p = self.located.get(placement.piece)
+        if p is None:
+            return self.unlocated_llr(cell)
+        places = 4 * self.cells
+        if p.cell == cell and p.rotation == placement.rotation:
+            return math.log(p.reliability * places)
+        return math.log((1.0 - p.reliability) * places / (places - 1))
+
+    def unlocated_llr(self, cell: Cell) -> float:
+        return self.claimed_llr if cell in self.at else self.unclaimed_llr
+
+    def rotated(self, rows: int) -> "Prior":
+        """The prior for the board turned by 90 degrees clockwise (``rows`` before turning)."""
+        return Prior(
+            self.cells,
+            {
+                pid: PiecePrior(
+                    (p.cell[1], rows - 1 - p.cell[0]), (p.rotation + 1) % 4, p.reliability
+                )
+                for pid, p in self.located.items()
+            },
+        )
+
+
+@dataclass(frozen=True)
 class BoardParams:
     # LLR of a placement that violates the side kinds.
     violation_llr: float = -math.inf
@@ -131,6 +203,7 @@ class Board:
     params: BoardParams = field(default_factory=BoardParams)
     cells: dict[Cell, Placement] = field(default_factory=dict)
     where: dict[str, Cell] = field(default_factory=dict)
+    prior: Prior | None = None
 
     @staticmethod
     def create(
@@ -138,6 +211,7 @@ class Board:
         all_sides: list[PieceSides],
         scores: list[PairScore],
         params: BoardParams | None = None,
+        prior: Prior | None = None,
     ) -> "Board":
         params = params or BoardParams()
         return Board(
@@ -145,10 +219,11 @@ class Board:
             kinds={ps.id: [s.kind for s in ps.sides] for ps in all_sides},
             table=PairTable(scores, params.floor_margin),
             params=params,
+            prior=prior,
         )
 
     def empty_copy(self) -> "Board":
-        return Board(self.frame, self.kinds, self.table, self.params)
+        return Board(self.frame, self.kinds, self.table, self.params, prior=self.prior)
 
     # --- state ---
 
@@ -173,13 +248,22 @@ class Board:
         return [p for p in self.kinds if p not in self.where]
 
     def frontier(self) -> list[Cell]:
-        """Empty cells next to at least one occupied cell."""
+        """Empty cells next to at least one occupied cell, and with a prior also empty cells
+        that a free located piece claims (islands can grow from the reference)."""
         out = set()
         for cell in self.cells:
             for d in STEP:
                 n = neighbour(cell, d)
                 if self.frame.contains(n) and n not in self.cells:
                     out.add(n)
+        if self.prior is not None:
+            for cell, pids in self.prior.at.items():
+                if (
+                    cell not in self.cells
+                    and self.frame.contains(cell)
+                    and any(pid not in self.where for pid in pids)
+                ):
+                    out.add(cell)
         return sorted(out)
 
     def occupied_neighbours(self, cell: Cell) -> int:
@@ -210,12 +294,16 @@ class Board:
                 return self.params.violation_llr
         return 0.0
 
+    def prior_llr(self, cell: Cell, placement: Placement) -> float:
+        return 0.0 if self.prior is None else self.prior.llr(cell, placement)
+
     def placement_llr(self, cell: Cell, placement: Placement) -> float:
-        """LLR of putting ``placement`` on the (empty) cell: side constraints plus the seams to
-        all occupied neighbours."""
+        """LLR of putting ``placement`` on the (empty) cell: side constraints, prior and the
+        seams to all occupied neighbours."""
         total = self.edge_llr(cell, placement)
         if total == -math.inf:
             return total
+        total += self.prior_llr(cell, placement)
         for d in STEP:
             other = self.cells.get(neighbour(cell, d))
             if other is not None:
@@ -237,10 +325,11 @@ class Board:
         return out
 
     def total_llr(self) -> float:
-        """Sum over all occupied cells' side constraints and all seams between them."""
+        """Sum over all occupied cells' side constraints and prior, and all seams between
+        them."""
         total = 0.0
         for cell, placement in self.cells.items():
-            total += self.edge_llr(cell, placement)
+            total += self.edge_llr(cell, placement) + self.prior_llr(cell, placement)
             for d in (RIGHT, BOTTOM):
                 other = self.cells.get(neighbour(cell, d))
                 if other is not None:
@@ -251,7 +340,8 @@ class Board:
         """The whole board turned by 90 degrees clockwise."""
         f = self.frame
         frame = Frame(f.cols, f.rows, frozenset((d + 1) % 4 for d in f.border))
-        out = Board(frame, self.kinds, self.table, self.params)
+        prior = None if self.prior is None else self.prior.rotated(f.rows)
+        out = Board(frame, self.kinds, self.table, self.params, prior=prior)
         for (r, c), p in self.cells.items():
             out.place((c, f.rows - 1 - r), Placement(p.piece, (p.rotation + 1) % 4))
         return out

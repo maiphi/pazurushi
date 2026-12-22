@@ -26,6 +26,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from puzzled import board as board_mod
 from puzzled import groundtruth
 from puzzled import sides as sides_mod
 from puzzled.puzzle import Puzzle
@@ -468,6 +469,51 @@ def save(puzzle: Puzzle, loc: Localization) -> Path:
     path = puzzle.work_dir / REFERENCE_FILE
     path.write_text(json.dumps(doc, indent=1))
     return path
+
+
+@dataclass(frozen=True)
+class PriorParams:
+    """Reliability (probability that cell and rotation are right) per kind of fit. Phase 6 had
+    no wrong SIFT fit on 3x24_1 and 150 (174 pieces), so the values are cautious guesses;
+    correlation fits of cut-off pieces were wrong in 2 of 4 before the weak SIFT fits."""
+
+    sift: float = 0.99
+    sift_weak: float = 0.95  # fewer than ReferenceParams.min_inliers
+    ncc: float = 0.7
+
+
+def load_prior(
+    puzzle: Puzzle,
+    frame: board_mod.Frame,
+    params: PriorParams | None = None,
+    min_inliers: int = ReferenceParams.min_inliers,
+) -> board_mod.Prior | None:
+    """The placement prior from work/reference.json for a board of ``frame``'s size, or None
+    without reference.json. A board with rows and columns swapped gets the prior turned by 90
+    degrees clockwise; pieces outside the grid are left out (unlocated)."""
+    params = params or PriorParams()
+    path = puzzle.work_dir / REFERENCE_FILE
+    if not path.exists():
+        return None
+    doc = json.loads(path.read_text())
+    located = {}
+    for pid, p in doc["pieces"].items():
+        if p.get("cell") is None or p.get("rotation") is None:
+            continue
+        if p["method"] == "sift":
+            reliability = params.sift if p["inliers"] >= min_inliers else params.sift_weak
+        else:
+            reliability = params.ncc
+        located[pid] = board_mod.PiecePrior(tuple(p["cell"]), int(p["rotation"]), reliability)
+    rows = 1 + max((p.cell[0] for p in located.values()), default=0)
+    cols = 1 + max((p.cell[1] for p in located.values()), default=0)
+    prior = board_mod.Prior(frame.rows * frame.cols, located)
+    if (rows > frame.rows or cols > frame.cols) and rows <= frame.cols and cols <= frame.rows:
+        prior = prior.rotated(frame.cols)
+    prior = board_mod.Prior(
+        prior.cells, {pid: p for pid, p in prior.located.items() if frame.contains(p.cell)}
+    )
+    return prior
 
 
 def write_debug(

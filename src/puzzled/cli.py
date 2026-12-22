@@ -524,7 +524,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from puzzled import assemble, board, calibrate, groundtruth, segment, sides, solver
+    from puzzled import assemble, board, calibrate, groundtruth, reference, segment, sides, solver
 
     pz = puzzle.load(args.puzzle_dir)
     all_sides = sides.load(pz)
@@ -541,13 +541,20 @@ def cmd_solve(args: argparse.Namespace) -> int:
         rows, cols = shapes[0]
         others = ", ".join(f"{r} x {c}" for r, c in shapes[1:4])
         print(f"grid      {rows} x {cols} from {border_pieces} border pieces (other: {others})")
-    b = board.Board.create(board.Frame(rows, cols), all_sides, scores)
+    frame = board.Frame(rows, cols)
+    prior = None if args.no_reference else reference.load_prior(pz, frame)
+    if prior is not None:
+        print(
+            f"reference {len(prior.located)}/{len(all_sides)} pieces located "
+            f"({pz.work_dir / reference.REFERENCE_FILE})"
+        )
+    b = board.Board.create(frame, all_sides, scores, prior=prior)
     params = solver.SolverParams(lookahead=args.method == "lookahead")
     start = time.perf_counter()
     result = solver.solve(b, params)
     elapsed = time.perf_counter() - start
     solver.save(pz, result, labels)
-    conf = np.array([s.confidence for s in result.steps[1:]])
+    conf = np.array([s.confidence for s in result.steps if not np.isnan(s.confidence)])
     confident = int((conf >= args.threshold).sum())
     print(
         f"solved    {len(result.board.cells)}/{rows * cols} cells ({result.method}, {labels} LLR) "
@@ -719,6 +726,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-recalibrate",
         action="store_true",
         help="assisted mode: keep the LLR instead of refitting them on confirmed seams",
+    )
+    p.add_argument(
+        "--no-reference",
+        action="store_true",
+        help="ignore work/reference.json (the placement prior from the reference image)",
     )
     p.add_argument("--debug", action="store_true", help="write work/debug/solution.png")
     p.set_defaults(func=cmd_solve)

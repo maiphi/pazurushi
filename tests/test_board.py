@@ -127,3 +127,47 @@ def test_grid_shapes() -> None:
     assert bd.grid_shapes(24, 16)[0] == (4, 6)
     # Square and near-square candidates for a miscounted border.
     assert bd.grid_shapes(1000, 127)[0] == (25, 40)
+
+
+def truth_prior(frame, truth, reliability=0.99, keep=None):
+    located = {
+        p.piece: bd.PiecePrior(cell, p.rotation, reliability)
+        for cell, p in truth.items()
+        if keep is None or keep(cell)
+    }
+    return bd.Prior(frame.rows * frame.cols, located)
+
+
+def test_prior_llr_values() -> None:
+    frame, kinds, scores, truth = logical_puzzle(3, 4)
+    inner = truth_prior(frame, truth, 0.99, keep=lambda c: c != (0, 0) and c != (1, 1))
+    n = 12
+    (cell, p) = next((c, q) for c, q in truth.items() if c == (0, 1))
+    assert inner.llr(cell, p) == pytest.approx(math.log(0.99 * 4 * n))
+    assert inner.llr(cell, bd.Placement(p.piece, (p.rotation + 1) % 4)) == pytest.approx(
+        math.log(0.01 * 4 * n / (4 * n - 1))
+    )
+    # Unlocated pieces: likely at the two unclaimed cells, unlikely at claimed ones.
+    lost = truth[(0, 0)].piece
+    assert inner.llr((1, 1), bd.Placement(lost, 0)) == pytest.approx(math.log(0.99 * n / 2))
+    assert inner.llr((0, 1), bd.Placement(lost, 0)) == pytest.approx(math.log(0.01 * n / 10))
+    # Probabilities over all cells stay normalized for an unlocated piece.
+    total = sum(math.exp(inner.unlocated_llr(c)) for c in frame.cells()) / n
+    assert total == pytest.approx(1.0)
+
+
+def test_prior_turns_with_the_board() -> None:
+    frame, kinds, scores, truth = logical_puzzle(3, 4)
+    board = make_board(frame, kinds, scores)
+    board.prior = truth_prior(frame, truth, keep=lambda c: c[1] < 3)
+    for cell, p in truth.items():
+        board.place(cell, p)
+    turned = board.rotated()
+    assert turned.total_llr() == pytest.approx(board.total_llr())
+    for cell, p in turned.cells.items():
+        assert turned.prior_llr(cell, p) == pytest.approx(
+            board.prior_llr(board.where[p.piece], board.cells[board.where[p.piece]])
+        )
+    assert board.total_llr() == pytest.approx(
+        5.0 * 17 + 9 * math.log(0.99 * 48) + 3 * math.log(0.99 * 12 / 3)
+    )

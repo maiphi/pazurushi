@@ -163,3 +163,44 @@ def test_deep_lookahead_closes_loops_with_two_unknown_cells() -> None:
     deep = solver.Search(board, solver.SolverParams(lookahead=True))
     assert shallow.hypotheses((0, 1))[0].placement == wrong
     assert deep.hypotheses((0, 1))[0].placement == truth[0, 1]
+
+
+def test_prior_grows_islands_and_fixes_orientation() -> None:
+    from test_board import truth_prior
+
+    # Uninformative pair scores: only the prior can place pieces.
+    frame, kinds, scores, truth = logical_puzzle(4, 5, seed=3, true_llr=0.0, wrong_llr=0.0)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    board.prior = truth_prior(frame, truth)
+    result = solver.solve(board)
+    assert result.board.cells == truth  # absolute, not up to turning
+    ev = solver.evaluate(result, truth_board(frame, kinds, scores, truth))
+    assert ev.first_error is None and len(ev.confidence) == 20
+
+
+def test_prior_without_outer_ring_still_solves_clean_puzzle() -> None:
+    from test_board import truth_prior
+
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=2)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    board.prior = truth_prior(frame, truth, keep=lambda c: 0 < c[0] < 4 and 0 < c[1] < 5)
+    result = solver.solve(board)
+    assert result.board.cells == truth
+    ev = solver.evaluate(result, truth_board(frame, kinds, scores, truth))
+    assert ev.first_error is None
+
+
+def test_wrong_located_piece_is_overruled_by_seams() -> None:
+    from test_board import truth_prior
+
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=2)
+    prior = truth_prior(frame, truth)
+    # The reference swapped two neighbouring interior pieces (with their rotations).
+    a, b = truth[(2, 2)], truth[(2, 3)]
+    located = dict(prior.located)
+    located[a.piece] = bd.PiecePrior((2, 3), b.rotation, 0.99)
+    located[b.piece] = bd.PiecePrior((2, 2), a.rotation, 0.99)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    board.prior = bd.Prior(prior.cells, located)
+    result = solver.solve(board)
+    assert result.board.cells == truth

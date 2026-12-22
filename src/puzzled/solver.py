@@ -105,9 +105,12 @@ def enumerate_hypotheses(
     board: Board, cell: Cell, candidates: Candidates
 ) -> tuple[list[Hypothesis], float]:
     """Valid hypotheses for an empty cell from the stored candidates of its occupied
-    neighbours (unsorted, without confidence), and the log-weight of all other free pieces of
-    the right class (one rotation each, at the floor LLR of every seam)."""
+    neighbours and the located pieces the prior puts there (unsorted, without confidence), and
+    the log-weight of all other free pieces of the right class (one rotation each, at the floor
+    LLR of every seam plus their prior LLR here)."""
     explicit: set[str] = set()
+    if board.prior is not None:
+        explicit.update(pid for pid in board.prior.at.get(cell, []) if pid not in board.where)
     floor = 0.0
     for d in STEP:
         other = board.cells.get(neighbour(cell, d))
@@ -127,13 +130,18 @@ def enumerate_hypotheses(
             if llr > -math.inf:
                 out.append(Hypothesis(p, llr, llr))
     need = cell_class(board, cell)
-    rest = sum(
-        1
+    rest = [
+        pid
         for pid in board.free_pieces()
         if pid not in explicit and piece_class(board.kinds[pid]) == need
-    )
-    lump = math.log(rest) + floor if rest else -math.inf
-    return out, lump
+    ]
+    if not rest:
+        return out, -math.inf
+    if board.prior is None:
+        return out, math.log(len(rest)) + floor
+    # None of these pieces is located here: one rotation is as good as another.
+    weight = sum(math.exp(board.prior.llr(cell, Placement(pid, 0))) for pid in rest)
+    return out, math.log(weight) + floor
 
 
 def log_evidence(board: Board, cell: Cell, candidates: Candidates) -> float:
@@ -328,10 +336,14 @@ def method_name(params: SolverParams) -> str:
     return "lookahead" if params.lookahead else "greedy"
 
 
-def greedy_from(board: Board, start: Placement, params: SolverParams) -> Result:
+def greedy_from(board: Board, start: Placement | None, params: SolverParams) -> Result:
+    """Greedy run from ``start`` in the top left cell, or without a start from the cells the
+    prior claims (``board.prior`` required)."""
     search = Search(board.empty_copy(), params)
-    search.place((0, 0), start)
-    steps = [Step((0, 0), start, 0.0, float("nan"), [])]
+    steps = []
+    if start is not None:
+        search.place((0, 0), start)
+        steps.append(Step((0, 0), start, 0.0, float("nan"), []))
     while (found := search.best()) is not None:
         cell, hyps = found
         h = hyps[0]
@@ -358,8 +370,11 @@ def corner_starts(board: Board) -> list[Placement]:
 
 
 def solve(board: Board, params: SolverParams | None = None) -> Result:
-    """Free run (no user) from every corner start; the run with the highest total LLR wins."""
+    """Free run (no user) from every corner start; the run with the highest total LLR wins.
+    With a prior one run grows from the reference instead (its claims fix the orientation)."""
     params = params or SolverParams()
+    if board.prior is not None and board.prior.located:
+        return greedy_from(board, None, params)
     starts = corner_starts(board)
     if not starts:
         raise ValueError("no corner piece fits the top left cell")
@@ -494,7 +509,8 @@ class Evaluation:
     truth_seams: int  # seams of the ground truth
     cells: int  # pieces in the right cell and rotation (best turn of the whole board)
     first_error: int | None  # step of the first placement with a wrong seam
-    # Per step (after the start): placement confidence and whether all its seams are true.
+    # Per step (after the start): placement confidence and whether it is right (all its seams
+    # true, or without placed neighbours the right cell and rotation).
     confidence: np.ndarray
     correct: np.ndarray
     wrong_cells: set[Cell]
@@ -504,6 +520,7 @@ def evaluate(result: Result, truth: Board) -> Evaluation:
     true = seams(truth)
     found = seams(result.board)
     best_cells = 0
+    best_turn = truth
     turned = truth
     for _ in range(4):
         if (turned.frame.rows, turned.frame.cols) == (
@@ -511,18 +528,23 @@ def evaluate(result: Result, truth: Board) -> Evaluation:
             result.board.frame.cols,
         ):
             same = sum(turned.cells.get(c) == p for c, p in result.board.cells.items())
-            best_cells = max(best_cells, same)
+            if same > best_cells:
+                best_cells, best_turn = same, turned
         turned = turned.rotated()
-    # Local correctness of each placement: its seams to the pieces placed before it.
+    # Local correctness of each placement: its seams to the pieces placed before it. A
+    # placement without placed neighbours (an island grown from the prior) is compared with
+    # the truth in the best turn instead.
     replay = result.board.empty_copy()
     first_error = None
     conf, correct = [], []
     wrong_cells = set()
     for n, step in enumerate(result.steps):
         ok = True
+        alone = True
         for d in STEP:
             q = replay.cells.get(neighbour(step.cell, d))
             if q is not None:
+                alone = False
                 pair = frozenset(
                     (
                         f"{step.placement.piece}/{step.placement.side(d)}",
@@ -530,10 +552,12 @@ def evaluate(result: Result, truth: Board) -> Evaluation:
                     )
                 )
                 ok &= pair in true
+        if alone and n > 0:
+            ok = best_turn.cells.get(step.cell) == step.placement
         replay.place(step.cell, step.placement)
         if not ok:
             wrong_cells.add(step.cell)
-        if n == 0:
+        if math.isnan(step.confidence):  # the start
             continue
         conf.append(step.confidence)
         correct.append(ok)
