@@ -644,7 +644,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("segment", help="find pieces in the scans (phase 1)")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
-        "--threshold", type=float, help="absolute foreground threshold (default: background + 20)"
+        "--threshold",
+        type=float,
+        help="absolute foreground threshold (default: local background + 10)",
     )
     p.add_argument("--debug", action="store_true", help="write overlay images to pieces/debug/")
     p.set_defaults(func=cmd_segment)

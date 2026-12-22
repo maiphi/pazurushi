@@ -39,7 +39,9 @@ def test_ground_truth_end_to_end(tmp_path: Path) -> None:
         assert pose.score > 0.95
 
     seams = groundtruth.seam_residuals(pieces, all_sides, solution)
-    assert max(seams.values()) < 0.5
+    # The contour lies slightly outside on synthetic edges; variants without this bias match
+    # real pieces worse (see docs/plan.md, phase 1).
+    assert max(seams.values()) < 0.55
 
     groundtruth.save(pz, solution, [pz.ground_truth_dir / "assembled.png"], [np.eye(2, 3)])
     loaded = groundtruth.load(pz)

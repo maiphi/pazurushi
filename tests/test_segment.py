@@ -3,6 +3,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
+import synth
 from PIL import Image
 
 from puzzled import puzzle, segment
@@ -109,3 +110,35 @@ def test_save_and_load_round_trip(tmp_path: Path) -> None:
     results = [segment.segment_scan(images["A"][:, :220].copy(), "A", PARAMS)]
     segment.save(pz, results, {"A": images["A"][:, :220].copy()})
     assert sorted(p.name for p in pz.pieces_dir.glob("*.png")) == ["A-01.png"]
+
+
+def test_touching_pieces_are_separated() -> None:
+    outlines = [
+        synth.piece_outline(["flat", "flat", "tab", "flat"], 150, 150, 0, (150, 120))[0],
+        synth.piece_outline(["tab", "flat", "flat", "flat"], 150, 150, 0, (150, 0))[0],
+    ]
+    # Let the bulbs overlap by one pixel.
+    outlines[1][:, 1] += outlines[0][:, 1].max() - outlines[1][:, 1].min() - 1
+    # Single pieces define the typical area.
+    outlines += [synth.piece_outline(["flat"] * 4, 150, 150, 0, (400, y))[0] for y in (120, 400)]
+    result = segment.segment_scan(synth.render(outlines, (900, 550)), "T1", PARAMS)
+    assert len(result.pieces) == 4
+    assert "separated 2 touching pieces" in result.warnings[0]
+    touching = sorted(
+        (p for p in result.pieces if p.centroid[0] < 275), key=lambda p: p.centroid[1]
+    )
+    for piece, outline in zip(touching, outlines[:2], strict=True):
+        assert piece.area_px == pytest.approx(segment._signed_area(outline), rel=0.01)
+
+
+def test_dark_motif_on_uneven_background() -> None:
+    """Background varies by more than the contrast of the dark half of the piece."""
+    x = np.linspace(0, 1, 500)
+    img = np.repeat((14 + 14 * (1 - x) ** 2)[None, :], 400, axis=0)
+    img[100:300, 180:380] += 120
+    img[150:300, 180:380] -= 104
+    result = segment.segment_scan(
+        np.repeat(np.round(img).astype(np.uint8)[..., None], 3, axis=2), "T1", PARAMS
+    )
+    assert len(result.pieces) == 1
+    assert result.pieces[0].area_px == pytest.approx(200 * 200, rel=0.02)

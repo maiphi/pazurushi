@@ -3,9 +3,11 @@
 Pieces lie on a dark background. Per scan:
 
 1. Foreground mask from the brightest colour channel (dark motif areas are mostly not black in all
-   channels) with a threshold relative to the background level.
-2. Connected components; holes are filled, dust is dropped, components touching the scan border or
-   with suspicious area are reported.
+   channels) with a threshold relative to the local background: the scanner's illumination varies
+   smoothly across the bed by more than the contrast of the darkest motif areas.
+2. Connected components; holes are filled, dust is dropped, pieces that touch each other in a
+   narrow bridge are separated, components touching the scan border or with suspicious area are
+   reported.
 3. Sub-pixel contour per piece: marching squares at half the local edge height, i.e. halfway
    between the background level and the piece's intensity just inside the edge. A fixed level
    would shift the contour depending on local contrast (bright motif vs. dark motif at the edge).
@@ -23,7 +25,9 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from scipy import ndimage
 from skimage import measure
+from skimage.segmentation import watershed
 
 from puzzled.puzzle import Puzzle, Scan
 
@@ -35,16 +39,20 @@ FORMAT_VERSION = 1
 
 @dataclass(frozen=True)
 class SegmentParams:
-    # Threshold = background level (histogram peak) + offset, on the max-channel image.
-    threshold_offset: float = 20.0
-    # Absolute threshold; overrides the automatic one when set.
+    # Threshold = local background + offset, on the max-channel image.
+    threshold_offset: float = 10.0
+    # Absolute threshold on a uniform background; overrides the automatic one when set.
     threshold: float | None = None
+    # The background model is fitted to pixels at most this far above the background peak.
+    background_range: float = 20.0
     # Gaussian sigma (px) applied before thresholding and contour extraction.
     blur_sigma: float = 0.8
     # Components smaller than this fraction of the median component area are dust.
     min_area_ratio: float = 0.2
     # Components larger than this multiple of the median area are probably merged pieces.
-    max_area_ratio: float = 1.8
+    max_area_ratio: float = 1.5
+    # Pieces touching in a bridge up to twice this width (px) are separated; tab necks are wider.
+    max_bridge_px: int = 10
     # Width (px) of the band around the binary outline in which the sub-pixel contour is searched.
     band_px: int = 2
     # Gaussian sigma (px) for estimating the piece intensity just inside the edge.
@@ -85,16 +93,83 @@ def background_level(v: np.ndarray) -> float:
     return float(np.argmax(np.bincount(v.ravel(), minlength=256)))
 
 
+def background_map(v: np.ndarray, level: float, value_range: float) -> np.ndarray:
+    """Smooth background brightness: cubic polynomial fitted to the background pixels."""
+    h, w = v.shape
+    step = max(1, min(h, w) // 300)
+    y, x = np.mgrid[0:h:step, 0:w:step]
+    z = cv2.blur(v, (3, 3))[::step, ::step].astype(np.float64)
+
+    def basis(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.stack([x**i * y**j for i in range(4) for j in range(4 - i)], axis=-1)
+
+    x, y = 2 * x / w - 1, 2 * y / h - 1
+    used = np.abs(z - level) < value_range
+    coef = np.zeros(10)
+    coef[0] = level
+    if used.sum() < 100:
+        return np.full(v.shape, level, np.float32)
+    # Trim dark motif areas and the pieces' glow, which lie above the background.
+    for _ in range(10):
+        coef = np.linalg.lstsq(basis(x[used], y[used]), z[used], rcond=None)[0]
+        residual = z - basis(x, y) @ coef
+        spread = 1.4826 * float(np.median(np.abs(residual[used])))
+        used = np.abs(residual) < max(3 * spread, 1.0)
+        if used.sum() < 100:
+            return np.full(v.shape, level, np.float32)
+    yy, xx = np.mgrid[0:h, 0:w]
+    return (basis(2 * xx / w - 1, 2 * yy / h - 1) @ coef).astype(np.float32)
+
+
+def _typical_area(areas: np.ndarray) -> float:
+    """Median area of the components of piece size; any number of dust specks does not matter."""
+    ordered = np.sort(areas)
+    # Half of the total area lies in components of at least this size.
+    large = ordered[np.searchsorted(np.cumsum(ordered), ordered.sum() / 2)]
+    return float(np.median(ordered[ordered > 0.2 * large]))
+
+
+def split_touching(mask: np.ndarray, min_area: float, max_bridge_px: int) -> list[np.ndarray]:
+    """Separate pieces that touch in a narrow bridge; returns [mask] if there is none.
+
+    The mask is eroded until it falls apart into several parts of piece size. Growing these parts
+    back inside the mask puts the cut across the bridge.
+    """
+    padded = np.pad(mask, 1)
+    distance = cv2.distanceTransform(padded, cv2.DIST_L2, 5)
+    for radius in range(1, max_bridge_px + 1):
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((distance > radius).astype(np.uint8))
+        # Tabs and corners lose area by the erosion, hence only half the minimum here.
+        cores = [k for k in range(1, n) if stats[k, cv2.CC_STAT_AREA] >= min_area / 2]
+        if len(cores) < 2:
+            continue
+        markers = np.zeros(padded.shape, np.int32)
+        for i, k in enumerate(cores, start=1):
+            markers[labels == k] = i
+        grown = watershed(-distance, markers, mask=padded.astype(bool))[1:-1, 1:-1]
+        return [
+            part
+            for i in range(1, len(cores) + 1)
+            for part in split_touching((grown == i).astype(np.uint8), min_area, max_bridge_px)
+        ]
+    return [mask]
+
+
 def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResult:
     """Segment one scan (BGR or grey, uint8) into pieces, ordered in reading order."""
     v = max_channel(img)
     background = background_level(v)
-    threshold = (
-        params.threshold if params.threshold is not None else background + params.threshold_offset
-    )
-    smooth = cv2.GaussianBlur(v.astype(np.float32), (0, 0), params.blur_sigma)
+    if params.threshold is None:
+        offset = params.threshold_offset
+        local = background_map(v, background, params.background_range)
+    else:
+        offset = params.threshold - background
+        local = np.full(v.shape, background, np.float32)
+    threshold = background + offset
+    # Brightness above the local background.
+    smooth = cv2.GaussianBlur(v.astype(np.float32) - local, (0, 0), params.blur_sigma)
 
-    binary = (smooth > threshold).astype(np.uint8)
+    binary = (smooth > offset).astype(np.uint8)
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     # Fill holes: draw every external outline filled.
     outlines, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -107,11 +182,26 @@ def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResul
     if n <= 1:
         return ScanResult(tray, background, threshold, [], [f"tray {tray}: no pieces found"])
 
-    median_area = float(np.median(areas))
+    median_area = _typical_area(areas)
     h, w = v.shape
-    candidates = []
     for label in range(1, n):
         x, y, bw, bh, area = stats[label]
+        if area <= params.max_area_ratio * median_area:
+            continue
+        window = np.s_[y : y + bh, x : x + bw]
+        mask = (labels[window] == label).astype(np.uint8)
+        parts = split_touching(mask, 0.5 * median_area, params.max_bridge_px)
+        for part in parts[1:]:
+            labels[window][part > 0] = labels.max() + 1
+        if len(parts) > 1:
+            warnings.append(
+                f"tray {tray}: separated {len(parts)} touching pieces at "
+                f"({x + bw / 2:.0f}, {y + bh / 2:.0f})"
+            )
+    boxes = _label_boxes(labels)
+
+    candidates = []
+    for label, (x, y, bw, bh, area) in boxes.items():
         if area < params.min_area_ratio * median_area:
             continue
         cx, cy = x + bw / 2, y + bh / 2
@@ -125,19 +215,20 @@ def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResul
             )
         candidates.append(label)
 
-    order = _reading_order([stats[label] for label in candidates])
+    order = _reading_order([boxes[label] for label in candidates])
     width = max(2, len(str(len(candidates))))
     pieces = []
     for index, k in enumerate(order, start=1):
         label = candidates[k]
-        x, y, bw, bh, _ = stats[label]
+        x, y, bw, bh, _ = boxes[label]
         m = params.crop_margin
         x0, y0 = max(x - m, 0), max(y - m, 0)
         x1, y1 = min(x + bw + m, w), min(y + bh + m, h)
-        mask = (labels[y0:y1, x0:x1] == label).astype(np.uint8)
-        contour = _subpixel_contour(
-            smooth[y0:y1, x0:x1], mask, background, threshold - background, params
-        )
+        window = labels[y0:y1, x0:x1]
+        mask = (window == label).astype(np.uint8)
+        # Other pieces must not attract the contour, in particular across a cut bridge.
+        crop = np.where((window == 0) | (window == label), smooth[y0:y1, x0:x1], 0.0)
+        contour = _subpixel_contour(crop, mask, offset, params)
         area = _signed_area(contour)
         centroid = _centroid(contour) + (x0, y0)
         pieces.append(
@@ -155,7 +246,18 @@ def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResul
     return ScanResult(tray, background, threshold, pieces, warnings)
 
 
-def _reading_order(stats: list[np.ndarray]) -> list[int]:
+def _label_boxes(labels: np.ndarray) -> dict[int, tuple[int, int, int, int, int]]:
+    """Bounding box x, y, width, height and pixel count per label."""
+    counts = np.bincount(labels.ravel())
+    return {
+        label: (cols.start, rows.start, cols.stop - cols.start, rows.stop - rows.start, area)
+        for label, window in enumerate(ndimage.find_objects(labels), start=1)
+        if window is not None
+        for rows, cols, area in [(*window, int(counts[label]))]
+    }
+
+
+def _reading_order(stats: list[tuple[int, int, int, int, int]]) -> list[int]:
     """Indices sorted into rows (top to bottom), then left to right within a row.
 
     A new row starts when a piece's vertical centre lies below the current row's top edge plus
@@ -179,25 +281,10 @@ def _reading_order(stats: list[np.ndarray]) -> list[int]:
 def _subpixel_contour(
     smooth: np.ndarray,
     mask: np.ndarray,
-    background: float,
     min_contrast: float,
     params: SegmentParams,
 ) -> np.ndarray:
-    b = params.band_px
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * b + 1, 2 * b + 1))
-    inner = cv2.erode(mask, kernel).astype(np.float32)
-    outer = ~cv2.dilate(mask, kernel).astype(bool)
-
-    # Piece intensity near the edge: normalized convolution of the interior, extended outwards.
-    weight = cv2.GaussianBlur(inner, (0, 0), params.inner_sigma)
-    inner_sum = cv2.GaussianBlur(smooth * inner, (0, 0), params.inner_sigma)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        foreground = np.where(weight > 1e-3, inner_sum / weight, background + min_contrast)
-    contrast = np.maximum(foreground - background, min_contrast)
-
-    level = (smooth - background) / contrast
-    level[inner.astype(bool)] = 1.0
-    level[outer] = 0.0
+    level = _edge_level(smooth, mask, min_contrast, params)
     # Pad so that the contour is always closed.
     level = np.pad(level, 1, constant_values=0.0)
     contours = measure.find_contours(level, 0.5)
@@ -208,6 +295,26 @@ def _subpixel_contour(
     if _signed_area(xy) < 0:
         xy = xy[::-1]
     return np.ascontiguousarray(xy)
+
+
+def _edge_level(
+    smooth: np.ndarray, mask: np.ndarray, min_contrast: float, params: SegmentParams
+) -> np.ndarray:
+    """Brightness relative to the piece's intensity near the edge, 0/1 outside/inside the band."""
+    b = params.band_px
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * b + 1, 2 * b + 1))
+    inner = cv2.erode(mask, kernel).astype(np.float32)
+    outer = ~cv2.dilate(mask, kernel).astype(bool)
+
+    # Piece intensity near the edge: normalized convolution of the interior, extended outwards.
+    weight = cv2.GaussianBlur(inner, (0, 0), params.inner_sigma)
+    inner_sum = cv2.GaussianBlur(smooth * inner, (0, 0), params.inner_sigma)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        foreground = np.where(weight > 1e-3, inner_sum / weight, min_contrast)
+    level = smooth / np.maximum(foreground, min_contrast)
+    level[inner.astype(bool)] = 1.0
+    level[outer] = 0.0
+    return level
 
 
 def _signed_area(xy: np.ndarray) -> float:

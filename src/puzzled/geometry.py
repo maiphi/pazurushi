@@ -24,6 +24,8 @@ Additional filters:
 
 import json
 import math
+import os
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -39,6 +41,8 @@ FORMAT_VERSION = 1
 
 # Border position of a side: flat neighbour before it, after it, or none.
 BORDER_NONE, BORDER_PREV, BORDER_NEXT = 0, -1, 1
+# Below this number of pairs, starting worker processes does not pay off.
+PARALLEL_MIN_PAIRS = 5000
 FEATURE_LEVELS = (0.2, 0.4, 0.6, 0.8)
 
 
@@ -248,6 +252,12 @@ def match_pair(tab: SideCurve, blank: SideCurve, tab_tree: cKDTree, params: Matc
     )
 
 
+def _match_tab(job: tuple[SideCurve, list[SideCurve], MatchParams]) -> list[Match]:
+    tab, blanks, params = job
+    tree = cKDTree(tab.points)
+    return [match_pair(tab, b, tree, params) for b in blanks if compatible(tab, b)]
+
+
 def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
     """All compatible tab/blank pairs (or the feature-preselected ones), best first."""
     tabs = [c for c in curves if c.kind == sides_mod.TAB]
@@ -264,12 +274,14 @@ def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
     else:
         candidates = {t.key: blanks for t in tabs}
 
-    matches = []
-    for t in tabs:
-        tree = cKDTree(t.points)
-        for b in candidates[t.key]:
-            if compatible(t, b):
-                matches.append(match_pair(t, b, tree, params))
+    jobs = [(t, candidates[t.key], params) for t in tabs]
+    workers = max(1, (os.cpu_count() or 1) - 2)
+    if workers == 1 or sum(len(c) for c in candidates.values()) < PARALLEL_MIN_PAIRS:
+        results = map(_match_tab, jobs)
+        matches = [m for part in results for m in part]
+    else:
+        with ProcessPoolExecutor(workers) as pool:
+            matches = [m for part in pool.map(_match_tab, jobs, chunksize=4) for m in part]
     matches.sort(key=lambda m: m.score)
     return matches
 

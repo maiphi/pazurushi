@@ -53,6 +53,9 @@ class SidesParams:
     straightness_tolerance: float = 0.06
     # Number of best candidates considered for the rectangle search.
     max_candidates: int = 12
+    # The body rectangle covers at least this fraction of the piece area (four large tabs leave
+    # about two thirds). Rejects a rectangle around half of the piece.
+    min_body_ratio: float = 0.55
     # A side is flat if its maximum deviation from the chord is below this fraction of its length.
     flat_ratio: float = 0.1
 
@@ -113,6 +116,11 @@ def smooth_closed(points: np.ndarray, sigma: float) -> np.ndarray:
 
 def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+def polygon_area(points: np.ndarray) -> float:
+    """Signed area, positive for polygons running clockwise on screen."""
+    return 0.5 * float(_cross(points, np.roll(points, -1, axis=0)).sum())
 
 
 def _line_deviation(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
@@ -198,12 +206,16 @@ def find_corners(points: np.ndarray, arm: int, params: SidesParams) -> tuple[lis
     candidates = candidate_indices(costs, window=arm, limit=params.max_candidates)
     if len(candidates) < 4:
         raise SidesError(f"only {len(candidates)} corner candidates")
+    min_area = params.min_body_ratio * polygon_area(points)
     best: tuple[float, tuple[int, ...]] | None = None
     for combo in itertools.combinations(candidates, 4):
+        if polygon_area(points[list(combo)]) < min_area:
+            continue
         total = rectangle_cost(points[list(combo)]) + float(costs[list(combo)].sum())
         if best is None or total < best[0]:
             best = (total, combo)
-    assert best is not None
+    if best is None:
+        raise SidesError("no corner candidates enclose the piece body")
     return list(best[1]), best[0]
 
 
