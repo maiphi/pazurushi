@@ -9,6 +9,10 @@ the scale of the reference relative to the piece scans.
 Pieces with too few inliers (homogeneous areas, small pieces) are located by masked normalized
 cross-correlation instead, on the reference resampled to the piece scale (as in phase 3).
 
+Transparent pixels (alpha 0) of the reference mark areas that do not show the motif, such as
+printing on a box lid or a missing corner. No features are taken from them, and correlation fits
+lying mostly on them are dropped: those pieces stay unlocated.
+
 The puzzle grid is then laid into the reference without ground truth: its orientation and cell size
 come from the confidently located pieces, its origin from their flat (border) sides: a piece with a
 flat side facing left lies in column 0, and so on.
@@ -20,7 +24,7 @@ Placements use the conventions of ground-truth poses (groundtruth.Pose), in refe
 import json
 import math
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -56,6 +60,9 @@ class ReferenceParams:
     scale_inliers: int = 12
     # The piece mask is eroded by this many px for feature detection (cut-edge fringe).
     mask_erode_px: int = 4
+    # Correlation fits with a larger share of their area on masked reference pixels are dropped:
+    # the correlation then mostly rates whatever fills the masked area.
+    max_masked: float = 0.5
 
 
 @dataclass
@@ -116,6 +123,37 @@ class Localization:
     grid: Grid | None
     placements: dict[str, Placement]
     warnings: list[str]
+    # Pieces without a placement: their best fit lies on a masked area of the reference.
+    unlocated: list[str] = field(default_factory=list)
+
+
+# --- reference image -------------------------------------------------------------------------
+
+
+def read_image(path: Path) -> tuple[np.ndarray, np.ndarray | None] | None:
+    """Reference as BGR and its visibility mask (255 = shows the motif), None without an alpha
+    channel. None if the file cannot be read."""
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        return None
+    raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if raw.ndim != 3 or raw.shape[2] != 4:
+        return image, None
+    return image, (raw[:, :, 3] > 0).astype(np.uint8) * 255
+
+
+def masked_share(corners: np.ndarray, visible: np.ndarray) -> float:
+    """Share of a piece's corner rectangle on masked pixels. Area beyond the reference border
+    does not count as masked: cropped references are handled by the grid."""
+    lo = np.floor(corners.min(axis=0)).astype(int)
+    hi = np.ceil(corners.max(axis=0)).astype(int) + 1
+    quad = np.zeros((hi[1] - lo[1], hi[0] - lo[0]), np.uint8)
+    cv2.fillPoly(quad, [np.round(corners - lo).astype(np.int32)], 1)
+    h, w = visible.shape
+    x0, y0 = np.clip(lo, 0, (w, h))
+    x1, y1 = np.clip(hi, 0, (w, h))
+    inside = quad[y0 - lo[1] : y1 - lo[1], x0 - lo[0] : x1 - lo[0]] > 0
+    return float((inside & (visible[y0:y1, x0:x1] == 0)).sum() / quad.sum())
 
 
 # --- features --------------------------------------------------------------------------------
@@ -289,13 +327,15 @@ def locate(
     all_sides: list[PieceSides],
     reference: np.ndarray,
     params: ReferenceParams | None = None,
+    visible: np.ndarray | None = None,
 ) -> Localization:
+    """``visible`` is the mask of read_image; without it the whole reference is used."""
     params = params or ReferenceParams()
     sides_by_id = {ps.id: ps for ps in all_sides}
     warnings = []
 
     gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
-    keypoints, descriptors = _sift().detectAndCompute(gray, None)
+    keypoints, descriptors = _sift().detectAndCompute(gray, visible)
     if descriptors is None:
         raise ValueError("no features in the reference image")
     ref_points = np.array([k.pt for k in keypoints], np.float64)
@@ -339,6 +379,7 @@ def locate(
                 continue
         weak.append(pid)
 
+    unlocated = []
     if weak:
         # Normalized correlation on the reference resampled to the piece scale.
         resized = cv2.resize(
@@ -356,7 +397,11 @@ def locate(
             m = np.hstack(
                 [scale * rot, (scale * (np.asarray(pose.position) - rot @ center))[:, None]]
             )
-            placements[pid] = _placement_from_transform(pid, ps, m, "ncc", fits[pid][1], pose.score)
+            p = _placement_from_transform(pid, ps, m, "ncc", fits[pid][1], pose.score)
+            if visible is not None and masked_share(p.corners, visible) > params.max_masked:
+                unlocated.append(pid)
+            else:
+                placements[pid] = p
 
     grid = None
     if puzzle.rows and puzzle.cols:
@@ -373,7 +418,13 @@ def locate(
             warnings.append(f"{len(outside)} pieces outside the grid: {', '.join(sorted(outside))}")
     else:
         warnings.append("rows/cols not set in puzzle.toml: no grid cells")
-    return Localization(scale=scale, grid=grid, placements=placements, warnings=warnings)
+    return Localization(
+        scale=scale,
+        grid=grid,
+        placements=placements,
+        warnings=warnings,
+        unlocated=sorted(unlocated),
+    )
 
 
 # --- evaluation ------------------------------------------------------------------------------

@@ -465,21 +465,20 @@ def cmd_score(args: argparse.Namespace) -> int:
 def cmd_locate(args: argparse.Namespace) -> int:
     import time
 
-    import cv2
-
     from puzzled import groundtruth, reference, sides
 
     pz = puzzle.load(args.puzzle_dir)
     if pz.reference is None:
         print("error: no reference image in puzzle.toml", file=sys.stderr)
         return 1
-    image = cv2.imread(str(pz.reference), cv2.IMREAD_COLOR)
-    if image is None:
+    loaded = reference.read_image(pz.reference)
+    if loaded is None:
         print(f"error: cannot read {pz.reference}", file=sys.stderr)
         return 1
+    image, visible = loaded
     start = time.perf_counter()
     try:
-        loc = reference.locate(pz, sides.load(pz), image)
+        loc = reference.locate(pz, sides.load(pz), image, visible=visible)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -490,6 +489,10 @@ def cmd_locate(args: argparse.Namespace) -> int:
         f"located   {len(placements)} pieces in {elapsed:.1f} s: {confident} by features, "
         f"{len(placements) - confident} by correlation"
     )
+    if visible is not None:
+        print(f"masked    {(visible == 0).mean():.1%} of the reference")
+    if loc.unlocated:
+        print(f"unlocated {len(loc.unlocated)} on masked areas: {', '.join(loc.unlocated)}")
     print(f"scale     {loc.scale:.4f} (reference px per scan px)")
     if loc.grid:
         g = loc.grid

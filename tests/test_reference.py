@@ -17,7 +17,7 @@ def test_rotate_cells_quarter_turn() -> None:
     assert back == cells
 
 
-def test_locates_pieces_in_scaled_rotated_cropped_reference(tmp_path: Path) -> None:
+def _assembled_puzzle(tmp_path: Path):
     synth.puzzle_dir(tmp_path)
     pz = puzzle.load(tmp_path)
     scan = segment.read_scan(pz.scans[0])
@@ -27,6 +27,11 @@ def test_locates_pieces_in_scaled_rotated_cropped_reference(tmp_path: Path) -> N
     all_sides = [sides.analyze_piece(p, sides.SidesParams()) for p in pieces]
     assembled = cv2.imread(str(pz.ground_truth_dir / "assembled.png"))
     truth = groundtruth.solve(pz, pieces, all_sides, assembled, groundtruth.GroundTruthParams())
+    return pz, all_sides, assembled, truth
+
+
+def test_locates_pieces_in_scaled_rotated_cropped_reference(tmp_path: Path) -> None:
+    pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
 
     # Box lid: other scale, slightly rotated, the top of the motif cut off.
     h, w = assembled.shape[:2]
@@ -39,6 +44,49 @@ def test_locates_pieces_in_scaled_rotated_cropped_reference(tmp_path: Path) -> N
     assert abs(loc.scale - 0.8) < 0.01
     assert abs(loc.grid.angle_deg - 1.5) < 0.5
     ev = reference.evaluate(loc, truth)
-    assert ev.pieces == len(pieces)
+    assert ev.pieces == len(all_sides)
     assert ev.cell == ev.pieces, ev.wrong
     assert ev.rotation == ev.pieces
+
+
+def test_read_image_splits_alpha(tmp_path: Path) -> None:
+    bgra = np.full((4, 6, 4), 200, np.uint8)
+    bgra[:, :2, 3] = 0
+    cv2.imwrite(str(tmp_path / "alpha.png"), bgra)
+    cv2.imwrite(str(tmp_path / "plain.png"), bgra[:, :, :3])
+    image, visible = reference.read_image(tmp_path / "alpha.png")
+    assert image.shape == (4, 6, 3)
+    assert (visible[:, :2] == 0).all() and (visible[:, 2:] == 255).all()
+    assert reference.read_image(tmp_path / "plain.png")[1] is None
+    assert reference.read_image(tmp_path / "missing.png") is None
+
+
+def test_masked_share() -> None:
+    visible = np.full((100, 100), 255, np.uint8)
+    visible[:, :50] = 0
+    square = np.array([[0, 0], [40, 0], [40, 40], [0, 40]], np.float64)
+    assert reference.masked_share(square + (5, 5), visible) == 1.0
+    assert reference.masked_share(square + (55, 5), visible) == 0.0
+    assert abs(reference.masked_share(square + (30, 5), visible) - 0.5) < 0.03
+    # Beyond the border counts as visible, on every side and fully outside.
+    assert abs(reference.masked_share(square + (-20, 5), visible) - 0.5) < 0.03
+    assert reference.masked_share(square + (200, 200), visible) == 0.0
+    assert reference.masked_share(square + (-200, 5), visible) == 0.0
+
+
+def test_pieces_on_masked_areas_stay_unlocated(tmp_path: Path) -> None:
+    pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
+    # Hide one piece completely, but keep its motif below the mask: without the mask it is found.
+    hidden = sorted(truth.cells)[0]
+    x, y = np.round(truth.poses[hidden].position).astype(int)
+    reach = int(0.75 * max(np.ptp(ps.corners, axis=0).max() for ps in all_sides))
+    visible = np.full(assembled.shape[:2], 255, np.uint8)
+    visible[max(y - reach, 0) : y + reach, max(x - reach, 0) : x + reach] = 0
+
+    assert hidden in reference.locate(pz, all_sides, assembled).placements
+    loc = reference.locate(pz, all_sides, assembled, visible=visible)
+    assert hidden in loc.unlocated
+    assert hidden not in loc.placements
+    assert len(loc.placements) + len(loc.unlocated) == len(all_sides)
+    ev = reference.evaluate(loc, truth)
+    assert not ev.wrong
