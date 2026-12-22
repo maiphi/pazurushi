@@ -16,23 +16,30 @@ Without a reference image the solution is defined only up to turning the whole p
 greedy run is therefore started from every corner piece and the run with the highest total
 LLR is kept.
 
+If pieces are missing, "this cell stays empty" competes with the pieces (``Board.hole_llr``). It
+is never placed: it lowers the confidence of pieces that fit badly, so the holes are left over
+at the end.
+
 ``assist`` runs the assisted mode against a simulated user (ground truth) and counts the
 suggestions the user had to reject.
 """
 
 import json
 import math
+import os
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from puzzled import sides as sides_mod
-from puzzled.board import STEP, Board, Cell, Placement, neighbour
+from puzzled.board import STEP, Board, Cell, Placement, neighbour, piece_class
 from puzzled.puzzle import Puzzle
 
 SOLUTION_FILE = "solution.json"
 FORMAT_VERSION = 1
+# Below this number of pieces, starting worker processes for the corner starts does not pay off.
+PARALLEL_MIN_PIECES = 100
 
 
 @dataclass
@@ -57,7 +64,7 @@ class Result:
     board: Board
     steps: list[Step]
     method: str
-    # Cells left empty because no free piece fits.
+    # Cells left empty: no free piece fits, or the pieces ran out (missing pieces).
     unfilled: list[Cell] = field(default_factory=list)
 
 
@@ -91,16 +98,6 @@ class Candidates:
         self.partners = {k: [key for _, key in sorted(v, reverse=True)] for k, v in by_side.items()}
 
 
-def piece_class(kinds: list[str]) -> int:
-    """Number of flat sides."""
-    return sum(k == sides_mod.FLAT for k in kinds)
-
-
-def cell_class(board: Board, cell: Cell) -> int:
-    """Number of flat sides a piece on this cell needs."""
-    return sum(d in board.frame.border for d in board.frame.outer_edges(cell))
-
-
 def enumerate_hypotheses(
     board: Board, cell: Cell, candidates: Candidates
 ) -> tuple[list[Hypothesis], float]:
@@ -129,7 +126,7 @@ def enumerate_hypotheses(
             llr = board.placement_llr(cell, p)
             if llr > -math.inf:
                 out.append(Hypothesis(p, llr, llr))
-    need = cell_class(board, cell)
+    need = board.frame.flat_sides(cell)
     rest = [
         pid
         for pid in board.free_pieces()
@@ -146,27 +143,28 @@ def enumerate_hypotheses(
 
 def log_evidence(board: Board, cell: Cell, candidates: Candidates) -> float:
     """log of the summed likelihood ratio of all free pieces on an empty cell: how well
-    *some* piece fits there."""
+    *some* piece fits there (or, with missing pieces, that it is a hole)."""
     hyps, lump = enumerate_hypotheses(board, cell, candidates)
-    values = np.array([h.llr for h in hyps] + [lump])
+    values = np.array([h.llr for h in hyps] + [lump, board.hole_llr(cell)])
     top = values.max()
     if top == -math.inf:
         return -math.inf
     return float(top + math.log(np.exp(values - top).sum()))
 
 
-def set_confidences(hyps: list[Hypothesis], lump: float) -> None:
-    """Softmax of the scores, with the lump of all other pieces in the denominator."""
+def set_confidences(hyps: list[Hypothesis], lump: float, hole: float = -math.inf) -> None:
+    """Softmax of the scores, with the lump of all other pieces and the weight of a missing
+    piece in the denominator."""
     if not hyps:
         return
     scores = np.array([h.score for h in hyps])
-    top = max(scores.max(), lump)
+    top = max(scores.max(), lump, hole)
     if top == -math.inf:
         for h in hyps:
             h.confidence = 0.0
         return
     weights = np.exp(scores - top)
-    total = weights.sum() + math.exp(lump - top)
+    total = weights.sum() + math.exp(lump - top) + math.exp(hole - top)
     for h, w in zip(hyps, weights, strict=True):
         h.confidence = float(w / total)
 
@@ -202,7 +200,8 @@ class Search:
             hyps = [h for h in hyps if (cell, h.placement) not in self.excluded]
             if self.params.lookahead and hyps:
                 lump += self._lookahead(cell, hyps)
-            set_confidences(hyps, lump)
+            # A hole changes nothing for the neighbouring cells: no lookahead term.
+            set_confidences(hyps, lump, self.board.hole_llr(cell))
             hyps.sort(key=lambda h: -h.score)
             self.cache[cell] = (hyps, lump)
         return self.cache[cell][0]
@@ -270,7 +269,7 @@ class Search:
         if not xs:
             return 0.0
         xs.sort(key=lambda h: -h.llr)
-        llrs = np.array([x.llr for x in xs] + [lump])
+        llrs = np.array([x.llr for x in xs] + [lump, board.hole_llr(v)])
         gains = np.zeros(len(llrs))
         for k, x in enumerate(xs[: self.params.deep_top]):
             board.place(v, x.placement)
@@ -378,7 +377,13 @@ def solve(board: Board, params: SolverParams | None = None) -> Result:
     starts = corner_starts(board)
     if not starts:
         raise ValueError("no corner piece fits the top left cell")
-    runs = [greedy_from(board, s, params) for s in starts]
+    workers = min(len(starts), max(1, (os.cpu_count() or 1) - 2))
+    if workers == 1 or len(board.kinds) < PARALLEL_MIN_PIECES:
+        runs = [greedy_from(board, s, params) for s in starts]
+    else:
+        with ProcessPoolExecutor(workers) as pool:
+            n = len(starts)
+            runs = list(pool.map(greedy_from, [board] * n, starts, [params] * n))
     return max(runs, key=lambda r: (len(r.board.cells), r.board.total_llr()))
 
 
@@ -423,13 +428,19 @@ def assist(
     The start is the truth's corner piece in the top left cell, in whichever turn of the whole
     puzzle the solver's grid allows (the solver could also suggest corners; that costs at most
     a few rejections and is left out). ``board`` is not changed.
+
+    Cells that are empty in ``truth`` (missing pieces) stay empty; every suggestion for them is
+    rejected.
     """
-    turned = truth
-    for _ in range(4):
-        if (turned.frame.rows, turned.frame.cols) == (board.frame.rows, board.frame.cols):
-            break
-        turned = turned.rotated()
-    truth = turned
+    size = (board.frame.rows, board.frame.cols)
+    turns = [truth]
+    for _ in range(3):
+        turns.append(turns[-1].rotated())
+    truth = next(
+        (t for t in turns if (t.frame.rows, t.frame.cols) == size and (0, 0) in t.cells), None
+    )
+    if truth is None:
+        raise ValueError("no corner piece to start from")
     work = board.empty_copy()
     work.table = board.table.copy()
     search = Search(work, params)
@@ -450,7 +461,8 @@ def assist(
         found = search.best()
         if found is None:
             # Nothing fits anywhere: the user fills the frontier cell with most neighbours.
-            cell = max(search.board.frontier(), key=search.board.occupied_neighbours)
+            cells = [c for c in search.board.frontier() if c in truth.cells]
+            cell = max(cells, key=search.board.occupied_neighbours)
             search.place(cell, truth.cells[cell])
             manual += 1
             pending = 0

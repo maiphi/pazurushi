@@ -549,9 +549,11 @@ def cmd_solve(args: argparse.Namespace) -> int:
         rows, cols = pz.rows, pz.cols
     else:
         border_pieces = sum(ps.flats > 0 for ps in all_sides)
-        shapes = board.grid_shapes(len(all_sides), border_pieces)
+        # The nominal number of pieces: some may be missing.
+        count = max(pz.piece_count, len(all_sides))
+        shapes = board.grid_shapes(count, border_pieces)
         if not shapes:
-            print(f"error: no grid for {len(all_sides)} pieces", file=sys.stderr)
+            print(f"error: no grid for {count} pieces", file=sys.stderr)
             return 1
         rows, cols = shapes[0]
         others = ", ".join(f"{r} x {c}" for r, c in shapes[1:4])
@@ -564,6 +566,11 @@ def cmd_solve(args: argparse.Namespace) -> int:
             f"({pz.work_dir / reference.REFERENCE_FILE})"
         )
     b = board.Board.create(frame, all_sides, scores, prior=prior)
+    missing = sum(b.missing.values())
+    if missing:
+        kinds = {2: "corner", 1: "border", 0: "interior"}
+        parts = ", ".join(f"{n} {kinds.get(f, f)}" for f, n in sorted(b.missing.items()) if n)
+        print(f"missing   {missing} of {rows * cols} pieces ({parts})")
     params = solver.SolverParams(lookahead=args.method == "lookahead")
     start = time.perf_counter()
     result = solver.solve(b, params)
@@ -577,7 +584,10 @@ def cmd_solve(args: argparse.Namespace) -> int:
         f"{confident}/{len(conf)} placements with confidence >= {args.threshold:g}"
     )
     if result.unfilled:
-        print(f"warning   no piece fits {len(result.unfilled)} cells: {result.unfilled[:10]}")
+        left = len(result.board.free_pieces())
+        reason = f"no piece fits, {left} pieces left over" if left else "missing pieces"
+        cells = ", ".join(str(c) for c in result.unfilled[:10])
+        print(f"empty     {len(result.unfilled)} cells ({reason}): {cells}")
     print(f"written   {pz.work_dir / solver.SOLUTION_FILE}")
 
     wrong = None

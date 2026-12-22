@@ -20,10 +20,13 @@ An optional ``Prior`` from the reference image (phase 6) adds an LLR per placeme
 located piece at its located cell and rotation, low for it anywhere else. Pieces the reference
 could not locate (e.g. on a gold foil border) more likely belong to cells no located piece
 claims.
+
+If there are fewer pieces than cells, some cells stay empty (``Board.missing``). Border and
+interior pieces are counted separately, so it is known which kind of cell the holes are in.
 """
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from puzzled import sides as sides_mod
@@ -71,6 +74,10 @@ class Frame:
             out.append(LEFT)
         return out
 
+    def flat_sides(self, cell: Cell) -> int:
+        """Number of flat sides a piece on this cell needs."""
+        return sum(d in self.border for d in self.outer_edges(cell))
+
     def cells(self) -> list[Cell]:
         return [(r, c) for r in range(self.rows) for c in range(self.cols)]
 
@@ -78,6 +85,11 @@ class Frame:
 def neighbour(cell: Cell, direction: int) -> Cell:
     dr, dc = STEP[direction]
     return cell[0] + dr, cell[1] + dc
+
+
+def piece_class(kinds: list[str]) -> int:
+    """Number of flat sides."""
+    return sum(k == sides_mod.FLAT for k in kinds)
 
 
 def grid_shapes(pieces: int, border_pieces: int) -> list[tuple[int, int]]:
@@ -204,6 +216,13 @@ class Board:
     cells: dict[Cell, Placement] = field(default_factory=dict)
     where: dict[str, Cell] = field(default_factory=dict)
     prior: Prior | None = None
+    # Missing pieces per number of flat sides: cells that need such a piece minus pieces.
+    missing: dict[int, int] = field(init=False)
+
+    def __post_init__(self) -> None:
+        need = Counter(self.frame.flat_sides(c) for c in self.frame.cells())
+        have = Counter(piece_class(k) for k in self.kinds.values())
+        self.missing = {flats: max(0, n - have[flats]) for flats, n in need.items()}
 
     @staticmethod
     def create(
@@ -293,6 +312,14 @@ class Board:
             if flat != on_border:
                 return self.params.violation_llr
         return 0.0
+
+    def hole_llr(self, cell: Cell) -> float:
+        """Log-weight of "the piece of this cell is missing" next to the placement LLR of the
+        free pieces. If H of the E empty cells of this kind are holes, each of the E - H free
+        pieces is here with prior 1 / E and a hole with H / E. All seams to a hole are wrong
+        pairs, which is LLR 0."""
+        missing = self.missing[self.frame.flat_sides(cell)]
+        return math.log(missing) if missing else -math.inf
 
     def prior_llr(self, cell: Cell, placement: Placement) -> float:
         return 0.0 if self.prior is None else self.prior.llr(cell, placement)

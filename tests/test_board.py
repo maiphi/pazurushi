@@ -171,3 +171,17 @@ def test_prior_turns_with_the_board() -> None:
     assert board.total_llr() == pytest.approx(
         5.0 * 17 + 9 * math.log(0.99 * 48) + 3 * math.log(0.99 * 12 / 3)
     )
+
+
+def test_missing_pieces_are_counted_per_kind() -> None:
+    frame, kinds, scores, truth = logical_puzzle(4, 5)
+    assert make_board(frame, kinds, scores).missing == {2: 0, 1: 0, 0: 0}
+    for cell in ((0, 0), (1, 1), (2, 2)):
+        del kinds[truth[cell].piece]
+    board = make_board(frame, kinds, scores)
+    assert board.missing == {2: 1, 1: 0, 0: 2}
+    assert board.hole_llr((3, 4)) == 0.0
+    assert board.hole_llr((0, 1)) == -math.inf
+    assert board.hole_llr((1, 1)) == pytest.approx(math.log(2))
+    # Turning the board keeps the counts.
+    assert board.rotated().missing == board.missing

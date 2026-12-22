@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from test_board import logical_puzzle
 
 from puzzled import board as bd
@@ -204,3 +205,56 @@ def test_wrong_located_piece_is_overruled_by_seams() -> None:
     board.prior = bd.Prior(prior.cells, located)
     result = solver.solve(board)
     assert result.board.cells == truth
+
+
+def without(cells, kinds, scores, truth):
+    """The puzzle without the pieces of the given cells."""
+    gone = {truth[c].piece for c in cells}
+    return (
+        {pid: k for pid, k in kinds.items() if pid not in gone},
+        [s for s in scores if not {s.tab.split("/")[0], s.blank.split("/")[0]} & gone],
+        {c: p for c, p in truth.items() if p.piece not in gone},
+    )
+
+
+@pytest.mark.parametrize("holes", [[(0, 0)], [(0, 2)], [(2, 2)], [(1, 1), (3, 5), (0, 3)]])
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_missing_pieces_leave_their_cells_empty(holes, lookahead) -> None:
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=2)
+    kinds, scores, truth = without(holes, kinds, scores, truth)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    true_board = truth_board(frame, kinds, scores, truth)
+    result = solver.solve(board, solver.SolverParams(lookahead=lookahead))
+    ev = solver.evaluate(result, true_board)
+    assert ev.cells == ev.placed == 30 - len(holes)
+    turned = [((4 - r), (5 - c)) for r, c in holes]
+    assert result.unfilled in (sorted(holes), sorted(turned))
+
+    a = solver.assist(board, true_board, solver.SolverParams(lookahead=lookahead))
+    assert len(a.board.cells) == 30 - len(holes)
+    assert solver.seams(a.board) == solver.seams(true_board)
+
+
+def test_hole_lowers_confidence_of_badly_fitting_pieces() -> None:
+    frame, kinds, scores, truth = logical_puzzle(4, 4, seed=1)
+    hole = (1, 1)
+    kinds, scores, truth = without([hole], kinds, scores, truth)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    for cell, p in truth.items():
+        if cell != (2, 2):
+            board.place(cell, p)
+    search = solver.Search(board, solver.SolverParams())
+    # The last piece fits its own cell, and not the hole (if its side kinds allow it at all).
+    assert search.hypotheses((2, 2))[0].confidence > 0.99
+    assert all(h.confidence < 0.01 for h in search.hypotheses(hole))
+
+
+def test_parallel_corner_starts_give_the_same_result(monkeypatch) -> None:
+    frame, kinds, scores, _ = noisy_puzzle(5, 6, seed=8, sigma=2.0)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    serial = solver.solve(board)
+    monkeypatch.setattr(solver, "PARALLEL_MIN_PIECES", 1)
+    monkeypatch.setattr(solver.os, "cpu_count", lambda: 6)
+    parallel = solver.solve(board)
+    assert parallel.board.cells == serial.board.cells
+    assert [s.confidence for s in parallel.steps[1:]] == [s.confidence for s in serial.steps[1:]]
