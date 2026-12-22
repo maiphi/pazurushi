@@ -336,6 +336,17 @@ def cmd_score(args: argparse.Namespace) -> int:
     from puzzled import calibrate, color, geometry, groundtruth, segment, sides
 
     pz = puzzle.load(args.puzzle_dir)
+    features = args.features or calibrate.DEFAULT_FEATURES
+    if args.model:
+        model = calibrate.load_model(args.model)
+        if args.features and set(args.features) != set(model.features):
+            print(
+                f"error: --features {','.join(args.features)} contradicts {args.model} "
+                f"(fitted on {','.join(model.features)})",
+                file=sys.stderr,
+            )
+            return 1
+        features = model.features
     pieces = segment.load(pz)
     all_sides = sides.load(pz)
     matches = geometry.load(pz)
@@ -372,16 +383,15 @@ def cmd_score(args: argparse.Namespace) -> int:
         truth_map[f"{a}/{i}"] = f"{b}/{j}"
         truth_map[f"{b}/{j}"] = f"{a}/{i}"
 
-    features = calibrate.DEFAULT_FEATURES
     tabs = [s.tab for s in scores]
     blanks = [s.blank for s in scores]
     x = np.array([s.values(features) for s in scores])
     y = np.array([truth_map.get(s.tab) == s.blank for s in scores], float)
     model_path = pz.work_dir / calibrate.MODEL_FILE
     if args.model:
-        model = calibrate.load_model(args.model)
+        # model.json always belongs to scores.json: solve recalibrates with its features.
+        calibrate.save_model(model_path, model)
         print(f"model     {args.model} ({model.positives} {model.labels} positives)")
-        x = np.array([s.values(model.features) for s in scores])
     elif args.truth:
         if not has_truth:
             print("error: --truth needs ground truth", file=sys.stderr)
@@ -445,7 +455,9 @@ def cmd_score(args: argparse.Namespace) -> int:
     # Out-of-fold scores (one fold per tab side), so that the evaluation is not optimistic.
     print(f"truth     {len(truth)} pairs; cross-validated (leave one tab side out):")
     groups = np.array([s.tab for s in scores])
-    variants = {"geometry": ("geo",), "colour": ("mgc",), "combined": features}
+    variants = {"geometry": ("geo",), "colour": ("mgc",)}
+    if features not in variants.values():
+        variants["combined" if len(features) > 1 else features[0]] = features
     for name, feats in variants.items():
         xv = np.array([s.values(feats) for s in scores])
         llr = calibrate.cross_validated_llr(xv, y, groups, feats, args.reg)
@@ -630,6 +642,15 @@ def cv2_imwrite(path: Path, img) -> None:
         raise puzzle.PuzzleError(f"cannot write image {path}")
 
 
+def feature_list(text: str) -> tuple[str, ...]:
+    from puzzled import calibrate
+
+    try:
+        return calibrate.parse_features(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="puzzled", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -696,6 +717,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--truth",
         action="store_true",
         help="fit the model on ground truth (default: self-calibrate)",
+    )
+    p.add_argument(
+        "--features",
+        type=feature_list,
+        metavar="LIST",
+        help="comma-separated features: geo, mgc, diff (default: geo,mgc or those of --model)",
     )
     p.add_argument("--reg", type=float, default=1.0, help="L2 regularization of the model fit")
     p.add_argument(

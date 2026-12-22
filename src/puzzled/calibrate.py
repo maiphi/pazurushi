@@ -38,6 +38,19 @@ FORMAT_VERSION = 2  # 2: geometry score in mm
 # tab-out: all true pairs ranked first, true and wrong pairs separated by a global threshold);
 # adding the colour difference or splitting the geometry score changed nothing.
 DEFAULT_FEATURES = ("geo", "mgc")
+# Scores that can serve as features (PairScore attributes; lower is better for all of them).
+FEATURES = ("geo", "mgc", "diff")
+
+
+def parse_features(text: str) -> tuple[str, ...]:
+    """Comma-separated feature names, e.g. "geo,mgc"."""
+    features = tuple(name.strip() for name in text.split(","))
+    unknown = [name for name in features if name not in FEATURES]
+    if unknown:
+        raise ValueError(f"unknown feature {unknown[0]!r} (choose from {', '.join(FEATURES)})")
+    if len(set(features)) < len(features):
+        raise ValueError(f"duplicate feature in {text!r}")
+    return features
 
 
 @dataclass
