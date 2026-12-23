@@ -1,0 +1,186 @@
+"""The windows without a display, on a synthetic puzzle with the real resolver process."""
+
+import os
+import shutil
+import time
+from pathlib import Path
+
+import pytest
+import synth
+
+from puzzled import puzzle, session
+from puzzled.cli import main
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from puzzled.gui.main_window import MainWindow, turn_text  # noqa: E402
+
+LEFT = Qt.MouseButton.LeftButton
+
+
+@pytest.fixture(scope="module")
+def solved_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("gui")
+    synth.puzzle_dir(root)
+    for command in (["segment"], ["sides"], ["groundtruth"], ["match"], ["score", "--truth"]):
+        assert main([*command, str(root)]) == 0
+    assert main(["solve", str(root)]) == 0
+    return root
+
+
+@pytest.fixture
+def root(solved_dir: Path, tmp_path: Path) -> Path:
+    return Path(shutil.copytree(solved_dir, tmp_path / "puzzle"))
+
+
+@pytest.fixture
+def open_window(root: Path):
+    app = QApplication.instance() or QApplication([])
+    windows = []
+
+    def create() -> MainWindow:
+        window = MainWindow(session.open_workspace(puzzle.load(root)))
+        windows.append(window)
+        window.resize(1200, 800)
+        window.show()
+        app.processEvents()
+        settle(window)
+        return window
+
+    yield create
+    for window in windows:
+        window.close()
+
+
+def wait_for(condition, seconds: float = 30.0) -> bool:
+    end = time.monotonic() + seconds
+    while not condition() and time.monotonic() < end:
+        QTest.qWait(10)
+    return condition()
+
+
+def settle(window: MainWindow) -> None:
+    assert wait_for(lambda: window._running is None)
+    assert not window._failed, window.solver_state.text()
+
+
+def spot(window: MainWindow, cell) -> QPoint:
+    board = window.board
+    return board.mapFromScene(*board.session.layout.cell_centre(cell))
+
+
+def click(window: MainWindow, cell, modifier=Qt.KeyboardModifier.NoModifier) -> None:
+    QTest.mouseClick(window.board.viewport(), LEFT, modifier, spot(window, cell))
+
+
+def test_turn_text() -> None:
+    assert turn_text(0.3) == "no turn"
+    assert turn_text(90.0) == "turn 90° clockwise"
+    assert turn_text(270.0) == "turn 90° counter-clockwise"
+
+
+def test_region_is_confirmed_and_restored(open_window) -> None:
+    window = open_window()
+    board = window.board
+    assert len(window.session.layout.poses) == 6  # fitted by the resolver
+    top_left = spot(window, (0, 0)) - QPoint(20, 20)
+    bottom = spot(window, (1, 1)) + QPoint(20, 20)
+    QTest.mousePress(board.viewport(), LEFT, pos=top_left)
+    QTest.mouseMove(board.viewport(), (top_left + bottom) / 2)
+    QTest.mouseMove(board.viewport(), bottom)
+    QTest.mouseRelease(board.viewport(), LEFT, pos=bottom)
+    region = {(0, 0), (0, 1), (1, 0), (1, 1)}
+    assert board.selection == region
+    window.confirm_action.trigger()
+    assert window.session.confirmed.keys() == region
+    assert not window.confirm_action.isEnabled() and window.remove_action.isEnabled()
+    click(window, (0, 0))
+    click(window, (0, 1), Qt.KeyboardModifier.ControlModifier)
+    assert board.selection == {(0, 0), (0, 1)}
+    window.remove_action.trigger()
+    window.close()
+
+    again = open_window()
+    assert again.session.confirmed.keys() == {(1, 0), (1, 1)}
+    assert again.progress.text() == "2 of 6 pieces confirmed"
+
+
+def test_reject_and_undo_return_to_the_proposal(open_window) -> None:
+    window = open_window()
+    window.session.confirm([(0, 0)])
+    click(window, (0, 1))
+    proposed = window.session.placement((0, 1))
+    assert window.board.preview == ((0, 1), proposed)
+    window.reject_action.trigger()
+    assert ((0, 1), proposed) in window.session.decisions.rejected
+    assert window.board.preview is None or window.board.preview[1] != proposed
+    settle(window)
+    window.undo_action.trigger()
+    settle(window)
+    # Confirming now must take the proposal, not the alternative shown after the rejection.
+    assert window.board.preview == ((0, 1), window.session.placement((0, 1)))
+    shown = window.board.preview[1]
+    window.confirm_action.trigger()
+    assert window.session.confirmed[(0, 1)] == shown
+    assert window.board.selection != {(0, 1)}  # went on to the next cell
+
+
+def test_result_of_the_solver_keeps_the_previewed_alternative(open_window) -> None:
+    window = open_window()
+    for cell in window.session.frame.cells():
+        window.board.select({cell})
+        if window.candidates.count() > 1:
+            break
+    else:
+        pytest.fail("no cell with an alternative")
+    window.candidates.setCurrentRow(1)
+    preview = window.board.preview
+    assert preview[1] != window.session.placement(cell)
+    window.session._outdated = True
+    window._start_solver()
+    settle(window)
+    assert window.board.preview == preview
+    window.confirm_action.trigger()
+    assert window.session.confirmed[cell] == preview[1]
+
+
+def test_pieces_are_dropped_on_cells(open_window) -> None:
+    window = open_window()
+    piece = window.session.placement((0, 0)).piece
+    window.board.piece_dropped.emit(piece, (0, 1))  # a corner does not fit there
+    assert not window.session.confirmed
+    assert "no rotation" in window.statusBar().currentMessage()
+    window.board.piece_dropped.emit(piece, (0, 0))
+    assert window.session.confirmed[(0, 0)].piece == piece
+    other = window.session.placement((0, 2)).piece
+    window.board.piece_dropped.emit(other, (0, 0))
+    assert "is confirmed" in window.statusBar().currentMessage()
+    settle(window)
+
+
+def test_tray_shows_the_wanted_piece(open_window) -> None:
+    window = open_window()
+    click(window, (1, 2))
+    placement = window.session.placement((1, 2))
+    piece = window.workspace.pieces[placement.piece]
+    assert window.tray.tray == piece.tray
+    assert placement.piece in window.info.text()
+    window.board.select(set())
+    x, y = piece.bbox[0] + piece.contour[:, 0].mean(), piece.bbox[1] + piece.contour[:, 1].mean()
+    QTest.mouseClick(window.tray.viewport(), LEFT, pos=window.tray.mapFromScene(x, y))
+    assert window.board.selection == {(1, 2)}
+
+
+def test_failing_solver_is_reported_once(open_window) -> None:
+    window = open_window()
+    window.session.request = lambda: None  # not a request: the other process raises
+    window.session._outdated = True
+    window._start_solver()
+    assert wait_for(lambda: window._failed)
+    assert "solver failed" in window.solver_state.text()
+    assert window._running is None

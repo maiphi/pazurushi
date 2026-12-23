@@ -251,3 +251,33 @@ def test_unconfirmed_confidence_is_nan(tmp_path) -> None:
     assert s.confidence((0, 0)) == 0.9
     s.reject((0, 0))
     assert math.isnan(s.confidence((0, 0)))
+
+
+def test_a_tried_alternative_can_be_rejected(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.confirm([(2, 1)])
+    tried = next(h.placement for h in s.alternatives((2, 2)) if h.placement != setup.truth[2, 2])
+    s.reject((2, 2), tried)
+    s.reject((2, 2), tried)
+    assert s.decisions.rejected == {((2, 2), tried)}
+    assert s.placement((2, 2)) == setup.truth[2, 2]
+    assert tried not in [h.placement for h in s.alternatives((2, 2))]
+
+
+def test_rotations_use_proposed_neighbours_without_confirmed_ones(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    for cell, p in setup.truth.items():
+        assert s.rotations(cell, p.piece)[0] == p.rotation
+    assert not s._search.board.cells
+
+
+def test_next_cell_extends_the_confirmed_region(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    assert s.next_cell((3, 3)) == (3, 3)
+    s.confirm([(1, 1), (1, 2), (2, 1), (4, 5)])
+    assert s.next_cell((4, 4)) == (2, 2)
+    s.confirm(setup.truth)
+    assert s.next_cell((0, 0)) is None

@@ -648,6 +648,17 @@ def cmd_solve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gui(args: argparse.Namespace) -> int:
+    from importlib.util import find_spec
+
+    if find_spec("PySide6") is None:
+        print("error: PySide6 is not installed (uv sync --extra gui)", file=sys.stderr)
+        return 1
+    from puzzled import gui
+
+    return gui.run(puzzle.load(args.puzzle_dir), not args.no_reference)
+
+
 def cv2_imwrite(path: Path, img) -> None:
     import cv2
 
@@ -780,6 +791,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--debug", action="store_true", help="write work/debug/solution.png")
     p.set_defaults(func=cmd_solve)
+
+    p = sub.add_parser("gui", help="build the puzzle with the solution as a guide (phase 8)")
+    p.add_argument("puzzle_dir", type=Path)
+    p.add_argument(
+        "--no-reference",
+        action="store_true",
+        help="ignore work/reference.json, as for a solution made with solve --no-reference",
+    )
+    p.set_defaults(func=cmd_gui)
 
     return parser
 

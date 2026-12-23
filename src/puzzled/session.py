@@ -25,8 +25,9 @@ import math
 import multiprocessing
 import os
 import signal
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from multiprocessing.connection import Connection
@@ -428,35 +429,53 @@ class Session:
         neighbours; by the proposed ones if it has none."""
         if cell in self.confirmed or not self.frame.contains(cell):
             return []
+        with self._neighbours(cell):
+            return self._search.hypotheses(cell)[:limit]
+
+    def rotations(self, cell: Cell, piece: str) -> list[int]:
+        """Rotations in which a piece can lie on a cell, best first, judged by the same
+        neighbours as the alternatives."""
+        fits = []
+        with self._neighbours(cell, piece):
+            board = self._search.board
+            # The piece and the cell must be free for the score.
+            own = board.where.get(piece)
+            taken = {c: board.remove(c) for c in {own, cell} if c in board.cells}
+            for r in range(4):
+                llr = board.placement_llr(cell, Placement(piece, r))
+                if llr > -math.inf:
+                    fits.append((llr, r))
+            for c, p in taken.items():
+                board.place(c, p)
+        return [r for _, r in sorted(fits, key=lambda f: -f[0])]
+
+    @contextmanager
+    def _neighbours(self, cell: Cell, without: str | None = None) -> Iterator[None]:
+        """Proposed neighbours on the live board if the cell has no confirmed ones."""
         search = self._search
         borrowed = []
         if not search.board.occupied_neighbours(cell):
             for d in STEP:
                 n = neighbour(cell, d)
                 step = self.steps.get(n)
-                if step is not None and step.placement.piece not in search.board.where:
-                    search.place(n, step.placement)
-                    borrowed.append(n)
+                if step is None or step.placement.piece in (without, *search.board.where):
+                    continue
+                search.place(n, step.placement)
+                borrowed.append(n)
         try:
-            return search.hypotheses(cell)[:limit]
+            yield
         finally:
             for n in borrowed:
                 search.remove(n)
 
-    def rotations(self, cell: Cell, piece: str) -> list[int]:
-        """Rotations in which a piece can lie on a cell, best first."""
-        fits = []
-        board = self._search.board
-        own = board.where.get(piece)
-        # The piece and the cell must be free for the score.
-        taken = {c: self._search.board.remove(c) for c in {own, cell} if c in board.cells}
-        for r in range(4):
-            llr = board.placement_llr(cell, Placement(piece, r))
-            if llr > -math.inf:
-                fits.append((llr, r))
-        for c, p in taken.items():
-            board.place(c, p)
-        return [r for _, r in sorted(fits, key=lambda f: -f[0])]
+    def next_cell(self, near: Cell) -> Cell | None:
+        """The proposal to build next: most confirmed neighbours, then closest to ``near``."""
+        confirmed = self._search.board
+        return min(
+            (c for c in self.steps if c not in self.confirmed),
+            key=lambda c: (-confirmed.occupied_neighbours(c), math.dist(c, near), c),
+            default=None,
+        )
 
     # --- decisions ---
 
@@ -479,10 +498,10 @@ class Session:
         self._check(((cell, placement),))
         self._decide(Event(PLACE, ((cell, placement),)))
 
-    def reject(self, cell: Cell) -> None:
-        """The piece on this cell does not belong there."""
-        placement = self.placement(cell)
-        if placement is not None:
+    def reject(self, cell: Cell, placement: Placement | None = None) -> None:
+        """This piece, by default the one on the cell, does not belong there."""
+        placement = placement or self.placement(cell)
+        if placement is not None and (cell, placement) not in self.decisions.rejected:
             self._decide(Event(REJECT, ((cell, placement),)))
 
     def remove(self, cells: Iterable[Cell]) -> int:
