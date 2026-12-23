@@ -30,6 +30,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from puzzled import sides as sides_mod
+from puzzled import workers
 from puzzled.geometry import Match, resample_open
 from puzzled.puzzle import Puzzle
 from puzzled.segment import Piece
@@ -129,18 +130,28 @@ def side_strips(
     puzzle: Puzzle, pieces: list[Piece], all_sides: list[PieceSides], params: ColorParams
 ) -> dict[str, SideStrip]:
     piece_by_id = {p.id: p for p in pieces}
+    jobs = [(ps, piece_by_id[ps.id].contour) for ps in all_sides]
+    parts = workers.in_workers(
+        _piece_strips, jobs, _strip_state, (puzzle, params), PARALLEL_MIN_PIECES
+    )
+    return {strip.key: strip for part in parts for strip in part}
+
+
+def _strip_state(puzzle: Puzzle, params: ColorParams) -> tuple:
+    return puzzle, params
+
+
+def _piece_strips(state: tuple, job: tuple[PieceSides, np.ndarray]) -> list[SideStrip]:
+    puzzle, params = state
+    ps, contour = job
     depths_px = tuple(puzzle.mm_to_px(d) for d in params.depths_mm)
-    out = {}
-    for ps in all_sides:
-        piece = piece_by_id[ps.id]
-        lab = read_lab(puzzle, ps.id)
-        dense = resample_open(np.vstack([piece.contour, piece.contour[:1]]), 0.25)
-        tree = cKDTree(dense)
-        for i, side in enumerate(ps.sides):
-            if side.kind != sides_mod.FLAT:
-                strip = sample_side(lab, piece.contour, tree, ps, i, params, depths_px)
-                out[strip.key] = strip
-    return out
+    lab = read_lab(puzzle, ps.id)
+    tree = cKDTree(resample_open(np.vstack([contour, contour[:1]]), 0.25))
+    return [
+        sample_side(lab, contour, tree, ps, i, params, depths_px)
+        for i, side in enumerate(ps.sides)
+        if side.kind != sides_mod.FLAT
+    ]
 
 
 # --- comparison ------------------------------------------------------------------------------
@@ -197,6 +208,37 @@ def compare(
         + np.mean(_mahalanobis_sq(-cross, g_blank, params.cov_reg))
     )
     return {"diff": diff, "mgc": mgc, "overlap": int(ok.sum())}
+
+
+# Matches per job of ``compare_all``, and the number from which worker processes pay off.
+COMPARE_CHUNK = 500
+PARALLEL_MIN_MATCHES = 5000
+# Fewer pieces are sampled in this process.
+PARALLEL_MIN_PIECES = 50
+
+
+def _compare_chunk(state: tuple, chunk: list[Match]) -> list[dict[str, float] | None]:
+    strips, params = state
+    return [compare(strips[m.tab], strips[m.blank], m, params) for m in chunk]
+
+
+def _compare_state(strips: dict[str, SideStrip], params: ColorParams) -> tuple:
+    return strips, params
+
+
+def compare_all(
+    strips: dict[str, SideStrip], matches: list[Match], params: ColorParams
+) -> list[dict[str, float] | None]:
+    """``compare`` for every match."""
+    chunks = [matches[i : i + COMPARE_CHUNK] for i in range(0, len(matches), COMPARE_CHUNK)]
+    parts = workers.in_workers(
+        _compare_chunk,
+        chunks,
+        _compare_state,
+        (strips, params),
+        PARALLEL_MIN_MATCHES // COMPARE_CHUNK,
+    )
+    return [f for part in parts for f in part]
 
 
 # --- debug output ----------------------------------------------------------------------------

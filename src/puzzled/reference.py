@@ -36,7 +36,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from puzzled import board as board_mod
-from puzzled import groundtruth
+from puzzled import groundtruth, workers
 from puzzled import sides as sides_mod
 from puzzled.puzzle import Puzzle
 from puzzled.segment import DEBUG_DIR
@@ -226,6 +226,27 @@ def match_piece(
     if m is None:
         return None, 0
     return m, int(inliers.sum())
+
+
+class _PieceMatcher:
+    """Feature matching against the reference, one per worker process."""
+
+    def __init__(
+        self,
+        pieces_dir: Path,
+        ref_points: np.ndarray,
+        descriptors: np.ndarray,
+        params: ReferenceParams,
+    ):
+        self.pieces_dir, self.ref_points, self.params = pieces_dir, ref_points, params
+        self.matcher = cv2.FlannBasedMatcher(dict(algorithm=1, trees=5), dict(checks=64))
+        self.matcher.add([descriptors])
+        self.matcher.train()
+
+
+def _match_piece(state: _PieceMatcher, pid: str) -> tuple[np.ndarray | None, int]:
+    crop = cv2.imread(str(state.pieces_dir / f"{pid}.png"), cv2.IMREAD_UNCHANGED)
+    return match_piece(crop, state.ref_points, state.matcher, state.params)
 
 
 def _placement_from_transform(
@@ -546,7 +567,7 @@ def locate_in_cells(
     known = known[: params.cell_model_pieces]
     pieces = [ps for ps, _ in known] + weak
     args = (puzzle.pieces_dir, reference, visible, scale, grid, frame, params)
-    fits = groundtruth.in_workers(
+    fits = workers.in_workers(
         _fit_cells, pieces, _CellFitter, args, groundtruth.PARALLEL_MIN_PIECES
     )
     ncc, share = (np.array(a) for a in zip(*fits, strict=True))
@@ -601,14 +622,12 @@ def locate(
     if descriptors is None:
         raise ValueError("no features in the reference image")
     ref_points = np.array([k.pt for k in keypoints], np.float64)
-    matcher = cv2.FlannBasedMatcher(dict(algorithm=1, trees=5), dict(checks=64))
-    matcher.add([descriptors])
-    matcher.train()
-
-    fits = {}
-    for ps in all_sides:
-        crop = cv2.imread(str(puzzle.pieces_dir / f"{ps.id}.png"), cv2.IMREAD_UNCHANGED)
-        fits[ps.id] = match_piece(crop, ref_points, matcher, params)
+    ids = [ps.id for ps in all_sides]
+    args = (puzzle.pieces_dir, ref_points, descriptors, params)
+    found = workers.in_workers(
+        _match_piece, ids, _PieceMatcher, args, groundtruth.PARALLEL_MIN_PIECES
+    )
+    fits = dict(zip(ids, found, strict=True))
 
     scales = [_similarity_parts(m)[0] for m, n in fits.values() if n >= params.scale_inliers]
     if not scales:

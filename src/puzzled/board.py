@@ -99,6 +99,9 @@ def grid_shapes(pieces: int, border_pieces: int) -> list[tuple[int, int]]:
     return sorted(shapes, key=lambda s: abs(2 * (s[0] + s[1]) - 4 - border_pieces))
 
 
+DOUBT_UNIT = 1 << 50
+
+
 @dataclass(frozen=True)
 class PiecePrior:
     """Where the reference image put a piece, and how much to believe it."""
@@ -122,6 +125,9 @@ class Prior:
     cells: int
     located: dict[str, PiecePrior]
     at: dict[Cell, list[str]] = field(init=False)
+    # 1 - reliability per located piece as integer multiples of 1 / DOUBT_UNIT: sums of them are
+    # exact and do not depend on the order.
+    doubt: dict[str, int] = field(init=False)
     _claimed_llr: dict[Cell, float] = field(init=False)
     _unclaimed_llr: float = field(init=False)
 
@@ -130,6 +136,9 @@ class Prior:
         for pid, p in self.located.items():
             at[p.cell].append(pid)
         self.at = dict(at)
+        self.doubt = {
+            pid: round((1.0 - p.reliability) * DOUBT_UNIT) for pid, p in self.located.items()
+        }
         left = {
             cell: max(math.prod(1.0 - self.located[pid].reliability for pid in pids), 1e-6)
             for cell, pids in self.at.items()
@@ -190,8 +199,13 @@ class PairTable:
         self.floor_margin = floor_margin
         self.set_llr({(s.tab, s.blank): s.llr for s in scores})
 
+    def __getstate__(self) -> dict:
+        return {**self.__dict__, "cached": None}
+
     def set_llr(self, llr: dict[tuple[str, str], float]) -> None:
         """Replace all LLR (e.g. after recalibration); the floor follows."""
+        # Place for data derived from the LLR (solver.Candidates).
+        self.cached = None
         self.llr = dict(llr)
         lowest: dict[str, float] = defaultdict(lambda: math.inf)
         for (tab, blank), v in self.llr.items():
@@ -303,6 +317,15 @@ class Board:
                 ):
                     out.add(cell)
         return sorted(out)
+
+    def on_frontier(self, cell: Cell) -> bool:
+        """Whether ``frontier`` contains the cell."""
+        if cell in self.cells or not self.frame.contains(cell):
+            return False
+        if any(neighbour(cell, d) in self.cells for d in STEP):
+            return True
+        claims = [] if self.prior is None else self.prior.at.get(cell, [])
+        return any(pid not in self.where for pid in claims)
 
     def occupied_neighbours(self, cell: Cell) -> int:
         return sum(neighbour(cell, d) in self.cells for d in STEP)

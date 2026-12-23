@@ -18,14 +18,16 @@ Additional filters:
 
 * Topology: a side next to a flat side lies on the puzzle border; its neighbour must also lie on
   the border, with the flat side on the opposite end (because of the reversed traversal).
-* Coarse alignment: with few points and for all blanks of a tab at once; only the best pairs of
-  every side are aligned exactly.
+* Coarse alignment: with few points and for all blanks of a tab at once, in two passes (very few
+  points and iterations for all pairs, more for the best of them); only the best pairs of every
+  side are aligned exactly.
 * Features: a compact shape descriptor (chord length, depth, widths and centres at several
   heights of the tab-like profile) for a cheap pre-selection in large puzzles.
 """
 
 import json
 import math
+import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
@@ -68,6 +70,12 @@ class MatchParams:
     refine: int = 60
     coarse_points: int = 40
     coarse_iterations: int = 8
+    # First pass over all pairs: only pairs among the ``preselect`` best of their tab or blank get
+    # to the coarse pass. In a 4560 piece benchmark the best 60 of the coarse pass were among the
+    # best 130 of this one.
+    preselect: int = 240
+    first_points: int = 20
+    first_iterations: int = 3
     # score = curve RMS + corner_weight * corner RMS
     corner_weight: float = 0.5
 
@@ -261,78 +269,153 @@ def match_pair(tab: SideCurve, blank: SideCurve, tab_tree: cKDTree, params: Matc
     )
 
 
-def coarse_scores(tab: SideCurve, blanks: list[SideCurve], params: MatchParams) -> np.ndarray:
+class NearestPoints:
+    """Index of the nearest curve point, looked up in a raster around the curve. Many times faster
+    than a k-d tree and off by at most half a cell along the curve, which hardly matters for the
+    distance from the tangent."""
+
+    CELL = 1.0
+    PAD = 24.0
+
+    def __init__(self, points: np.ndarray):
+        low = points.min(axis=0) - self.PAD
+        self.size = np.ceil((points.max(axis=0) + self.PAD - low) / self.CELL).astype(int) + 1
+        x, y = (low[k] + self.CELL * np.arange(self.size[k]) for k in (0, 1))
+        grid = np.stack(np.meshgrid(x, y), -1).reshape(-1, 2)
+        self.index = cKDTree(points).query(grid)[1].reshape(self.size[::-1])
+        self.low = low.astype(np.float32)
+
+    def __call__(self, points: np.ndarray) -> np.ndarray:
+        at = ((points - self.low) / self.CELL + 0.5).astype(np.int32)
+        x = np.clip(at[..., 0], 0, self.size[0] - 1)
+        y = np.clip(at[..., 1], 0, self.size[1] - 1)
+        return self.index[y, x]
+
+
+class CoarseBlanks:
+    """Curves of all blanks in the tab's frame, thinned to the same number of points."""
+
+    def __init__(self, blanks: list[SideCurve], count: int):
+        self.points = np.stack(
+            [
+                -b.points[::-1][np.linspace(0, len(b.points) - 1, count).round().astype(int)]
+                for b in blanks
+            ]
+        ).astype(np.float32)
+        self.half = np.array([b.length / 2 for b in blanks], np.float32)
+
+
+class CoarseTab:
     """Approximate ``Match.score`` of a tab with many blanks: the ICP of ``match_pair`` for all
     blanks at once, with a fixed number of iterations, few points per blank and only the
     distances from the blank to the tab."""
-    target = tab.points
-    tree = cKDTree(target)
-    normals = _normals(target)
-    end = max(1, int(round(params.end_trim_px / params.step_px)))
-    n = params.coarse_points
-    moved = np.stack(
-        [-b.points[::-1][np.linspace(0, len(b.points) - 1, n).round().astype(int)] for b in blanks]
-    )
-    corners = np.zeros((len(blanks), 2, 2))
-    corners[:, 1, 0] = [b.length / 2 for b in blanks]
-    corners[:, 0, 0] = -corners[:, 1, 0]
-    for _ in range(params.coarse_iterations):
-        _, idx = tree.query(moved)
-        inner = ((idx >= end) & (idx < len(target) - end)).astype(float)
-        nrm = normals[idx]
-        c = moved.mean(axis=1, keepdims=True)
-        p = moved - c
-        a = np.concatenate([(p[..., 0] * nrm[..., 1] - p[..., 1] * nrm[..., 0])[..., None], nrm], 2)
-        b = np.einsum("ijk,ijk->ij", target[idx] - moved, nrm)
-        aw = a * inner[..., None]
-        # The small diagonal keeps degenerate cases solvable.
-        lhs = aw.transpose(0, 2, 1) @ a + 1e-6 * np.eye(3)
-        x = np.linalg.solve(lhs, np.einsum("ijk,ij->ik", aw, b)[..., None])[..., 0]
-        cos, sin = np.cos(x[:, 0]), np.sin(x[:, 0])
-        # Transposed rotation, for points as rows.
-        rot_t = np.stack([np.stack([cos, sin], -1), np.stack([-sin, cos], -1)], 1)
-        shift = c + x[:, None, 1:]
-        moved = p @ rot_t + shift
-        corners = (corners - c) @ rot_t + shift
-    dist, _ = tree.query(moved)
-    tab_corners = np.array([[-tab.length / 2, 0.0], [tab.length / 2, 0.0]])
-    corner_rms = np.sqrt(np.mean(np.sum((corners - tab_corners) ** 2, axis=2), axis=1))
-    return np.sqrt(np.mean(dist**2, axis=1)) + params.corner_weight * corner_rms
 
+    def __init__(self, tab: SideCurve, params: MatchParams):
+        self.params = params
+        self.half = tab.length / 2
+        self.target = tab.points.astype(np.float32)
+        self.normals = _normals(tab.points).astype(np.float32)
+        self.nearest = NearestPoints(tab.points)
 
-def _coarse_row(job: tuple[SideCurve, list[SideCurve], MatchParams]) -> np.ndarray:
-    tab, blanks, params = job
-    out = np.full(len(blanks), np.inf)
-    fits = [i for i, b in enumerate(blanks) if compatible(tab, b)]
-    if fits:
-        out[fits] = coarse_scores(tab, [blanks[i] for i in fits], params)
-    return out
+    def scores(self, blanks: CoarseBlanks, chosen: np.ndarray, iterations: int) -> np.ndarray:
+        target, normals = self.target, self.normals
+        end = max(1, int(round(self.params.end_trim_px / self.params.step_px)))
+        moved = blanks.points[chosen]
+        corners = np.zeros((len(moved), 2, 2), np.float32)
+        corners[:, 1, 0] = blanks.half[chosen]
+        corners[:, 0, 0] = -corners[:, 1, 0]
+        for _ in range(iterations):
+            idx = self.nearest(moved)
+            inner = ((idx >= end) & (idx < len(target) - end)).astype(np.float32)
+            nx, ny = normals[idx, 0], normals[idx, 1]
+            c = moved.mean(axis=1, keepdims=True)
+            p = moved - c
+            gap = target[idx] - moved
+            a = np.stack([p[..., 0] * ny - p[..., 1] * nx, nx, ny], -1)
+            b = gap[..., 0] * nx + gap[..., 1] * ny
+            aw = a * inner[..., None]
+            # The small diagonal keeps degenerate cases solvable.
+            lhs = (aw.transpose(0, 2, 1) @ a).astype(float) + 1e-6 * np.eye(3)
+            rhs = (aw * b[..., None]).sum(axis=1).astype(float)
+            x = np.linalg.solve(lhs, rhs[..., None])[..., 0].astype(np.float32)
+            cos, sin = np.cos(x[:, 0]), np.sin(x[:, 0])
+            # Transposed rotation, for points as rows.
+            rot_t = np.stack([np.stack([cos, sin], -1), np.stack([-sin, cos], -1)], 1)
+            shift = c + x[:, None, 1:]
+            moved = p @ rot_t + shift
+            corners = (corners - c) @ rot_t + shift
+        idx = self.nearest(moved)
+        gap = target[idx] - moved
+        nx, ny = normals[idx, 0], normals[idx, 1]
+        across = gap[..., 0] * nx + gap[..., 1] * ny
+        # Along the curve the looked-up point is only exact to about a raster cell.
+        along = np.maximum(np.abs(gap[..., 0] * ny - gap[..., 1] * nx) - 0.75, 0)
+        tab_corners = np.array([[-self.half, 0.0], [self.half, 0.0]], np.float32)
+        corner_rms = np.sqrt(np.mean(np.sum((corners - tab_corners) ** 2, axis=2), axis=1))
+        rms = np.sqrt(np.mean(across**2 + along**2, axis=1))
+        return rms + self.params.corner_weight * corner_rms
 
 
 def _best_pairs(scores: np.ndarray, keep: int) -> np.ndarray:
-    """Mask of the entries among the ``keep`` lowest of their row or their column."""
+    """Mask of the finite entries among the ``keep`` lowest of their row or their column."""
     mask = np.zeros(scores.shape, bool)
-    for axis in (0, 1):
-        k = min(keep, scores.shape[axis])
-        best = np.argpartition(scores, k - 1, axis=axis).take(range(k), axis=axis)
-        np.put_along_axis(mask, best, True, axis=axis)
+    # In slices: argpartition needs twice the memory of the scores.
+    for values, marks in ((scores, mask), (scores.T, mask.T)):
+        k = min(keep, values.shape[1])
+        for start in range(0, len(values), 256):
+            part = values[start : start + 256]
+            best = np.argpartition(part, k - 1, axis=1)[:, :k]
+            rows = np.arange(len(part))[:, None]
+            marks[start + rows, best] = True
     return mask & np.isfinite(scores)
 
 
-def _match_tab(job: tuple[SideCurve, list[SideCurve], MatchParams]) -> list[Match]:
-    tab, blanks, params = job
+class _Shared:
+    """All curves, once per worker process instead of with every job."""
+
+    def __init__(self, tabs: list[SideCurve], blanks: list[SideCurve], params: MatchParams):
+        self.tabs, self.blanks, self.params = tabs, blanks, params
+        self.first = CoarseBlanks(blanks, params.first_points)
+        self.coarse = CoarseBlanks(blanks, params.coarse_points)
+
+
+_shared: _Shared | None = None
+
+
+def _share(tabs: list[SideCurve], blanks: list[SideCurve], params: MatchParams) -> None:
+    global _shared
+    _shared = _Shared(tabs, blanks, params)
+
+
+def _coarse_row(job: tuple[int, np.ndarray, bool]) -> np.ndarray:
+    """Scores of a tab with the chosen blanks, from the first or the second coarse pass."""
+    t, chosen, first = job
+    p = _shared.params
+    tab = CoarseTab(_shared.tabs[t], p)
+    if first:
+        return tab.scores(_shared.first, chosen, p.first_iterations)
+    return tab.scores(_shared.coarse, chosen, p.coarse_iterations)
+
+
+def _match_tab(job: tuple[int, np.ndarray]) -> list[Match]:
+    t, chosen = job
+    tab = _shared.tabs[t]
     tree = cKDTree(tab.points)
-    return [match_pair(tab, b, tree, params) for b in blanks if compatible(tab, b)]
+    return [match_pair(tab, _shared.blanks[b], tree, _shared.params) for b in chosen]
 
 
-def _run(function, jobs: list, pool: ProcessPoolExecutor | None) -> list:
-    if pool is None:
-        return [function(job) for job in jobs]
-    return list(pool.map(function, jobs, chunksize=4))
+def _compatible_blanks(tabs: list[SideCurve], blanks: list[SideCurve]) -> list[np.ndarray]:
+    """Indices of the compatible blanks per tab (``compatible`` for all pairs)."""
+    border = np.array([b.border for b in blanks])
+    pieces: dict[str, list[int]] = {}
+    for i, b in enumerate(blanks):
+        pieces.setdefault(b.piece, []).append(i)
+    by_border = {v: np.flatnonzero(border == v) for v in (BORDER_NONE, BORDER_PREV, BORDER_NEXT)}
+    return [np.setdiff1d(by_border[-t.border], pieces.get(t.piece, [])) for t in tabs]
 
 
 def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
-    """Compatible tab/blank pairs, best first: those preselected by the coarse pass, or by the
+    """Compatible tab/blank pairs, best first: those preselected by the coarse passes, or by the
     features (``params.prefilter``), or all of them (``params.refine`` = 0)."""
     tabs = [c for c in curves if c.kind == sides_mod.TAB]
     blanks = [c for c in curves if c.kind == sides_mod.BLANK]
@@ -340,23 +423,47 @@ def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
         return []
     if 0 < params.refine < params.keep:
         raise ValueError(f"refine ({params.refine}) must not be less than keep ({params.keep})")
-    candidates = [blanks] * len(tabs)
+    if params.refine > 0 and params.preselect < params.refine:
+        raise ValueError(
+            f"preselect ({params.preselect}) must not be less than refine ({params.refine})"
+        )
+    candidates = _compatible_blanks(tabs, blanks)
     if params.prefilter > 0:
         tree = cKDTree(np.array([b.features for b in blanks]))
         k = min(params.prefilter, len(blanks))
         candidates = [
-            [blanks[i] for i in np.atleast_1d(tree.query(t.features, k=k)[1])] for t in tabs
+            np.intersect1d(c, tree.query(t.features, k=k)[1])
+            for t, c in zip(tabs, candidates, strict=True)
         ]
 
     workers = max(1, (os.cpu_count() or 1) - 2)
     parallel = workers > 1 and sum(map(len, candidates)) >= PARALLEL_MIN_PAIRS
-    with ProcessPoolExecutor(workers) if parallel else nullcontext() as pool:
-        if params.prefilter <= 0 and 0 < params.refine < max(len(tabs), len(blanks)):
-            jobs = [(t, blanks, params) for t in tabs]
-            chosen = _best_pairs(np.array(_run(_coarse_row, jobs, pool)), params.refine)
-            candidates = [[blanks[i] for i in np.flatnonzero(row)] for row in chosen]
-        jobs = [(t, c, params) for t, c in zip(tabs, candidates, strict=True)]
-        matches = [m for part in _run(_match_tab, jobs, pool) for m in part]
+    size = max(len(tabs), len(blanks))
+    shared = (tabs, blanks, params)
+    if not parallel:
+        _share(*shared)
+    with (
+        # Not forked: OpenCV's threads may be running already.
+        ProcessPoolExecutor(workers, multiprocessing.get_context("spawn"), _share, shared)
+        if parallel
+        else nullcontext()
+    ) as pool:
+
+        def run(function, jobs: list):
+            return map(function, jobs) if pool is None else pool.map(function, jobs, chunksize=8)
+
+        def best(chosen: list[np.ndarray], first: bool, keep: int) -> list[np.ndarray]:
+            jobs = [(t, c, first) for t, c in enumerate(chosen) if len(c)]
+            scores = np.full((len(tabs), len(blanks)), np.inf, np.float32)
+            for (t, c, _), row in zip(jobs, run(_coarse_row, jobs), strict=True):
+                scores[t, c] = row
+            return [np.flatnonzero(row) for row in _best_pairs(scores, keep)]
+
+        if params.prefilter <= 0 and 0 < params.refine < size:
+            if params.preselect < size:
+                candidates = best(candidates, True, params.preselect)
+            candidates = best(candidates, False, params.refine)
+        matches = [m for part in run(_match_tab, list(enumerate(candidates))) for m in part]
     matches.sort(key=lambda m: m.score)
     return matches
 

@@ -580,9 +580,7 @@ class Session:
         for cell, p in self.confirmed.items():
             if cell not in search.board.cells:
                 search.place(cell, p)
-        for cell, _ in search.excluded ^ self.decisions.rejected:
-            search.cache.pop(cell, None)
-        search.excluded = set(self.decisions.rejected)
+        search.set_excluded(self.decisions.rejected)
 
     # --- background work ---
 

@@ -400,8 +400,7 @@ def cmd_score(args: argparse.Namespace) -> int:
     strips = color.side_strips(pz, pieces, all_sides, params)
     scores = []
     skipped = []
-    for m in matches:
-        f = color.compare(strips[m.tab], strips[m.blank], m, params)
+    for m, f in zip(matches, color.compare_all(strips, matches, params), strict=True):
         if f is None:
             skipped.append(f"{m.tab}+{m.blank}")
             continue

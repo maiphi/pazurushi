@@ -28,12 +28,8 @@ convention) and center the mean of the piece's 4 refined corners.
 
 import json
 import math
-import multiprocessing
-import os
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
-from itertools import repeat
 from pathlib import Path
 
 import cv2
@@ -42,6 +38,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
 from puzzled import sides as sides_mod
+from puzzled import workers
 from puzzled.images import image_info
 from puzzled.puzzle import IMAGE_SUFFIXES, Puzzle
 from puzzled.segment import DEBUG_DIR, Piece
@@ -398,7 +395,7 @@ def repair(
     score = np.full((len(ordered), len(empty)), -10.0)
     found: dict[tuple[int, int], Pose] = {}
     args = (pieces_dir, assembled, params)
-    tried = in_workers(_poses_at_cells, jobs, _Locator, args, REPAIR_MIN_PIECES)
+    tried = workers.in_workers(_poses_at_cells, jobs, _Locator, args, REPAIR_MIN_PIECES)
     for n, poses_at in enumerate(tried):
         for m, pose in poses_at.items():
             score[n, m] = pose.score
@@ -509,44 +506,11 @@ def _poses_at_cells(locator: _Locator, job: tuple) -> dict[int, Pose]:
     return out
 
 
-# Shared state of a worker process, see _init_worker.
-_worker_state = None
-
-
-def _init_worker(create, args: tuple) -> None:
-    global _worker_state
-    # The processes already use all cores.
-    cv2.setNumThreads(1)
-    _worker_state = create(*args)
-
-
-def _call_in_worker(function, job):
-    return function(_worker_state, job)
-
-
-def in_workers(function, jobs: list, create, args: tuple, min_jobs: int) -> list:
-    """``function(state, job)`` for all jobs, in worker processes from ``min_jobs`` jobs on. The
-    state ``create(*args)``, e.g. prepared images, is made once per process."""
-    workers = min(len(jobs), max(1, (os.cpu_count() or 1) - 2))
-    if workers <= 1 or len(jobs) < min_jobs:
-        state = create(*args)
-        return [function(state, job) for job in jobs]
-    # Not forked: OpenCV's threads may be running already.
-    with ProcessPoolExecutor(
-        workers,
-        mp_context=multiprocessing.get_context("spawn"),
-        initializer=_init_worker,
-        initargs=(create, args),
-    ) as pool:
-        chunksize = max(1, min(4, len(jobs) // (4 * workers)))
-        return list(pool.map(_call_in_worker, repeat(function), jobs, chunksize=chunksize))
-
-
 def locate_pieces(
     pieces_dir: Path, all_sides: list[PieceSides], assembled: np.ndarray, params: GroundTruthParams
 ) -> dict[str, Pose]:
     args = (pieces_dir, assembled, params)
-    poses = in_workers(_locate, all_sides, _Locator, args, PARALLEL_MIN_PIECES)
+    poses = workers.in_workers(_locate, all_sides, _Locator, args, PARALLEL_MIN_PIECES)
     return {pose.id: pose for pose in poses}
 
 

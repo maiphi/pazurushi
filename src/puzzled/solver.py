@@ -32,6 +32,7 @@ stay where they are and rejected placements are not used again.
 suggestions the user had to reject.
 """
 
+import heapq
 import json
 import math
 import multiprocessing
@@ -47,6 +48,7 @@ import numpy as np
 
 from puzzled import sides as sides_mod
 from puzzled.board import (
+    DOUBT_UNIT,
     STEP,
     Board,
     Cell,
@@ -164,6 +166,14 @@ class Candidates:
         self._kinds = board.kinds
         self._turns: dict[tuple[str | None, ...], dict[str, list[int]]] = {}
 
+    @staticmethod
+    def of(board: Board) -> "Candidates":
+        """The candidates of a board, shared by all boards with the same pair table."""
+        cached = board.table.cached
+        if cached is None or cached._kinds is not board.kinds:
+            cached = board.table.cached = Candidates(board)
+        return cached
+
     def turns(self, need: tuple[str | None, ...]) -> dict[str, list[int]]:
         """Rotations of every piece whose sides have the needed kinds (per direction; None: any
         kind but flat)."""
@@ -184,8 +194,50 @@ class Candidates:
         return self._turns[need]
 
 
+class FreePieces:
+    """Totals over the free pieces per class (number of flat sides), kept up to date by a
+    ``Search``: how many are not located by the prior, and the summed doubt of the others."""
+
+    def __init__(self, board: Board):
+        self.classes = board.classes
+        self.doubt = {} if board.prior is None else board.prior.doubt
+        self.unlocated = dict.fromkeys(board.free, 0)
+        self.doubts = dict.fromkeys(board.free, 0)
+        self.located = dict.fromkeys(board.free, 0)
+        for pieces in board.free.values():
+            for pid in pieces:
+                self.add(pid)
+
+    def add(self, pid: str, sign: int = 1) -> None:
+        n = self.classes[pid]
+        doubt = self.doubt.get(pid)
+        if doubt is None:
+            self.unlocated[n] += sign
+        else:
+            self.located[n] += sign
+            self.doubts[n] += sign * doubt
+
+    def remove(self, pid: str) -> None:
+        self.add(pid, -1)
+
+    def without(self, n: int, pieces: Iterable[str]) -> tuple[int, int, float]:
+        """(unlocated pieces, located pieces, summed doubt) of a class without ``pieces``, which
+        must be free."""
+        unlocated, located, doubts = self.unlocated[n], self.located[n], self.doubts[n]
+        for pid in pieces:
+            if self.classes[pid] != n:
+                continue
+            doubt = self.doubt.get(pid)
+            if doubt is None:
+                unlocated -= 1
+            else:
+                located -= 1
+                doubts -= doubt
+        return unlocated, located, doubts / DOUBT_UNIT
+
+
 def enumerate_hypotheses(
-    board: Board, cell: Cell, candidates: Candidates
+    board: Board, cell: Cell, candidates: Candidates, free: FreePieces
 ) -> tuple[list[Hypothesis], float]:
     """Valid hypotheses for an empty cell from the stored candidates of its occupied
     neighbours and the located pieces the prior puts there (unsorted, without confidence), and
@@ -234,26 +286,23 @@ def enumerate_hypotheses(
                 llr = board.placement_llr(cell, p)
                 if llr > -math.inf:
                     out.append(Hypothesis(p, llr, llr))
-    free = board.free[board.frame.flat_sides(cell)]
-    if board.prior is None:
-        rest = len(free) - len(free & explicit.keys())
-        return out, math.log(rest) + floor if rest else -math.inf
-    others = free - explicit.keys()
-    if not others:
+    unlocated, located, doubt = free.without(board.frame.flat_sides(cell), explicit)
+    if unlocated + located == 0:
         return out, -math.inf
+    if board.prior is None:
+        return out, math.log(unlocated) + floor
     # None of these pieces is located here: the same for every rotation, and for all of them
     # that are not located anywhere.
-    located = [q for pid in others if (q := board.prior.located.get(pid)) is not None]
-    weight = (len(others) - len(located)) * math.exp(board.prior.unlocated_llr(cell))
+    weight = unlocated * math.exp(board.prior.unlocated_llr(cell))
     places = 4 * board.prior.cells
-    weight += math.fsum(1.0 - q.reliability for q in located) * places / (places - 1)
-    return out, math.log(weight) + floor
+    weight += doubt * places / (places - 1)
+    return out, math.log(weight) + floor if weight > 0 else -math.inf
 
 
-def log_evidence(board: Board, cell: Cell, candidates: Candidates) -> float:
+def log_evidence(board: Board, cell: Cell, candidates: Candidates, free: FreePieces) -> float:
     """log of the summed likelihood ratio of all free pieces on an empty cell: how well
     *some* piece fits there (or, with missing pieces, that it is a hole)."""
-    hyps, lump = enumerate_hypotheses(board, cell, candidates)
+    hyps, lump = enumerate_hypotheses(board, cell, candidates, free)
     values = [h.llr for h in hyps]
     values += [lump, board.hole_llr(cell)]
     top = max(values)
@@ -299,14 +348,30 @@ class Search:
     ):
         self.board = board
         self.params = params
-        self.candidates = Candidates(board)
         self.excluded = set(excluded)
+        self.reset()
+
+    def reset(self) -> None:
+        """Start again from the board (after the pair LLR changed, or pieces were removed)."""
+        self.candidates = Candidates.of(self.board)
+        self.free = FreePieces(self.board)
+        self._clear()
+
+    def _clear(self) -> None:
         self.cache: dict[Cell, tuple[list[Hypothesis], float]] = {}
+        # Cells whose best hypotheses use a piece.
+        self._users: dict[str, set[Cell]] = defaultdict(set)
+        # Only determined for ``best``.
+        self._frontier: set[Cell] | None = None
+        # Frontier cells without cached hypotheses, and the others by certainty. Entries of the
+        # heap are out of date if the cell has other cached hypotheses by now.
+        self._pending: set[Cell] = set()
+        self._heap: list[tuple] = []
 
     def hypotheses(self, cell: Cell) -> list[Hypothesis]:
         """Hypotheses for an empty cell, best first, with confidences."""
         if cell not in self.cache:
-            hyps, lump = enumerate_hypotheses(self.board, cell, self.candidates)
+            hyps, lump = enumerate_hypotheses(self.board, cell, self.candidates, self.free)
             hyps = [h for h in hyps if (cell, h.placement) not in self.excluded]
             if self.params.lookahead and hyps:
                 lump += self._lookahead(cell, hyps)
@@ -314,7 +379,16 @@ class Search:
             set_confidences(hyps, lump, self.board.hole_llr(cell))
             hyps.sort(key=lambda h: -h.score)
             self.cache[cell] = (hyps, lump)
+            for h in hyps[: self.params.lookahead_top]:
+                self._users[h.placement.piece].add(cell)
+            if hyps:
+                h = hyps[0]
+                key = (-h.confidence, -self.board.occupied_neighbours(cell), -h.score, cell)
+                heapq.heappush(self._heap, (*key, id(hyps), hyps))
         return self.cache[cell][0]
+
+    def _evidence(self, cell: Cell) -> float:
+        return log_evidence(self.board, cell, self.candidates, self.free)
 
     def _lookahead(self, cell: Cell, hyps: list[Hypothesis]) -> float:
         board = self.board
@@ -327,18 +401,18 @@ class Search:
             if not board.frame.contains(n) or n in board.cells:
                 continue
             if board.occupied_neighbours(n) + 1 >= self.params.loop_neighbours:
-                loops.append((n, log_evidence(board, n, self.candidates)))
+                loops.append((n, self._evidence(n)))
         blocks = [] if loops or not self.params.lookahead_deep else self._open_blocks(cell)
         if not loops and not blocks:
             return 0.0
         terms = []
         for h in refined:
-            board.place(cell, h.placement)
-            term = sum(log_evidence(board, n, self.candidates) - base for n, base in loops)
+            self._try(cell, h.placement)
+            term = sum(self._evidence(n) - base for n, base in loops)
             term += self.params.deep_weight * sum(
                 self._block_term(v, dg, base) for v, dg, base in blocks
             )
-            board.remove(cell)
+            self._take_back(cell)
             term *= self.params.lookahead_weight
             h.score = h.llr + term
             terms.append(term)
@@ -366,7 +440,7 @@ class Search:
                     continue
                 if v in board.cells or dg in board.cells:
                     continue
-                out.append((v, dg, log_evidence(board, dg, self.candidates)))
+                out.append((v, dg, self._evidence(dg)))
         return out
 
     def _block_term(self, v: Cell, dg: Cell, base: float) -> float:
@@ -375,16 +449,16 @@ class Search:
         hypothesis makes the true x likely, which then lets dg close the loop with a; a wrong
         one only offers pieces x that belong elsewhere."""
         board = self.board
-        xs, lump = enumerate_hypotheses(board, v, self.candidates)
+        xs, lump = enumerate_hypotheses(board, v, self.candidates, self.free)
         if not xs:
             return 0.0
         xs.sort(key=lambda h: -h.llr)
         llrs = np.array([x.llr for x in xs] + [lump, board.hole_llr(v)])
         gains = np.zeros(len(llrs))
         for k, x in enumerate(xs[: self.params.deep_top]):
-            board.place(v, x.placement)
-            gains[k] = log_evidence(board, dg, self.candidates) - base
-            board.remove(v)
+            self._try(v, x.placement)
+            gains[k] = self._evidence(dg) - base
+            self._take_back(v)
         top = llrs.max()
         if top == -math.inf:
             return 0.0
@@ -400,45 +474,76 @@ class Search:
 
     def best(self) -> tuple[Cell, list[Hypothesis]] | None:
         """The frontier cell whose best hypothesis is most certain."""
-        best = None
-        for cell in self.board.frontier():
-            hyps = self.hypotheses(cell)
-            if not hyps:
-                continue
-            key = (hyps[0].confidence, self.board.occupied_neighbours(cell), hyps[0].score)
-            if best is None or key > best[0]:
-                best = (key, cell, hyps)
-        return None if best is None else (best[1], best[2])
+        if self._frontier is None:
+            self._frontier = set(self.board.frontier())
+            self._pending = self._frontier - self.cache.keys()
+        for cell in sorted(self._pending):
+            self.hypotheses(cell)
+        self._pending.clear()
+        while self._heap:
+            *_, cell, _, hyps = self._heap[0]
+            cached = self.cache.get(cell)
+            if cached is not None and cached[0] is hyps and cell in self._frontier:
+                return cell, hyps
+            heapq.heappop(self._heap)
+        return None
 
-    def reset(self) -> None:
-        """Drop all cached hypotheses (after the pair LLR changed)."""
-        self.candidates = Candidates(self.board)
-        self.cache.clear()
+    def _try(self, cell: Cell, placement: Placement) -> None:
+        self.board.place(cell, placement)
+        self.free.remove(placement.piece)
+
+    def _take_back(self, cell: Cell) -> None:
+        self.free.add(self.board.remove(cell).piece)
 
     def place(self, cell: Cell, placement: Placement) -> None:
-        self.board.place(cell, placement)
-        self._invalidate(cell, placement.piece)
+        self._try(cell, placement)
+        # Seams change within distance 1, lookahead evidence within distance 2 (and through the
+        # set of free pieces everywhere, which is ignored except for the piece itself).
+        reach = 2 if self.params.lookahead else 1
+        around = range(-reach, reach + 1)
+        changed = {(cell[0] + dr, cell[1] + dc) for dr in around for dc in around}
+        changed |= self._users.pop(placement.piece, set())
+        for c in changed:
+            self._forget(c)
+        if self._frontier is None:
+            return
+        # The frontier changes next to the cell and where the reference put the piece.
+        check = {cell, *(neighbour(cell, d) for d in STEP)}
+        if self.board.prior is not None and placement.piece in self.board.prior.located:
+            check.add(self.board.prior.located[placement.piece].cell)
+        for c in check:
+            if self.board.on_frontier(c):
+                self._frontier.add(c)
+                if c not in self.cache:
+                    self._pending.add(c)
+            else:
+                self._frontier.discard(c)
+                self._pending.discard(c)
 
     def remove(self, cell: Cell) -> Placement:
-        placement = self.board.remove(cell)
-        self._invalidate(cell, None)
+        placement = self.board.cells[cell]
+        self._take_back(cell)
+        self._clear()
         return placement
 
     def exclude(self, cell: Cell, placement: Placement) -> None:
         self.excluded.add((cell, placement))
-        self.cache.pop(cell, None)
+        self._forget(cell)
 
-    def _invalidate(self, cell: Cell, piece: str | None) -> None:
-        # Seams change within distance 1, lookahead evidence within distance 2 (and through the
-        # set of free pieces everywhere, which is ignored except for the piece itself).
-        reach = 2 if self.params.lookahead else 1
-        for c in list(self.cache):
-            near = abs(c[0] - cell[0]) <= reach and abs(c[1] - cell[1]) <= reach
-            uses = piece is not None and any(
-                h.placement.piece == piece for h in self.cache[c][0][: self.params.lookahead_top]
-            )
-            if near or uses or piece is None:
-                del self.cache[c]
+    def set_excluded(self, excluded: Iterable[tuple[Cell, Placement]]) -> None:
+        """Replace all excluded placements."""
+        excluded = set(excluded)
+        for cell, _ in self.excluded ^ excluded:
+            self._forget(cell)
+        self.excluded = excluded
+
+    def _forget(self, cell: Cell) -> None:
+        cached = self.cache.pop(cell, None)
+        if cached is not None:
+            for h in cached[0][: self.params.lookahead_top]:
+                self._users[h.placement.piece].discard(cell)
+        if self._frontier is not None and cell in self._frontier:
+            self._pending.add(cell)
 
 
 def method_name(params: SolverParams) -> str:
