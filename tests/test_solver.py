@@ -441,8 +441,65 @@ def test_saved_solution_can_be_loaded(tmp_path) -> None:
     result = solver.solve(bd.Board(frame, kinds, bd.PairTable(scores)))
     pz = Puzzle(root=tmp_path, name="t", piece_count=12, dpi=100.0, scans=())
     solver.save(pz, result, "truth")
-    loaded_frame, steps = solver.load(pz)
-    assert loaded_frame == frame
+    stored = solver.load(pz)
+    steps = stored.steps
+    assert stored.frame == frame and stored.shift == (0, 0) and not stored.margin
     assert {s.cell: s.placement for s in steps} == result.board.cells
     assert np.isnan(steps[0].confidence)
     assert [len(s.alternatives) for s in steps] == [len(s.alternatives) for s in result.steps]
+
+
+def margin_situation(seed=2, shift=(1, -1), rows=9, cols=10):
+    """A segment with open edges at the right and the bottom, two rings of margin whose pieces the
+    reference cannot place, and a reference that is off by ``shift``."""
+    from test_board import truth_prior
+
+    border = frozenset({bd.TOP, bd.LEFT})
+    frame, kinds, scores, truth = logical_puzzle(rows, cols, seed=seed, border=border)
+    core = {c for c in truth if 2 <= c[0] < rows - 2 and 2 <= c[1] < cols - 2}
+    margin = frozenset(p.piece for c, p in truth.items() if c not in core)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    prior = truth_prior(frame, truth, keep=lambda c: c in core)
+    board.prior = prior.shifted(-shift[0], -shift[1], frame)
+    return board, truth, margin
+
+
+@pytest.mark.parametrize("shift", [(0, 0), (1, -1), (-2, 2)])
+def test_margin_decides_where_the_core_lies(shift) -> None:
+    board, truth, margin = margin_situation(shift=shift)
+    seen = []
+    refits = []
+    result = solver.solve_in_stages(
+        board,
+        margin,
+        solver.SolverParams(lookahead=True),
+        refit=lambda pairs: refits.append(pairs),
+        report=lambda core, ranked: seen.append((len(core.steps), ranked[0][1])),
+    )
+    assert result.board.cells == truth
+    assert result.shift == shift and result.margin == margin
+    assert seen == [(5 * 6, shift)]
+    # Only true seams inside the core; the first pieces are placed with less confidence.
+    whole = board.empty_copy()
+    for cell, p in truth.items():
+        whole.place(cell, p)
+    assert set(refits[0]) <= set(whole.pairs())
+    assert 40 <= len(refits[0]) <= 4 * 6 + 5 * 5
+    assert not any(key.split("/")[0] in margin for pair in refits[0] for key in pair)
+
+
+def test_segment_without_reference_starts_at_its_corner() -> None:
+    border = frozenset({bd.RIGHT, bd.BOTTOM})
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=3, border=border)
+    assert solver.corner_cell(frame) == (4, 5)
+    result = solver.solve(bd.Board(frame, kinds, bd.PairTable(scores)))
+    assert result.board.cells == truth
+    open_frame = bd.Frame(5, 6, frozenset({bd.TOP}))
+    assert solver.corner_cell(open_frame) is None
+
+
+def test_core_stays_inside_the_borders() -> None:
+    frame = bd.Frame(9, 10, frozenset({bd.TOP, bd.LEFT}))
+    steps = [solver.Step((r, c), bd.Placement("x", 0), 0, 1, []) for r, c in ((2, 1), (8, 8))]
+    # Row 1 is the first without flat sides; the last column is open.
+    assert solver.possible_shifts(frame, steps) == [(-1, 0), (-1, 1), (0, 0), (0, 1)]

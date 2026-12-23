@@ -44,9 +44,8 @@ FORMAT_VERSION = 1
 CONFIRM, PLACE, REJECT, REMOVE, UNDO = "confirm", "place", "reject", "remove", "undo"
 ACTIONS = frozenset({CONFIRM, PLACE, REJECT, REMOVE, UNDO})
 
-# The pair LLR are refitted on the confirmed seams from this many on (fewer leave the weights
-# uncertain), and again after every RECALIBRATE_EVERY confirmed pieces.
-RECALIBRATE_MIN_SEAMS = 30
+# The pair LLR are refitted on the confirmed seams (from solver.REFIT_MIN_SEAMS on) with every
+# request, and at least after this many confirmed pieces.
 RECALIBRATE_EVERY = 20
 
 PARAMS = solver.SolverParams(lookahead=True)
@@ -227,14 +226,13 @@ class Update:
 class Resolver:
     """Adapts the solution to the decisions and fits the poses of the pieces."""
 
-    def __init__(self, board: Board, pieces, all_sides, scores, model: calibrate.Model):
+    def __init__(self, board: Board, pieces, all_sides, recalibrate):
+        """``recalibrate``: from confirmed seams to new pair LLR (``calibrate.Recalibrator``)."""
         self._board = board
         self._sides = all_sides
         self._llr = dict(board.table.llr)
         self._fitter = assemble.SeamFitter(pieces, all_sides)
-        self._recalibrate = calibrate.recalibrator(
-            scores, model.features, model.reg, RECALIBRATE_MIN_SEAMS
-        )
+        self._recalibrate = recalibrate
 
     def resolve(self, request: Request) -> Update:
         confirmed = self._board.empty_copy()
@@ -365,8 +363,17 @@ class Session:
     """State of a building session: the decisions, the proposal for all other cells and the poses
     of the pieces. Decisions that the shape of the pieces rules out raise ``InvalidMove``."""
 
-    def __init__(self, board: Board, steps: list[Step], log: EventLog, all_sides):
-        """``board``: empty, with frame, scores and prior; ``steps``: the solver's solution."""
+    def __init__(
+        self,
+        board: Board,
+        steps: list[Step],
+        log: EventLog,
+        all_sides,
+        margin: frozenset[str] = frozenset(),
+    ):
+        """``board``: empty, with frame, scores and prior; ``steps``: the solver's solution;
+        ``margin``: pieces of the plain margin, which are built last."""
+        self.margin = margin
         self.log = log
         self.decisions = replay(log.events)
         steps, prior = oriented(steps, board.prior, self.decisions.confirmed, board.frame)
@@ -469,11 +476,17 @@ class Session:
                 search.remove(n)
 
     def next_cell(self, near: Cell) -> Cell | None:
-        """The proposal to build next: most confirmed neighbours, then closest to ``near``."""
+        """The proposal to build next: the motif before the plain margin, then most confirmed
+        neighbours, then closest to ``near``."""
         confirmed = self._search.board
         return min(
             (c for c in self.steps if c not in self.confirmed),
-            key=lambda c: (-confirmed.occupied_neighbours(c), math.dist(c, near), c),
+            key=lambda c: (
+                self.steps[c].placement.piece in self.margin,
+                -confirmed.occupied_neighbours(c),
+                math.dist(c, near),
+                c,
+            ),
             default=None,
         )
 
@@ -634,13 +647,24 @@ def open_workspace(puzzle: Puzzle, use_reference: bool = True) -> Workspace:
     all_sides = sides.load(puzzle)
     scores = calibrate.load_scores(puzzle)
     model = calibrate.load_model(puzzle.work_dir / calibrate.MODEL_FILE)
-    frame, steps = solver.load(puzzle)
+    stored = solver.load(puzzle)
+    frame, steps = stored.frame, stored.steps
     prior = reference.load_prior(puzzle, frame) if use_reference else None
+    if prior is not None:
+        prior = prior.shifted(*stored.shift, frame)
     board = Board.create(frame, all_sides, scores, prior=prior)
-    session = Session(board, steps, EventLog(puzzle.root / SESSION_FILE, frame), all_sides)
+    recalibrate = calibrate.Recalibrator(scores, model.features, model.reg, solver.REFIT_MIN_SEAMS)
+    if stored.margin:
+        # As in the second stage of the solver.
+        motif = [s for s in steps if s.placement.piece not in stored.margin]
+        llr = recalibrate(solver.sure_seams(board, motif))
+        if llr is not None:
+            board.table.set_llr(llr)
+    log = EventLog(puzzle.root / SESSION_FILE, frame)
+    session = Session(board, steps, log, all_sides, stored.margin)
     return Workspace(
         puzzle,
         session,
         {p.id: p for p in pieces},
-        (session.base, pieces, all_sides, scores, model),
+        (session.base, pieces, all_sides, recalibrate),
     )

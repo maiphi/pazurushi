@@ -543,7 +543,17 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from puzzled import assemble, board, calibrate, groundtruth, reference, segment, sides, solver
+    from puzzled import (
+        assemble,
+        board,
+        calibrate,
+        groundtruth,
+        margin,
+        reference,
+        segment,
+        sides,
+        solver,
+    )
 
     pz = puzzle.load(args.puzzle_dir)
     all_sides = sides.load(pz)
@@ -562,7 +572,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
         rows, cols = shapes[0]
         others = ", ".join(f"{r} x {c}" for r, c in shapes[1:4])
         print(f"grid      {rows} x {cols} from {border_pieces} border pieces (other: {others})")
-    frame = board.Frame(rows, cols)
+    frame = board.Frame(rows, cols, pz.border)
     prior = None if args.no_reference else reference.load_prior(pz, frame)
     if prior is not None:
         print(
@@ -577,7 +587,28 @@ def cmd_solve(args: argparse.Namespace) -> int:
         print(f"missing   {missing} of {rows * cols} pieces ({parts})")
     params = solver.SolverParams(lookahead=args.method == "lookahead")
     start = time.perf_counter()
-    result = solver.solve(b, params)
+    plain = frozenset() if prior is None else margin.find(pz, all_sides)
+    if plain:
+        model = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE)
+
+        def report(core, ranked) -> None:
+            print(
+                f"core      {len(core.steps)}/{len(all_sides) - len(plain)} motif pieces placed, "
+                f"{len(plain)} pieces in the plain margin ({time.perf_counter() - start:.1f} s)"
+            )
+            tried = "; ".join(f"{shift}: llr {llr:.0f}" for llr, shift in ranked[:3])
+            print(f"shift     {len(ranked)} positions of the core tried, best {tried}")
+
+        refit = calibrate.Recalibrator(scores, model.features, model.reg, solver.REFIT_MIN_SEAMS)
+        result = solver.solve_in_stages(b, plain, params, refit, report)
+        if result.shift_lead is not None:
+            print(f"shift     {result.shift} chosen, llr lead {result.shift_lead:.0f}")
+        if solver.MAX_SHIFT in map(abs, result.shift):
+            print(
+                "warning   the core lies at the end of the tried range, it may belong further out"
+            )
+    else:
+        result = solver.solve(b, params)
     elapsed = time.perf_counter() - start
     solver.save(pz, result, labels)
     conf = np.array([s.confidence for s in result.steps if not np.isnan(s.confidence)])
@@ -616,7 +647,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
             recalibrate = None
             if not args.no_recalibrate:
                 model = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE)
-                recalibrate = calibrate.recalibrator(scores, model.features, model.reg)
+                recalibrate = calibrate.Recalibrator(scores, model.features, model.reg)
             a = solver.assist(b, truth, params, args.threshold, recalibrate, 5)
             elapsed = time.perf_counter() - start
             print(

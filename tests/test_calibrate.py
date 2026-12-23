@@ -154,7 +154,7 @@ def test_recalibrator_fits_confirmed_seams() -> None:
         calibrate.PairScore(t, b, float(g), 0.0, float(m), 0, 0.0)
         for t, b, (g, m) in zip(tabs, blanks, x, strict=True)
     ]
-    recalibrate = calibrate.recalibrator(scores, ("geo", "mgc"), min_positives=10)
+    recalibrate = calibrate.Recalibrator(scores, ("geo", "mgc"), min_positives=10)
     true_pairs = [(t, b) for t, b, v in zip(tabs, blanks, y, strict=True) if v]
     assert recalibrate(true_pairs[:5]) is None
     llr = recalibrate(true_pairs[:150])

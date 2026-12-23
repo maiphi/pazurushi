@@ -1,11 +1,12 @@
 """Phase 7: solver.
 
-Start with a corner piece in the top left cell, then repeatedly fill the
-frontier cell whose best hypothesis is most certain. A hypothesis is a free piece with a
-rotation on an empty cell, scored by ``Board.placement_llr`` (side constraints plus the LLR of
-the seams to all occupied neighbours). The confidence of a cell's best hypothesis is its
-posterior under "exactly one free piece belongs here": a softmax over all hypotheses of the
-cell, comparable across cells with different numbers of occupied neighbours.
+Start with a corner piece in its cell (the top left one, unless the puzzle is a segment with
+open edges), then repeatedly fill the frontier cell whose best hypothesis is most certain. A
+hypothesis is a free piece with a rotation on an empty cell, scored by ``Board.placement_llr``
+(side constraints plus the LLR of the seams to all occupied neighbours). The confidence of a
+cell's best hypothesis is its posterior under "exactly one free piece belongs here": a softmax
+over all hypotheses of the cell, comparable across cells with different numbers of occupied
+neighbours.
 
 Only pieces among the stored candidates of an occupied neighbour's facing side are scored
 explicitly. Every other free piece would get the floor LLR on that seam; they enter the
@@ -33,6 +34,7 @@ suggestions the user had to reject.
 
 import json
 import math
+import multiprocessing
 import os
 from collections import defaultdict
 from collections.abc import Iterable
@@ -44,7 +46,17 @@ from itertools import repeat
 import numpy as np
 
 from puzzled import sides as sides_mod
-from puzzled.board import STEP, Board, Cell, Frame, Placement, neighbour, piece_class
+from puzzled.board import (
+    STEP,
+    Board,
+    Cell,
+    Frame,
+    PairTable,
+    Placement,
+    Prior,
+    neighbour,
+    piece_class,
+)
 from puzzled.puzzle import Puzzle
 
 SOLUTION_FILE = "solution.json"
@@ -79,6 +91,12 @@ class Result:
     method: str
     # Cells left empty: no free piece fits, or the pieces ran out (missing pieces).
     unfilled: list[Cell] = field(default_factory=list)
+    # Solved in stages: pieces of the plain margin, and by how many cells (rows, columns) the
+    # placements in the reference had to be moved.
+    margin: frozenset[str] = frozenset()
+    shift: tuple[int, int] = (0, 0)
+    # By how much the total LLR beats the solution with the second best shift.
+    shift_lead: float | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +126,9 @@ class SolverParams:
     # Only the best runs of all corner starts are improved. Runs from a bad start have hundreds of
     # doubtful cells: improving them takes minutes, and on the 1000 piece map none caught up.
     improve_starts: int = 2
+    # Cells whose best hypothesis is less certain stay empty. Only useful where the pieces of some
+    # cells are known to be missing (``solve_core``).
+    min_confidence: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -430,6 +451,8 @@ def fill(search: Search, params: SolverParams) -> list[Step]:
     while (found := search.best()) is not None:
         cell, hyps = found
         h = hyps[0]
+        if h.confidence < params.min_confidence:
+            break
         search.place(cell, h.placement)
         steps.append(
             Step(cell, h.placement, h.llr, h.confidence, hyps[1 : 1 + params.alternatives])
@@ -841,30 +864,40 @@ def resolve(
     return improve(start, params, constraints, {s.cell: s.placement for s in steps})
 
 
-def greedy_from(board: Board, start: Placement | None, params: SolverParams) -> Result:
-    """Greedy run from ``start`` in the top left cell, or without a start from the cells the
+def greedy_from(board: Board, start: tuple[Cell, Placement] | None, params: SolverParams) -> Result:
+    """Greedy run from ``start``, or without a start from the cells the
     prior claims (``board.prior`` required). Not improved yet."""
     search = Search(board.empty_copy(), params)
     steps = []
     if start is not None:
-        search.place((0, 0), start)
-        steps.append(Step((0, 0), start, 0.0, float("nan"), []))
+        search.place(*start)
+        steps.append(Step(*start, 0.0, float("nan"), []))
     steps += fill(search, params)
     b = search.board
     unfilled = [c for c in b.frame.cells() if c not in b.cells]
     return Result(b, steps, method_name(params), unfilled)
 
 
-def corner_starts(board: Board) -> list[Placement]:
-    """Every corner piece in the rotation that fits the top left cell."""
+def corner_cell(frame: Frame) -> Cell | None:
+    """The first corner of the grid where two edges with a border meet; segments of a larger
+    puzzle may have it anywhere, or none at all."""
+    corners = [(r, c) for r in (0, frame.rows - 1) for c in (0, frame.cols - 1)]
+    return next((c for c in corners if frame.flat_sides(c) == 2), None)
+
+
+def corner_starts(board: Board) -> list[tuple[Cell, Placement]]:
+    """Every corner piece in the rotation that fits the corner cell."""
+    cell = corner_cell(board.frame)
+    if cell is None:
+        return []
     out = []
     for pid, kinds in board.kinds.items():
         if piece_class(kinds) != 2:
             continue
         for r in range(4):
             p = Placement(pid, r)
-            if board.edge_llr((0, 0), p) == 0.0:
-                out.append(p)
+            if board.edge_llr(cell, p) == 0.0:
+                out.append((cell, p))
     return out
 
 
@@ -877,16 +910,145 @@ def solve(board: Board, params: SolverParams | None = None) -> Result:
         return improve(greedy_from(board, None, params), params)
     starts = corner_starts(board)
     if not starts:
-        raise ValueError("no corner piece fits the top left cell")
+        raise ValueError("no corner piece to start from (without a corner a reference is needed)")
     workers = min(len(starts), max(1, (os.cpu_count() or 1) - 2))
     parallel = workers > 1 and len(board.kinds) >= PARALLEL_MIN_PIECES
-    with ProcessPoolExecutor(workers) if parallel else nullcontext() as pool:
+    with _process_pool(workers) if parallel else nullcontext() as pool:
         run = map if pool is None else pool.map
         runs = list(run(greedy_from, repeat(board), starts, repeat(params)))
         runs.sort(key=lambda r: quality(r.board), reverse=True)
         best = runs[: max(1, params.improve_starts)]
         best = list(run(improve, best, repeat(params)))
     return max(best, key=lambda r: quality(r.board))
+
+
+def _process_pool(workers: int) -> ProcessPoolExecutor:
+    # Not forked: OpenCV's threads may be running already.
+    return ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"))
+
+
+# --- motif first, margin second --------------------------------------------------------------
+
+# Fewer seams leave the weights of refitted LLR uncertain.
+REFIT_MIN_SEAMS = 30
+# Confidence from which a placement in the core is kept.
+CORE_CONFIDENCE = 0.5
+# Confidence of the pieces whose seams are used to refit the LLR.
+SURE_CONFIDENCE = 0.99
+# The core may lie this many cells off the position the reference suggests, in each direction.
+MAX_SHIFT = 2
+
+
+def _moved(steps: list[Step], rows: int, cols: int) -> list[Step]:
+    return [replace(s, cell=(s.cell[0] + rows, s.cell[1] + cols)) for s in steps]
+
+
+def solve_core(board: Board, margin: frozenset[str], params: SolverParams) -> Result:
+    """Solve only the motif. If no border piece can be located, the reference does not tell in
+    which rows and columns it lies. It is therefore built on a larger grid without borders,
+    starting at the cells the reference suggests; the result is in the cells of ``board``, but may
+    reach beyond its edges."""
+    pad = MAX_SHIFT
+    grid = Frame(board.frame.rows + 2 * pad, board.frame.cols + 2 * pad, frozenset())
+    kinds = {pid: k for pid, k in board.kinds.items() if pid not in margin}
+    prior = board.prior.shifted(pad, pad, grid)
+    located = {pid: p for pid, p in prior.located.items() if pid in kinds}
+    table = PairTable([], board.table.floor_margin)
+    table.set_llr(
+        {k: v for k, v in board.table.llr.items() if all(s.split("/")[0] in kinds for s in k)}
+    )
+    canvas = Board(grid, kinds, table, board.params, prior=Prior(prior.cells, located))
+    params = replace(params, min_confidence=CORE_CONFIDENCE)
+    result = improve(greedy_from(canvas, None, params), params)
+    return replace(result, steps=_moved(result.steps, -pad, -pad), margin=margin)
+
+
+def sure_seams(board: Board, steps: list[Step]) -> list[tuple[str, str]]:
+    """The seams (tab key, blank key) between pieces that were placed with high confidence."""
+    sure = board.empty_copy()
+    for step in steps:
+        if step.confidence >= SURE_CONFIDENCE:
+            sure.place(step.cell, step.placement)
+    return sure.pairs()
+
+
+def _with_core(
+    board: Board, core: list[Step], shift: tuple[int, int], params: SolverParams
+) -> Result:
+    """The core moved by ``shift`` on the whole grid, and the rest filled around it."""
+    base = board.empty_copy()
+    base.prior = board.prior.shifted(*shift, board.frame)
+    kept = []
+    for step in _moved(core, *shift):
+        if base.edge_llr(step.cell, step.placement) > -math.inf:
+            base.place(step.cell, step.placement)
+            kept.append(step)
+    start = Result(base, kept, method_name(params), shift=shift)
+    return replace(_refilled(start, set(), params), shift=shift)
+
+
+def _solve_around(
+    board: Board, core: list[Step], shift: tuple[int, int], params: SolverParams
+) -> Result:
+    return replace(improve(_with_core(board, core, shift, params), params), shift=shift)
+
+
+def possible_shifts(frame: Frame, core: list[Step]) -> list[tuple[int, int]]:
+    """Shifts that keep the core on the grid. Its pieces have no flat side, so it cannot reach an
+    edge with a border."""
+    out = []
+    for axis, count, first, last in ((0, frame.rows, 0, 2), (1, frame.cols, 3, 1)):
+        cells = [s.cell[axis] for s in core]
+        low = (first in frame.border) - min(cells)
+        high = count - 1 - (last in frame.border) - max(cells)
+        fits = range(max(low, -MAX_SHIFT), min(high, MAX_SHIFT) + 1)
+        out.append(list(fits) or [0])
+    return [(r, c) for r in out[0] for c in out[1]]
+
+
+def solve_in_stages(
+    board: Board, margin: frozenset[str], params: SolverParams, refit=None, report=None
+) -> Result:
+    """Solve the motif first and then the plain margin around it. ``board`` needs a prior from the
+    reference.
+
+    ``refit``: called with the seams (tab key, blank key) between confident pieces of the core,
+    returns new LLR for all pairs or None (``calibrate.Recalibrator``); ``board`` then has these.
+    ``report``: called before the second stage with the core result and a list of (total LLR of the
+    quick solution, shift), best first.
+
+    Where the core lies on the grid is decided by the margin: for every possible shift it is filled
+    quickly, and only with the right one do the border pieces fit.
+    """
+    core = solve_core(board, margin, params)
+    if not core.steps:
+        raise ValueError("no piece of the motif could be placed with the reference")
+    if refit is not None:
+        llr = refit(sure_seams(core.board, _moved(core.steps, MAX_SHIFT, MAX_SHIFT)))
+        if llr is not None:
+            board.table.set_llr(llr)
+    shifts = possible_shifts(board.frame, core.steps)
+    quick = replace(params, lookahead=False)
+    workers = min(len(shifts), max(1, (os.cpu_count() or 1) - 2))
+    parallel = workers > 1 and len(board.kinds) >= PARALLEL_MIN_PIECES
+    with _process_pool(workers) if parallel else nullcontext() as pool:
+        run = map if pool is None else pool.map
+        tries = run(_with_core, repeat(board), repeat(core.steps), shifts, repeat(quick))
+        # By LLR alone: a wrong frame may have room for a few more pieces, but they fit badly.
+        ranked = sorted(((t.board.total_llr(), t.shift) for t in tries), reverse=True)
+    if report is not None:
+        report(core, ranked)
+    # The quick solutions may be close: the best ones are solved properly.
+    best = [shift for _, shift in ranked[: max(1, params.improve_starts)]]
+    parallel = parallel and len(best) > 1
+    with _process_pool(len(best)) if parallel else nullcontext() as pool:
+        run = map if pool is None else pool.map
+        results = list(run(_solve_around, repeat(board), repeat(core.steps), best, repeat(params)))
+    results.sort(key=lambda r: r.board.total_llr(), reverse=True)
+    lead = None
+    if len(results) > 1:
+        lead = results[0].board.total_llr() - results[1].board.total_llr()
+    return replace(results[0], margin=margin, shift_lead=lead)
 
 
 # --- assisted mode with a simulated user ------------------------------------------------------
@@ -927,26 +1089,24 @@ def assist(
     Confirmed seams are true pairs and the other candidates of their sides wrong ones, so the
     calibration can follow the puzzle as it is being built.
 
-    The start is the truth's corner piece in the top left cell, in whichever turn of the whole
-    puzzle the solver's grid allows (the solver could also suggest corners; that costs at most
+    The start is the truth's piece in the corner cell (``corner_cell``), in whichever turn of the
+    whole puzzle the solver's grid allows (the solver could also suggest corners; that costs at most
     a few rejections and is left out). ``board`` is not changed.
 
     Cells that are empty in ``truth`` (missing pieces) stay empty; every suggestion for them is
     rejected.
     """
-    size = (board.frame.rows, board.frame.cols)
+    start = corner_cell(board.frame)
     turns = [truth]
     for _ in range(3):
         turns.append(turns[-1].rotated())
-    truth = next(
-        (t for t in turns if (t.frame.rows, t.frame.cols) == size and (0, 0) in t.cells), None
-    )
+    truth = next((t for t in turns if t.frame == board.frame and start in t.cells), None)
     if truth is None:
         raise ValueError("no corner piece to start from")
     work = board.empty_copy()
     work.table = board.table.copy()
     search = Search(work, params)
-    search.place((0, 0), truth.cells[(0, 0)])
+    search.place(start, truth.cells[start])
     conf, before = [], []
     rejections = manual = confident_wrong = confident = recalibrations = 0
     pending = 0
@@ -1105,6 +1265,8 @@ def save(puzzle: Puzzle, result: Result, model_labels: str) -> None:
         "model": model_labels,
         "total_llr": result.board.total_llr(),
         "unfilled": [list(c) for c in result.unfilled],
+        "margin": sorted(result.margin),
+        "reference_shift": list(result.shift),
         "placements": [
             {
                 "piece": s.placement.piece,
@@ -1130,8 +1292,17 @@ def save(puzzle: Puzzle, result: Result, model_labels: str) -> None:
     (puzzle.work_dir / SOLUTION_FILE).write_text(json.dumps(doc, indent=1))
 
 
-def load(puzzle: Puzzle) -> tuple[Frame, list[Step]]:
-    """The grid and the placements of work/solution.json, in the order they were made."""
+@dataclass
+class Stored:
+    """A saved solution: the grid, and the placements in the order they were made."""
+
+    frame: Frame
+    steps: list[Step]
+    margin: frozenset[str]
+    shift: tuple[int, int]
+
+
+def load(puzzle: Puzzle) -> Stored:
     path = puzzle.work_dir / SOLUTION_FILE
     doc = json.loads(path.read_text())
     if doc.get("version") != FORMAT_VERSION:
@@ -1151,7 +1322,13 @@ def load(puzzle: Puzzle) -> tuple[Frame, list[Step]]:
         )
         for p in doc["placements"]
     ]
-    return Frame(doc["rows"], doc["cols"], frozenset(doc["border"])), steps
+    # Files from before the solution in stages have neither margin nor shift.
+    return Stored(
+        frame=Frame(doc["rows"], doc["cols"], frozenset(doc["border"])),
+        steps=steps,
+        margin=frozenset(doc.get("margin", [])),
+        shift=tuple(doc.get("reference_shift", (0, 0))),
+    )
 
 
 # --- debug output ----------------------------------------------------------------------------

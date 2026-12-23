@@ -266,31 +266,38 @@ def confirmed_labels(
     return labels_from_positives(sorted(index[p] for p in confirmed if p in index), tabs, blanks)
 
 
-def recalibrator(scores, features: tuple[str, ...], reg: float = 1.0, min_positives: int = 10):
+class Recalibrator:
     """Recalibration from seams confirmed by the user (assisted mode, ``solver.assist``):
-    returns a function that maps the confirmed seams (tab key, blank key) to new LLR for all
-    pairs of ``scores`` (PairScore), fitted on ``confirmed_labels``, or to None while fewer
-    than ``min_positives`` confirmed seams are stored candidates.
+    called with the confirmed seams (tab key, blank key), returns new LLR for all pairs of
+    ``scores`` (PairScore), fitted on ``confirmed_labels``, or None while fewer than
+    ``min_positives`` confirmed seams are stored candidates.
 
     Confirmed seams are true pairs and every other candidate of their sides is wrong, so these
     labels are not biased towards pairs with good scores (only mildly through the order in
     which the solver grows the confirmed region). On 150 with noisy geometry the weights reach
     the ground-truth fit within the first 20-30 confirmations.
     """
-    tabs = [s.tab for s in scores]
-    blanks = [s.blank for s in scores]
-    x = np.array([s.values(features) for s in scores])
-    keys = list(zip(tabs, blanks, strict=True))
 
-    def recalibrate(confirmed: list[tuple[str, str]]) -> dict[tuple[str, str], float] | None:
-        labels = confirmed_labels(tabs, blanks, confirmed)
-        if (labels == 1).sum() < min_positives or not (labels == 0).any():
+    def __init__(
+        self,
+        scores: list[PairScore],
+        features: tuple[str, ...],
+        reg: float = 1.0,
+        min_positives: int = 10,
+    ):
+        self.features, self.reg, self.min_positives = features, reg, min_positives
+        self.tabs = [s.tab for s in scores]
+        self.blanks = [s.blank for s in scores]
+        self.x = np.array([s.values(features) for s in scores])
+
+    def __call__(self, confirmed: list[tuple[str, str]]) -> dict[tuple[str, str], float] | None:
+        labels = confirmed_labels(self.tabs, self.blanks, confirmed)
+        if (labels == 1).sum() < self.min_positives or not (labels == 0).any():
             return None
         used = labels >= 0
-        model = fit(x[used], labels[used].astype(float), features, reg)
-        return dict(zip(keys, model.llr(x).tolist(), strict=True))
-
-    return recalibrate
+        y = labels[used].astype(float)
+        llr = fit(self.x[used], y, self.features, self.reg).llr(self.x)
+        return dict(zip(zip(self.tabs, self.blanks, strict=True), llr.tolist(), strict=True))
 
 
 def loop_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: float) -> np.ndarray:
@@ -406,7 +413,7 @@ def self_calibrate(
     are slightly worse than step 1 (log-loss 0.382 vs 0.371, ground truth 0.365).
     With margin 0 the loop labels are less precise (56-91 %), which makes the model flatter
     than the ground-truth fit; that is the safe direction, and the assisted mode recalibrates
-    from confirmed seams (``recalibrator``). On 150 with noisy geometry at < 50 % top-1, margin
+    from confirmed seams (``Recalibrator``). On 150 with noisy geometry at < 50 % top-1, margin
     0.5 never finds enough loops; falling back to margin 0 instead of step 1 brought confident
     suggestions from 97.8 % to 99.3 % right.
 

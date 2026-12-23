@@ -151,6 +151,16 @@ class Prior:
     def unlocated_llr(self, cell: Cell) -> float:
         return self._claimed_llr.get(cell, self._unclaimed_llr)
 
+    def shifted(self, rows: int, cols: int, frame: Frame) -> "Prior":
+        """The prior with all cells moved, for a board of another size; pieces that end up outside
+        are left out."""
+        moved = {
+            pid: PiecePrior((p.cell[0] + rows, p.cell[1] + cols), p.rotation, p.reliability)
+            for pid, p in self.located.items()
+        }
+        inside = {pid: p for pid, p in moved.items() if frame.contains(p.cell)}
+        return Prior(frame.rows * frame.cols, inside)
+
     def rotated(self, rows: int) -> "Prior":
         """The prior for the board turned by 90 degrees clockwise (``rows`` before turning)."""
         return Prior(

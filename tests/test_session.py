@@ -281,3 +281,16 @@ def test_next_cell_extends_the_confirmed_region(tmp_path) -> None:
     assert s.next_cell((4, 4)) == (2, 2)
     s.confirm(setup.truth)
     assert s.next_cell((0, 0)) is None
+
+
+def test_next_cell_leaves_the_margin_for_last(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    inner = {c for c in setup.truth if 0 < c[0] < 4 and 0 < c[1] < 5}
+    s.margin = frozenset(p.piece for c, p in setup.truth.items() if c not in inner)
+    s.confirm([(0, 0), (0, 1), (1, 0)])
+    assert s.next_cell((0, 0)) == (1, 1)
+    s.confirm(inner - {(3, 4)})
+    assert s.next_cell((0, 2)) == (3, 4)
+    s.confirm(inner)
+    assert s.next_cell((0, 2)) not in inner
