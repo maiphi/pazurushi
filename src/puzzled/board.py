@@ -218,10 +218,19 @@ class Board:
     prior: Prior | None = None
     # Missing pieces per number of flat sides: cells that need such a piece minus pieces.
     missing: dict[int, int] = field(init=False)
+    # Number of flat sides per piece.
+    classes: dict[str, int] = field(init=False)
+    # Free pieces per class, kept up to date by ``place`` and ``remove``.
+    free: dict[int, set[str]] = field(init=False)
 
     def __post_init__(self) -> None:
+        self.classes = {pid: piece_class(k) for pid, k in self.kinds.items()}
+        self.free = {n: set() for n in range(5)}
+        for pid, n in self.classes.items():
+            if pid not in self.where:
+                self.free[n].add(pid)
         need = Counter(self.frame.flat_sides(c) for c in self.frame.cells())
-        have = Counter(piece_class(k) for k in self.kinds.values())
+        have = Counter(self.classes.values())
         self.missing = {flats: max(0, n - have[flats]) for flats, n in need.items()}
 
     @staticmethod
@@ -257,10 +266,12 @@ class Board:
             )
         self.cells[cell] = placement
         self.where[placement.piece] = cell
+        self.free[self.classes[placement.piece]].discard(placement.piece)
 
     def remove(self, cell: Cell) -> Placement:
         placement = self.cells.pop(cell)
         del self.where[placement.piece]
+        self.free[self.classes[placement.piece]].add(placement.piece)
         return placement
 
     def free_pieces(self) -> list[str]:

@@ -308,7 +308,49 @@ def test_exchange_moves_pairs_of_neighbours() -> None:
     cells = {(0, c): bd.Placement(p, 0) for c, p in enumerate("cdabef")}
     board = truth_board(frame, kinds, scores, cells)
     # Only one cell of each pair lies at a doubtful seam.
-    new = solver.best_exchange(board, {(0, 1), (0, 2)})
-    assert new is not None
+    new = solver.best_exchanges(board, {(0, 1), (0, 2)})
     assert board.cells == cells  # unchanged
     assert cells | new == truth
+
+
+def test_exchange_gains_match_the_total_llr() -> None:
+    """The gains from the table equal the difference of the total LLR, turns included."""
+    frame, kinds, scores, truth = logical_puzzle(6, 7, seed=4)
+    rng = np.random.default_rng(1)
+    changed = 0
+    for _ in range(10):
+        cells = dict(truth)
+        inner = [c for c in truth if frame.flat_sides(c) == 0]
+        for _ in range(6):
+            a, b = (inner[i] for i in rng.choice(len(inner), 2, replace=False))
+            for turns in np.ndindex(4, 4):
+                trial = cells | {
+                    a: bd.Placement(cells[b].piece, turns[0]),
+                    b: bd.Placement(cells[a].piece, turns[1]),
+                }
+                if np.isfinite(truth_board(frame, kinds, scores, trial).total_llr()):
+                    cells = trial
+                    break
+        board = truth_board(frame, kinds, scores, cells)
+        before = board.total_llr()
+        found = solver.exchanges(board, set(cells))
+        # Reference: every exchange of two pieces, tried out one by one.
+        slow = [
+            tried[0]
+            for i, a in enumerate(sorted(cells))
+            for b in sorted(cells)[i + 1 :]
+            if frame.flat_sides(a) == frame.flat_sides(b)
+            and (tried := solver._exchange_gain(board, (a,), (b,))) is not None
+            and tried[0] > 1e-6
+        ]
+        fast = [gain for gain, new in found if len(new) == 2]
+        assert sorted(fast) == pytest.approx(sorted(slow))
+        for gain, new in found:
+            after = truth_board(frame, kinds, scores, cells | new).total_llr()
+            assert after - before == pytest.approx(gain)
+        new = solver.best_exchanges(board, set(cells))
+        if new:
+            changed += 1
+            after = truth_board(frame, kinds, scores, cells | new).total_llr()
+            assert after > before
+    assert changed

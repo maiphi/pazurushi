@@ -33,10 +33,13 @@ import math
 import os
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from itertools import repeat
 
 import numpy as np
 
+from puzzled import sides as sides_mod
 from puzzled.board import STEP, Board, Cell, Placement, neighbour, piece_class
 from puzzled.puzzle import Puzzle
 
@@ -92,10 +95,18 @@ class SolverParams:
     # Improvement rounds (``improve``): pieces at seams with a lower LLR are taken out, trying
     # the thresholds in this order. Empty: no improvement.
     improve_below: tuple[float, ...] = (-6.0, -3.0)
+    # Only the best runs of all corner starts are improved. Runs from a bad start have hundreds of
+    # doubtful cells: improving them takes minutes, and on the 1000 piece map none caught up.
+    improve_starts: int = 2
+
+
+# Kind of the side that joins a side.
+PARTNER_KIND = {sides_mod.TAB: sides_mod.BLANK, sides_mod.BLANK: sides_mod.TAB}
 
 
 class Candidates:
-    """Partner sides per side key from the board's pair table, best first."""
+    """Partner sides per side key from the board's pair table, best first, and which pieces fit
+    the side kinds of a cell in which rotations."""
 
     def __init__(self, board: Board):
         by_side: dict[str, list[tuple[float, str]]] = defaultdict(list)
@@ -103,6 +114,32 @@ class Candidates:
             by_side[tab].append((llr, blank))
             by_side[blank].append((llr, tab))
         self.partners = {k: [key for _, key in sorted(v, reverse=True)] for k, v in by_side.items()}
+        # Pieces of the partners, without repetition.
+        self.pieces = {
+            k: dict.fromkeys(key.split("/")[0] for key in v) for k, v in self.partners.items()
+        }
+        self.keys = {pid: [f"{pid}/{i}" for i in range(4)] for pid in board.kinds}
+        self._kinds = board.kinds
+        self._turns: dict[tuple[str | None, ...], dict[str, list[int]]] = {}
+
+    def turns(self, need: tuple[str | None, ...]) -> dict[str, list[int]]:
+        """Rotations of every piece whose sides have the needed kinds (per direction; None: any
+        kind but flat)."""
+        if need not in self._turns:
+            self._turns[need] = {
+                pid: [
+                    r
+                    for r in range(4)
+                    if all(
+                        kinds[(d - r) % 4] == kind
+                        if kind is not None
+                        else kinds[(d - r) % 4] != sides_mod.FLAT
+                        for d, kind in enumerate(need)
+                    )
+                ]
+                for pid, kinds in self._kinds.items()
+            }
+        return self._turns[need]
 
 
 def enumerate_hypotheses(
@@ -112,39 +149,62 @@ def enumerate_hypotheses(
     neighbours and the located pieces the prior puts there (unsorted, without confidence), and
     the log-weight of all other free pieces of the right class (one rotation each, at the floor
     LLR of every seam plus their prior LLR here)."""
-    explicit: set[str] = set()
+    # Pieces with a stored candidate here; a dict keeps their order, so runs are reproducible.
+    explicit: dict[str, None] = {}
     if board.prior is not None:
-        explicit.update(pid for pid in board.prior.at.get(cell, []) if pid not in board.where)
+        explicit.update((pid, None) for pid in board.prior.at.get(cell, []))
     floor = 0.0
+    need: list[str | None] = [None] * 4
+    seams = []  # (direction, side key of the neighbour, whether that side is a tab)
+    for d in board.frame.outer_edges(cell):
+        if d in board.frame.border:
+            need[d] = sides_mod.FLAT
     for d in STEP:
         other = board.cells.get(neighbour(cell, d))
         if other is None:
             continue
-        key = f"{other.piece}/{other.side((d + 2) % 4)}"
-        for partner in candidates.partners.get(key, []):
-            pid = partner.split("/")[0]
-            if pid not in board.where:
-                explicit.add(pid)
+        i = other.side((d + 2) % 4)
+        key = candidates.keys[other.piece][i]
+        kind = board.kinds[other.piece][i]
+        need[d] = PARTNER_KIND.get(kind, "none")
+        seams.append((d, key, kind == sides_mod.TAB))
+        explicit.update(candidates.pieces.get(key, {}))
         floor += board.table.lowest.get(key, board.table.global_lowest) - board.table.floor_margin
+    explicit = {pid: None for pid in explicit if pid not in board.where}
     out = []
-    for pid in explicit:
-        for r in range(4):
-            p = Placement(pid, r)
-            llr = board.placement_llr(cell, p)
-            if llr > -math.inf:
+    if board.params.violation_llr == -math.inf:
+        # The same as placement_llr, only for the rotations that fit.
+        turns = candidates.turns(tuple(need))
+        get = board.table.get
+        for pid in explicit:
+            for r in turns[pid]:
+                p = Placement(pid, r)
+                llr = board.prior_llr(cell, p)
+                keys = candidates.keys[pid]
+                for d, key, is_tab in seams:
+                    own = keys[(d - r) % 4]
+                    llr += get(key, own) if is_tab else get(own, key)
                 out.append(Hypothesis(p, llr, llr))
-    need = board.frame.flat_sides(cell)
-    rest = [
-        pid
-        for pid in board.free_pieces()
-        if pid not in explicit and piece_class(board.kinds[pid]) == need
-    ]
-    if not rest:
-        return out, -math.inf
+    else:
+        for pid in explicit:
+            for r in range(4):
+                p = Placement(pid, r)
+                llr = board.placement_llr(cell, p)
+                if llr > -math.inf:
+                    out.append(Hypothesis(p, llr, llr))
+    free = board.free[board.frame.flat_sides(cell)]
     if board.prior is None:
-        return out, math.log(len(rest)) + floor
-    # None of these pieces is located here: one rotation is as good as another.
-    weight = sum(math.exp(board.prior.llr(cell, Placement(pid, 0))) for pid in rest)
+        rest = len(free) - len(free & explicit.keys())
+        return out, math.log(rest) + floor if rest else -math.inf
+    others = free - explicit.keys()
+    if not others:
+        return out, -math.inf
+    # None of these pieces is located here: the same for every rotation, and for all of them
+    # that are not located anywhere.
+    located = [q for pid in others if (q := board.prior.located.get(pid)) is not None]
+    weight = (len(others) - len(located)) * math.exp(board.prior.unlocated_llr(cell))
+    places = 4 * board.prior.cells
+    weight += math.fsum(1.0 - q.reliability for q in located) * places / (places - 1)
     return out, math.log(weight) + floor
 
 
@@ -152,11 +212,12 @@ def log_evidence(board: Board, cell: Cell, candidates: Candidates) -> float:
     """log of the summed likelihood ratio of all free pieces on an empty cell: how well
     *some* piece fits there (or, with missing pieces, that it is a hole)."""
     hyps, lump = enumerate_hypotheses(board, cell, candidates)
-    values = np.array([h.llr for h in hyps] + [lump, board.hole_llr(cell)])
-    top = values.max()
+    values = [h.llr for h in hyps]
+    values += [lump, board.hole_llr(cell)]
+    top = max(values)
     if top == -math.inf:
         return -math.inf
-    return float(top + math.log(np.exp(values - top).sum()))
+    return top + math.log(math.fsum(math.exp(v - top) for v in values))
 
 
 def set_confidences(hyps: list[Hypothesis], lump: float, hole: float = -math.inf) -> None:
@@ -415,39 +476,171 @@ def _local_llr(board: Board, cells: tuple[Cell, ...]) -> float:
     return total
 
 
-def best_exchange(board: Board, doubtful: set[Cell]) -> dict[Cell, Placement] | None:
-    """Exchange of two pieces on doubtful cells, or of two pairs of neighbours with at least one
-    doubtful cell each, that raises the total LLR most. Pairs matter where similar pieces were
-    placed together: exchanging only one of them would look worse."""
-    blocks: list[list[tuple[Cell, ...]]] = [[(c,) for c in sorted(doubtful)]]
+def _exchange_gain(
+    board: Board, a: tuple[Cell, ...], b: tuple[Cell, ...]
+) -> tuple[float, dict[Cell, Placement]] | None:
+    """Gain in total LLR and new placements of one exchange, by trying it out."""
+    new = _exchanged(board, a, b)
+    if new is None:
+        return None
+    before = _local_llr(board, a + b)
+    old = {c: board.remove(c) for c in a + b}
+    for c, placement in new.items():
+        board.place(c, placement)
+    gain = _local_llr(board, a + b) - before
+    for c in a + b:
+        board.remove(c)
+    for c, placement in old.items():
+        board.place(c, placement)
+    return gain, new
+
+
+class _ExchangeTable:
+    """LLR of every piece on ``cells`` at every one of these cells, next to the present
+    neighbours: total[cell, piece, turn] and, for the present rotation of the piece,
+    present[cell, piece], the sum of ``base`` (border and prior) and the seams per direction."""
+
+    def __init__(self, board: Board, cells: list[Cell]):
+        n = len(cells)
+        placed = [board.cells[c] for c in cells]
+        rotation = np.array([p.rotation for p in placed])
+        table = board.table
+        kinds = np.array([board.kinds[p.piece] for p in placed])
+        keys = [[f"{p.piece}/{i}" for i in range(4)] for p in placed]
+        at = {key: (m, i) for m, row in enumerate(keys) for i, key in enumerate(row)}
+        low = np.array([[table.lowest.get(key, math.inf) for key in row] for row in keys])
+        flat = kinds == sides_mod.FLAT
+        rows = np.arange(n)
+        partners: dict[str, list[tuple[int, int, float]]] = defaultdict(list)
+        for (tab, blank), llr in table.llr.items():
+            if tab in at:
+                partners[blank].append((*at[tab], llr))
+            if blank in at:
+                partners[tab].append((*at[blank], llr))
+
+        self.total = np.zeros((n, n, 4))
+        self.base = np.zeros((n, n))
+        self.seams = np.zeros((4, n, n))
+        for t, cell in enumerate(cells):
+            outer = board.frame.outer_edges(cell)
+            bad = np.zeros((n, 4), bool)
+            for d in STEP:
+                # Side of each piece facing d, per turn.
+                facing = (d - np.arange(4)) % 4
+                on_border = d in outer and d in board.frame.border
+                bad |= flat[:, facing] != on_border
+                other = board.cells.get(neighbour(cell, d))
+                if other is None:
+                    continue
+                i = other.side((d + 2) % 4)
+                kind, key = board.kinds[other.piece][i], f"{other.piece}/{i}"
+                floor = np.minimum(low, table.lowest.get(key, math.inf))
+                floor[np.isinf(floor)] = table.global_lowest
+                llr = floor - table.floor_margin
+                for m, side, value in partners.get(key, []):
+                    llr[m, side] = value
+                llr[kinds != PARTNER_KIND.get(kind)] = board.params.violation_llr
+                self.total[t] += llr[:, facing]
+                self.seams[d, t] = llr[rows, (d - rotation) % 4]
+            self.total[t][bad] = board.params.violation_llr
+            if board.prior is not None:
+                for m, p in enumerate(placed):
+                    # The same for all turns except the located one.
+                    where = board.prior.located.get(p.piece)
+                    turns = range(4) if where is not None and where.cell == cell else (0,)
+                    values = [board.prior.llr(cell, Placement(p.piece, r)) for r in turns]
+                    self.total[t, m] += values if len(values) == 4 else values[0]
+            self.base[t] = np.where(bad[rows, rotation], board.params.violation_llr, 0.0)
+            if board.prior is not None:
+                self.base[t] += [board.prior.llr(cell, p) for p in placed]
+        self.present = self.total[:, rows, rotation]
+
+    def without(self, direction: int) -> np.ndarray:
+        """``present`` without the seam in one direction."""
+        return self.base + sum(self.seams[d] for d in STEP if d != direction)
+
+
+def exchanges(board: Board, doubtful: set[Cell]) -> list[tuple[float, dict[Cell, Placement]]]:
+    """Exchanges of two pieces on doubtful cells, or of two pairs of neighbours with at least one
+    doubtful cell each, that raise the total LLR, with their gains. Pairs matter where similar
+    pieces were placed together: exchanging only one of them would look worse."""
+    doubtful = {c for c in doubtful if c in board.cells}
+    around = {neighbour(c, d) for c in doubtful for d in STEP}
+    cells = sorted(doubtful | {c for c in around if c in board.cells})
+    if len(cells) < 2:
+        return []
+    index = {c: n for n, c in enumerate(cells)}
+    table = _ExchangeTable(board, cells)
+    flats = np.array([board.frame.flat_sides(c) for c in cells])
+
+    singles = [(c,) for c in sorted(doubtful)]
+    groups: list[tuple[int | None, list[tuple[Cell, ...]]]] = [(None, singles)]
     for d in (1, 2):
         pairs = {(c, neighbour(c, d)) for c in doubtful}
         pairs |= {(neighbour(c, (d + 2) % 4), c) for c in doubtful}
-        blocks.append(sorted(p for p in pairs if p[0] in board.cells and p[1] in board.cells))
-    best: tuple[float, dict[Cell, Placement]] | None = None
-    for group in blocks:
-        for i, a in enumerate(group):
-            for b in group[i + 1 :]:
-                if set(a) & set(b) or any(
-                    board.frame.flat_sides(x) != board.frame.flat_sides(y)
-                    for x, y in zip(a, b, strict=True)
-                ):
-                    continue
-                new = _exchanged(board, a, b)
-                if new is None:
-                    continue
-                before = _local_llr(board, a + b)
-                old = {c: board.remove(c) for c in a + b}
-                for c, placement in new.items():
-                    board.place(c, placement)
-                gain = _local_llr(board, a + b) - before
-                for c in a + b:
-                    board.remove(c)
-                for c, placement in old.items():
-                    board.place(c, placement)
-                if gain > 1e-6 and (best is None or gain > best[0]):
-                    best = (gain, new)
-    return None if best is None else best[1]
+        groups.append((d, sorted(p for p in pairs if p[0] in index and p[1] in index)))
+
+    found: list[tuple[float, dict[Cell, Placement]]] = []
+    for d, blocks in groups:
+        if len(blocks) < 2:
+            continue
+        at = np.array([[index[c] for c in block] for block in blocks])
+        # value[i, j]: the pieces of block j on the cells of block i.
+        if d is None:
+            grid = np.ix_(at[:, 0], at[:, 0])
+            value = table.total[grid].max(axis=2)
+            own = table.present[at[:, 0], at[:, 0]]
+        else:
+            value = np.zeros((len(blocks), len(blocks)))
+            for k, side in ((0, d), (1, (d + 2) % 4)):
+                # Without the seam inside the block, which moves along.
+                value += table.without(side)[np.ix_(at[:, k], at[:, k])]
+            own = value.diagonal().copy()
+        gain = value + value.T - own[:, None] - own[None, :]
+        same = (flats[at][:, None] == flats[at][None]).all(axis=2)
+        gain[~same] = -math.inf
+        # Blocks that touch change each other's seams: try them out one by one.
+        near = {b: n for n, b in enumerate(blocks)}
+        for i, block in enumerate(blocks):
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    j = near.get(tuple((r + dr, c + dc) for r, c in block))
+                    if j is None or j < i or not _touch(block, blocks[j]):
+                        continue
+                    gain[i, j] = gain[j, i] = -math.inf
+                    if set(block) & set(blocks[j]) or not same[i, j]:
+                        continue
+                    tried = _exchange_gain(board, block, blocks[j])
+                    if tried is not None and tried[0] > 1e-6:
+                        found.append(tried)
+        for i, j in np.argwhere(np.triu(gain, 1) > 1e-6):
+            new = {}
+            for source, target in ((i, j), (j, i)):
+                for s, c in zip(blocks[source], blocks[target], strict=True):
+                    piece, r = board.cells[s].piece, board.cells[s].rotation
+                    if d is None:
+                        r = int(table.total[index[c], index[s]].argmax())
+                    new[c] = Placement(piece, r)
+            found.append((float(gain[i, j]), new))
+
+    return found
+
+
+def best_exchanges(board: Board, doubtful: set[Cell]) -> dict[Cell, Placement]:
+    """The best exchange and all further ones that do not touch a better one, so that their gains
+    add up, as new placements."""
+    found = sorted(exchanges(board, doubtful), key=lambda f: -f[0])
+    out: dict[Cell, Placement] = {}
+    blocked: set[Cell] = set()
+    for _, new in found:
+        if blocked.isdisjoint(new):
+            out |= new
+            blocked |= set(new) | {neighbour(c, d) for c in new for d in STEP}
+    return out
+
+
+def _touch(a: tuple[Cell, ...], b: tuple[Cell, ...]) -> bool:
+    return any(abs(x[0] - y[0]) + abs(x[1] - y[1]) <= 1 for x in a for y in b)
 
 
 def _apply_exchange(result: Result, new: dict[Cell, Placement], params: SolverParams) -> Result:
@@ -473,7 +666,7 @@ def improve(result: Result, params: SolverParams) -> Result:
 
     Each gap is filled with the parameters of the run and, if that does not help, without
     lookahead: the other order of placements can escape where the first one repeats its error.
-    If neither helps, pieces are exchanged directly (``best_exchange``).
+    If neither helps, pieces are exchanged directly (``best_exchanges``).
     """
     best = quality(result.board)
     fillers = [params]
@@ -509,8 +702,8 @@ def improve(result: Result, params: SolverParams) -> Result:
                 break
         if not improved and params.improve_below:
             doubtful = doubtful_cells(result.board, params.improve_below[0])
-            new = best_exchange(result.board, doubtful)
-            if new is not None:
+            new = best_exchanges(result.board, doubtful)
+            if new:
                 result = _apply_exchange(result, new, params)
                 best = quality(result.board)
                 tried.clear()
@@ -520,7 +713,7 @@ def improve(result: Result, params: SolverParams) -> Result:
 
 def greedy_from(board: Board, start: Placement | None, params: SolverParams) -> Result:
     """Greedy run from ``start`` in the top left cell, or without a start from the cells the
-    prior claims (``board.prior`` required)."""
+    prior claims (``board.prior`` required). Not improved yet."""
     search = Search(board.empty_copy(), params)
     steps = []
     if start is not None:
@@ -529,7 +722,7 @@ def greedy_from(board: Board, start: Placement | None, params: SolverParams) -> 
     steps += fill(search, params)
     b = search.board
     unfilled = [c for c in b.frame.cells() if c not in b.cells]
-    return improve(Result(b, steps, method_name(params), unfilled), params)
+    return Result(b, steps, method_name(params), unfilled)
 
 
 def corner_starts(board: Board) -> list[Placement]:
@@ -546,22 +739,24 @@ def corner_starts(board: Board) -> list[Placement]:
 
 
 def solve(board: Board, params: SolverParams | None = None) -> Result:
-    """Free run (no user) from every corner start; the run with the highest total LLR wins.
-    With a prior one run grows from the reference instead (its claims fix the orientation)."""
+    """Free run (no user) from every corner start; the best ones are improved and the one with the
+    highest total LLR wins. With a prior one run grows from the reference instead (its claims fix
+    the orientation)."""
     params = params or SolverParams()
     if board.prior is not None and board.prior.located:
-        return greedy_from(board, None, params)
+        return improve(greedy_from(board, None, params), params)
     starts = corner_starts(board)
     if not starts:
         raise ValueError("no corner piece fits the top left cell")
     workers = min(len(starts), max(1, (os.cpu_count() or 1) - 2))
-    if workers == 1 or len(board.kinds) < PARALLEL_MIN_PIECES:
-        runs = [greedy_from(board, s, params) for s in starts]
-    else:
-        with ProcessPoolExecutor(workers) as pool:
-            n = len(starts)
-            runs = list(pool.map(greedy_from, [board] * n, starts, [params] * n))
-    return max(runs, key=lambda r: quality(r.board))
+    parallel = workers > 1 and len(board.kinds) >= PARALLEL_MIN_PIECES
+    with ProcessPoolExecutor(workers) if parallel else nullcontext() as pool:
+        run = map if pool is None else pool.map
+        runs = list(run(greedy_from, repeat(board), starts, repeat(params)))
+        runs.sort(key=lambda r: quality(r.board), reverse=True)
+        best = runs[: max(1, params.improve_starts)]
+        best = list(run(improve, best, repeat(params)))
+    return max(best, key=lambda r: quality(r.board))
 
 
 # --- assisted mode with a simulated user ------------------------------------------------------
