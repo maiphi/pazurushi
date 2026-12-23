@@ -56,6 +56,22 @@ def test_assembly_reproduces_ground_truth_poses(tmp_path) -> None:
         chord = pose[:2, :2] @ (b - a)
         assert abs(np.degrees(np.arctan2(chord[1], chord[0]))) < 3.0
 
+    # The layout puts the pieces on the grid, also when they form separate islands.
+    whole = assemble.layout(truth, seams, all_sides)
+    assert set(whole.centres) == set(truth.cells)
+    islands = truth.empty_copy()
+    for cell, p in truth.cells.items():
+        if cell[1] != 1:
+            islands.place(cell, p)
+    apart = assemble.layout(islands, assemble.solution_seams(islands, pieces, all_sides), all_sides)
+    for cell, p in truth.cells.items():
+        expected = whole.centres[cell]
+        np.testing.assert_allclose(apart.cell_centre(cell), expected, atol=0.1 * whole.pitch[0])
+        a, b = whole.poses[p.piece], apart.pose(cell, p, by_id[p.piece])
+        assert abs(np.sin(a.angle - b.angle)) < 0.05
+        moved = b.matrix()[:2, :2] @ by_id[p.piece].corners.mean(axis=0) + b.translation
+        np.testing.assert_allclose(moved, expected, atol=0.1 * whole.pitch[0])
+
 
 def test_seam_transform_maps_matching_chord_ends() -> None:
     # Two unit squares side by side: piece a's right side (index 1) meets piece b's left side

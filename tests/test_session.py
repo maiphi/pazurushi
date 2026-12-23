@@ -1,0 +1,253 @@
+import json
+import math
+
+import numpy as np
+import pytest
+from test_board import logical_puzzle, truth_prior
+
+from puzzled import assemble, session, solver
+from puzzled import board as bd
+from puzzled import sides as sm
+
+
+def square_sides(kinds):
+    """Square pieces with the given side kinds, already lying straight."""
+    corners = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
+    return [
+        sm.PieceSides(pid, "", corners, 0.0, 0.0, [sm.Side(k, 0, 0, 10.0, 0.0) for k in ks])
+        for pid, ks in kinds.items()
+    ]
+
+
+class Setup:
+    def __init__(self, path, seed=2, prior=None, steps=None):
+        self.frame, self.kinds, self.scores, self.truth = logical_puzzle(5, 6, seed=seed)
+        self.path = path / session.SESSION_FILE
+        self.prior = prior
+        self.steps = steps or [solver.Step(c, p, 0.0, 0.9, []) for c, p in self.truth.items()]
+        self.sides = square_sides(self.kinds)
+
+    def open(self):
+        board = bd.Board(self.frame, self.kinds, bd.PairTable(self.scores), prior=self.prior)
+        log = session.EventLog(self.path, self.frame)
+        return session.Session(board, self.steps, log, self.sides)
+
+    def lines(self):
+        return [json.loads(line) for line in self.path.read_text().splitlines()]
+
+
+def resolve(s, setup):
+    """What the resolver does, without contours to fit."""
+    request = s.request()
+    result = solver.resolve(
+        s.base, request.steps, request.confirmed, request.rejected, session.PARAMS
+    )
+    return session.Update(result.steps, assemble.layout(result.board, [], setup.sides), None)
+
+
+def test_decisions_survive_a_restart(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    assert not setup.path.exists()  # nothing decided yet
+    assert s.confirm([(0, 0), (0, 1), (0, 1)]) == 2
+    assert s.confirm([(0, 0)]) == 0
+    s.reject((2, 2))
+    assert s.remove([(0, 1), (4, 4)]) == 1
+    s.close()
+    t = setup.open()
+    assert t.confirmed == {(0, 0): setup.truth[0, 0]}
+    assert t.decisions.rejected == {((2, 2), setup.truth[2, 2])}
+    assert t.placement((2, 2)) is None and t.placement((0, 1)) == setup.truth[0, 1]
+    assert [line.get("action") for line in setup.lines()] == [None, "confirm", "reject", "remove"]
+
+
+def test_undo_takes_back_whole_actions_and_is_logged(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.confirm([(0, 0), (0, 1)])
+    s.reject((0, 0))
+    assert s.confirmed.keys() == {(0, 1)}
+    assert s.undo() and s.confirmed.keys() == {(0, 0), (0, 1)} and not s.decisions.rejected
+    assert s.undo() and not s.confirmed
+    assert not s.undo()
+    s.confirm([(3, 3)])
+    s.close()
+    assert setup.open().confirmed.keys() == {(3, 3)}
+    assert len(setup.lines()) == 6
+
+
+def test_cut_off_line_is_dropped(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.confirm([(0, 0)])
+    s.close()
+    with setup.path.open("ab") as f:
+        f.write(b'{"time": "2026-12-2')
+    s = setup.open()
+    assert s.confirmed.keys() == {(0, 0)}
+    s.confirm([(0, 1)])
+    s.close()
+    assert setup.open().confirmed.keys() == {(0, 0), (0, 1)}
+
+
+def test_unusable_files_are_refused(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.confirm([(0, 0)])
+    with pytest.raises(session.SessionError, match="in use"):
+        setup.open()
+    s.close()
+    good = setup.path.read_text()
+    for bad, message in (
+        (good.replace('"rows": 5', '"rows": 6'), "grid"),
+        (good.replace("confirm", "conform"), ":2: unknown action"),
+        (good.replace(setup.truth[0, 0].piece, "nobody"), "unknown pieces: nobody"),
+    ):
+        setup.path.write_text(bad)
+        with pytest.raises(session.SessionError, match=message):
+            setup.open()
+        assert setup.path.read_text() == bad
+
+
+def test_moves_that_cannot_fit_are_refused(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    corner = setup.truth[0, 0]
+    with pytest.raises(session.InvalidMove, match="border"):
+        s.place((2, 2), corner)
+    with pytest.raises(session.InvalidMove, match="outside"):
+        s.place((-1, 0), corner)
+    s.confirm([(2, 2)])
+    with pytest.raises(session.InvalidMove, match="is confirmed"):
+        s.place((2, 2), setup.truth[1, 1])
+    # A side that does not interlock with the confirmed neighbour.
+    refused = 0
+    for piece in {p.piece for c, p in setup.truth.items() if setup.frame.flat_sides(c) == 0}:
+        if piece == setup.truth[2, 2].piece:
+            continue
+        for r in set(range(4)) - set(s.rotations((2, 3), piece)):
+            with pytest.raises(session.InvalidMove, match="interlock"):
+                s.place((2, 3), bd.Placement(piece, r))
+            refused += 1
+    assert refused
+    assert len(setup.lines()) == 2  # only what was accepted
+
+
+def test_placing_by_hand_moves_the_piece(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    moved = setup.truth[1, 1]
+    cell = next(c for c in setup.truth if c != (1, 1) and s.rotations(c, moved.piece))
+    s.place(cell, bd.Placement(moved.piece, s.rotations(cell, moved.piece)[0]))
+    assert s.cell_of(moved.piece) == cell and s.placement((1, 1)) is None
+    assert s.outdated
+    # Moving a confirmed piece on.
+    s.place((1, 1), moved)
+    assert s.confirmed == {(1, 1): moved}
+
+
+def test_alternatives_are_judged_by_confirmed_neighbours(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.confirm([(2, 1), (1, 2)])
+    before = s.alternatives((2, 2))
+    assert before[0].placement == setup.truth[2, 2]
+    s.reject((2, 2))
+    after = s.alternatives((2, 2))
+    assert setup.truth[2, 2] not in [h.placement for h in after]
+    assert s.alternatives((2, 1)) == []
+    # Far from everything confirmed the proposed neighbours are used, and given back.
+    assert s.alternatives((4, 5))[0].placement == setup.truth[4, 5]
+    assert set(s._search.board.cells) == {(2, 1), (1, 2)}
+    s.undo()
+    assert s.alternatives((2, 2))[0].placement == setup.truth[2, 2]
+
+
+def test_resolver_repairs_the_proposal(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    # Two pieces of the proposal are exchanged.
+    frame, truth = setup.frame, setup.truth
+    inner = [c for c in truth if frame.flat_sides(c) == 0]
+    board = bd.Board(frame, setup.kinds, bd.PairTable(setup.scores))
+    for cell, p in truth.items():
+        board.place(cell, p)
+    a, new = next(
+        (a, new)
+        for a in inner
+        for b in inner
+        if a < b and (new := solver._exchanged(board, (a,), (b,))) is not None
+    )
+    setup.steps = [solver.Step(c, p, 0.0, 0.9, []) for c, p in (truth | new).items()]
+    s = setup.open()
+    s.reject(a)
+    assert s.outdated
+    update = resolve(s, setup)
+    assert not s.outdated
+    assert s.accept(update) and s.placements() == truth
+    assert set(s.layout.centres) == set(truth)
+
+
+def test_results_that_contradict_newer_decisions_are_dropped(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    update = resolve(s, setup)
+    s.confirm([(0, 0)])
+    assert not s.outdated and s.accept(update)  # confirmed as proposed: still valid
+    update = resolve(s, setup)
+    s.reject((2, 2))
+    assert not s.accept(update)
+    assert s.outdated and s.placement((2, 2)) is None
+
+
+def test_refitted_llr_are_used_for_alternatives(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.confirm([(2, 1)])
+    old = s.alternatives((2, 2))[0].llr
+    update = resolve(s, setup)
+    llr = {k: 2 * v for k, v in s.base.table.llr.items()}
+    s.accept(session.Update(update.steps, update.layout, llr))
+    assert s.alternatives((2, 2))[0].llr == pytest.approx(2 * old)
+    s.accept(update)
+    assert s.alternatives((2, 2))[0].llr == pytest.approx(old)
+
+
+def test_many_confirmations_ask_for_a_refit(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.request()
+    cells = sorted(setup.truth)
+    s.confirm(cells[: session.RECALIBRATE_EVERY - 1])
+    assert not s.outdated
+    s.confirm(cells)
+    assert s.outdated
+
+
+def test_solution_is_turned_like_the_confirmed_pieces(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.confirm([(0, 0), (2, 3)])
+    s.close()
+    # The next solve returned the puzzle upside down, with alternatives.
+    other = solver.Hypothesis(bd.Placement("p00", 3), 0.0)
+    setup.steps = [
+        solver.Step(x.cell, x.placement, 0.0, 0.9, [other])
+        for x in session.turned_steps(setup.steps, setup.frame)
+    ]
+    setup.prior = truth_prior(setup.frame, setup.truth).rotated(5).rotated(6)
+    s = setup.open()
+    assert s.placements() == setup.truth
+    assert s.steps[2, 2].alternatives[0].placement == bd.Placement("p00", 1)
+    assert s.base.prior.located == truth_prior(setup.frame, setup.truth).located
+    s.close()
+    # Without decisions the reference decides.
+    setup.path.unlink()
+    setup.prior = truth_prior(setup.frame, setup.truth)
+    assert setup.open().placements() == setup.truth
+
+
+def test_unconfirmed_confidence_is_nan(tmp_path) -> None:
+    s = Setup(tmp_path).open()
+    assert s.confidence((0, 0)) == 0.9
+    s.reject((0, 0))
+    assert math.isnan(s.confidence((0, 0)))

@@ -24,7 +24,7 @@ when each of its seams fits passably on its own.
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -33,7 +33,7 @@ from scipy.spatial import cKDTree
 
 from puzzled import geometry
 from puzzled import sides as sides_mod
-from puzzled.board import STEP, Board, neighbour
+from puzzled.board import STEP, Board, Cell, Placement, neighbour
 from puzzled.segment import Piece
 from puzzled.sides import PieceSides
 
@@ -88,33 +88,49 @@ def seam_transform(tab: PieceSides, i: int, blank: PieceSides, j: int, m: geomet
     return np.linalg.inv(side_frame(tab, i)) @ icp @ flip @ side_frame(blank, j)
 
 
+class SeamFitter:
+    """ICP alignment of tab/blank seams (recomputed, so that seams outside the stored candidates
+    work as well), kept per pair of sides: an interactive session asks again after every change."""
+
+    def __init__(self, pieces: list[Piece], all_sides: list[PieceSides], params=None):
+        self._params = params or geometry.MatchParams()
+        self._curves = {c.key: c for c in geometry.side_curves(pieces, all_sides, self._params)}
+        self._sides = {ps.id: ps for ps in all_sides}
+        self._fitted: dict[tuple[str, str], Seam] = {}
+
+    def seams(self, board: Board) -> list[Seam]:
+        """All tab/blank seams of the board."""
+        out = []
+        for cell, p in board.cells.items():
+            for d in STEP:
+                q = board.cells.get(neighbour(cell, d))
+                if q is None:
+                    continue
+                ka = f"{p.piece}/{p.side(d)}"
+                kb = f"{q.piece}/{q.side((d + 2) % 4)}"
+                tab, blank = self._curves.get(ka), self._curves.get(kb)
+                if tab is None or tab.kind != sides_mod.TAB:
+                    continue
+                if blank is None or blank.kind != sides_mod.BLANK:
+                    continue
+                if (ka, kb) not in self._fitted:
+                    self._fitted[ka, kb] = self._fit(tab, blank)
+                out.append(self._fitted[ka, kb])
+        return out
+
+    def _fit(self, tab: geometry.SideCurve, blank: geometry.SideCurve) -> Seam:
+        m = geometry.match_pair(tab, blank, cKDTree(tab.points), self._params)
+        ps_t, ps_b = self._sides[tab.piece], self._sides[blank.piece]
+        j = blank.index
+        ends = np.array([ps_b.corners[j], ps_b.corners[(j + 1) % 4]])
+        return Seam(tab.key, blank.key, seam_transform(ps_t, tab.index, ps_b, j, m), ends, m)
+
+
 def solution_seams(
     board: Board, pieces: list[Piece], all_sides: list[PieceSides], params=None
 ) -> list[Seam]:
-    """ICP alignment of every tab/blank seam of the board (recomputed, so that seams outside
-    the stored candidates work as well)."""
-    params = params or geometry.MatchParams()
-    curves = {c.key: c for c in geometry.side_curves(pieces, all_sides, params)}
-    sides_by_id = {ps.id: ps for ps in all_sides}
-    out = []
-    for cell, p in board.cells.items():
-        for d in STEP:
-            q = board.cells.get(neighbour(cell, d))
-            if q is None:
-                continue
-            ka = f"{p.piece}/{p.side(d)}"
-            kb = f"{q.piece}/{q.side((d + 2) % 4)}"
-            if curves.get(ka) is None or curves[ka].kind != sides_mod.TAB:
-                continue
-            if curves.get(kb) is None or curves[kb].kind != sides_mod.BLANK:
-                continue
-            tab, blank = curves[ka], curves[kb]
-            m = geometry.match_pair(tab, blank, cKDTree(tab.points), params)
-            ps_t, ps_b = sides_by_id[tab.piece], sides_by_id[blank.piece]
-            j = blank.index
-            ends = np.array([ps_b.corners[j], ps_b.corners[(j + 1) % 4]])
-            out.append(Seam(ka, kb, seam_transform(ps_t, tab.index, ps_b, j, m), ends, m))
-    return out
+    """ICP alignment of every tab/blank seam of the board."""
+    return SeamFitter(pieces, all_sides, params).seams(board)
 
 
 def _wrap(a: np.ndarray) -> np.ndarray:
@@ -199,23 +215,130 @@ def assemble(seams: list[Seam], pieces: list[str] | None = None) -> Assembly:
     return Assembly(poses, seams, residuals)
 
 
+def upright_angle(ps: PieceSides, rotation: int) -> float:
+    """Matrix angle that turns the crop so that side 0 faces direction ``rotation``.
+
+    Rotating the crop by angle_deg (counter-clockwise on screen, as in OpenCV) puts side 0 on
+    top; every rotation step turns it 90 degrees clockwise. On screen (y down) a
+    counter-clockwise turn by a is the matrix angle -a."""
+    return -math.radians(ps.angle_deg - 90.0 * rotation)
+
+
+def _mean_angle(angles: list[float]) -> float:
+    return math.atan2(np.mean(np.sin(angles)), np.mean(np.cos(angles)))
+
+
+def _turned(pose: Pose, delta: float) -> Pose:
+    c, s = math.cos(delta), math.sin(delta)
+    return Pose(pose.angle + delta, np.array([[c, -s], [s, c]]) @ pose.translation)
+
+
 def align_to_board(assembly: Assembly, board: Board, all_sides: list[PieceSides]) -> Assembly:
     """Turn the whole assembly so that it lies like the board (up = row 0): every piece should
     have its side 0 facing its placement's direction; the mean deviation is removed."""
     sides_by_id = {ps.id: ps for ps in all_sides}
-    deviations = []
-    for p in board.cells.values():
-        if p.piece not in assembly.poses:
-            continue
-        # Rotating the crop by angle_deg (counter-clockwise on screen, as in OpenCV) puts side 0
-        # on top; every rotation step turns it 90 degrees clockwise. On screen (y down) a
-        # counter-clockwise turn by a is the matrix angle -a.
-        wanted = -math.radians(sides_by_id[p.piece].angle_deg - 90.0 * p.rotation)
-        deviations.append(wanted - assembly.poses[p.piece].angle)
+    deviations = [
+        upright_angle(sides_by_id[p.piece], p.rotation) - assembly.poses[p.piece].angle
+        for p in board.cells.values()
+        if p.piece in assembly.poses
+    ]
     if not deviations:
         return assembly
-    delta = math.atan2(np.mean(np.sin(deviations)), np.mean(np.cos(deviations)))
-    c, s = math.cos(delta), math.sin(delta)
-    rot = np.array([[c, -s], [s, c]])
-    poses = {pid: Pose(p.angle + delta, rot @ p.translation) for pid, p in assembly.poses.items()}
+    delta = _mean_angle(deviations)
+    poses = {pid: _turned(p, delta) for pid, p in assembly.poses.items()}
     return Assembly(poses, assembly.seams, assembly.residuals)
+
+
+@dataclass
+class Layout:
+    """Poses of all pieces of a board in one plane, islands included: cell (r, c) has its centre
+    near ((c + 0.5) * pitch[0], (r + 0.5) * pitch[1])."""
+
+    poses: dict[str, Pose]  # crop -> plane
+    centres: dict[Cell, np.ndarray]  # piece centres (mean of the corners) in the plane
+    pitch: tuple[float, float]  # mean cell width and height, px
+    placements: dict[Cell, Placement] = field(default_factory=dict)  # what was fitted
+
+    def cell_centre(self, cell: Cell) -> np.ndarray:
+        """Where a piece on the cell lies or would lie, judged by the placed neighbours."""
+        if cell in self.centres:
+            return self.centres[cell]
+        seen = [
+            self.centres[n] - np.array([dc, dr]) * self.pitch
+            for dr, dc in STEP.values()
+            if (n := (cell[0] + dr, cell[1] + dc)) in self.centres
+        ]
+        return np.mean(seen, axis=0) if seen else self._grid_centre(cell)
+
+    def _grid_centre(self, cell: Cell) -> np.ndarray:
+        return np.array([cell[1] + 0.5, cell[0] + 0.5]) * self.pitch
+
+    def pose(self, cell: Cell, placement: Placement, ps: PieceSides) -> Pose:
+        """The fitted pose, or an estimate for a piece that was not part of the fit."""
+        if self.placements.get(cell) == placement:
+            return self.poses[placement.piece]
+        angle = upright_angle(ps, placement.rotation)
+        turned = _turned(Pose(0.0, ps.corners.mean(axis=0)), angle).translation
+        return Pose(angle, self.cell_centre(cell) - turned)
+
+
+def layout(board: Board, seams: list[Seam], all_sides: list[PieceSides]) -> Layout:
+    """Fit all pieces of the board. Groups that are not connected by seams have no fitted
+    position to each other; each is turned like the board and shifted onto the mean grid."""
+    sides_by_id = {ps.id: ps for ps in all_sides}
+    side_length = float(np.median([s.length for ps in all_sides for s in ps.sides]))
+    if not board.cells:
+        return Layout({}, {}, (side_length, side_length))
+    assembly = assemble(seams, sorted(board.where))
+    poses: dict[str, Pose] = {}
+    groups = _connected(sorted(board.where), seams)
+    for group in groups:
+        delta = _mean_angle(
+            [
+                upright_angle(sides_by_id[pid], board.cells[board.where[pid]].rotation)
+                - assembly.poses[pid].angle
+                for pid in group
+            ]
+        )
+        poses |= {pid: _turned(assembly.poses[pid], delta) for pid in group}
+
+    def centre(pid: str) -> np.ndarray:
+        m = poses[pid].matrix()
+        return m[:2, :2] @ sides_by_id[pid].corners.mean(axis=0) + m[:2, 2]
+
+    centres = {pid: centre(pid) for pid in poses}
+    # Distances within a group; seams never join two groups.
+    steps: tuple[list[float], list[float]] = ([], [])
+    for s in seams:
+        a, b = s.tab.rsplit("/", 1)[0], s.blank.rsplit("/", 1)[0]
+        axis = 0 if board.where[a][0] == board.where[b][0] else 1
+        steps[axis].append(abs(centres[a][axis] - centres[b][axis]))
+    pitch = tuple(float(np.median(v)) if v else side_length for v in steps)
+    out = Layout(poses, {}, pitch, dict(board.cells))
+    for group in groups:
+        shift = np.mean([out._grid_centre(board.where[p]) - centres[p] for p in group], axis=0)
+        for pid in group:
+            poses[pid] = Pose(poses[pid].angle, poses[pid].translation + shift)
+            out.centres[board.where[pid]] = centres[pid] + shift
+    return out
+
+
+def _connected(pieces: list[str], seams: list[Seam]) -> list[list[str]]:
+    """Groups of pieces joined by seams."""
+    joined: dict[str, set[str]] = {pid: set() for pid in pieces}
+    for s in seams:
+        a, b = s.tab.rsplit("/", 1)[0], s.blank.rsplit("/", 1)[0]
+        joined[a].add(b)
+        joined[b].add(a)
+    groups, seen = [], set()
+    for root in pieces:
+        if root in seen:
+            continue
+        seen.add(root)
+        group = [root]
+        for pid in group:  # grows while it is walked
+            new = joined[pid] - seen
+            seen |= new
+            group += sorted(new)
+        groups.append(group)
+    return groups
