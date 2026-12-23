@@ -354,3 +354,25 @@ def test_exchange_gains_match_the_total_llr() -> None:
             after = truth_board(frame, kinds, scores, cells | new).total_llr()
             assert after > before
     assert changed
+
+
+def test_improve_moves_a_shifted_block() -> None:
+    """A block that fits in itself lies one cell off, the piece from its other end fills the gap:
+    only the seams at its ends are bad, so its middle has to be taken out as well."""
+    names = "abcdefghij"
+    frame = bd.Frame(1, len(names), frozenset())
+    kinds = {p: ["blank", "tab", "tab", "blank"] for p in names}
+    scores = [
+        PairScore(f"{x}/1", f"{y}/3", 0, 0, 0, 0, 5.0 if ord(y) - ord(x) == 1 else -7.0)
+        for x in names
+        for y in names
+        if x != y
+    ]
+    truth = {(0, c): bd.Placement(p, 0) for c, p in enumerate(names)}
+    cells = {(0, c): bd.Placement(p, 0) for c, p in enumerate("abdefgchij")}
+    start = filled(frame, kinds, scores, cells)
+    near = solver.improve(start, solver.SolverParams(improve_reach=()))
+    assert near.board.cells != truth
+    result = solver.improve(start, solver.SolverParams())
+    assert result.board.cells == truth
+    assert {s.cell for s in result.steps} == set(truth)

@@ -95,6 +95,10 @@ class SolverParams:
     # Improvement rounds (``improve``): pieces at seams with a lower LLR are taken out, trying
     # the thresholds in this order. Empty: no improvement.
     improve_below: tuple[float, ...] = (-6.0, -3.0)
+    # If that no longer helps, pieces up to this many cells around are taken out as well, in this
+    # order: a block of pieces that fit each other but lie some cells off is only held by a few
+    # bad seams at its border.
+    improve_reach: tuple[int, ...] = (1, 2)
     # Only the best runs of all corner starts are improved. Runs from a bad start have hundreds of
     # doubtful cells: improving them takes minutes, and on the 1000 piece map none caught up.
     improve_starts: int = 2
@@ -433,6 +437,18 @@ def doubtful_cells(board: Board, below: float) -> set[Cell]:
     return out
 
 
+def grown(board: Board, cells: set[Cell], reach: int) -> set[Cell]:
+    """Occupied cells at most ``reach`` rows and columns away from ``cells``."""
+    around = range(-reach, reach + 1)
+    return {
+        c
+        for r, k in cells
+        for dr in around
+        for dk in around
+        if (c := (r + dr, k + dk)) in board.cells
+    }
+
+
 def quality(board: Board) -> tuple[int, float]:
     """Order of solutions: more pieces first, then the higher total LLR."""
     return len(board.cells), board.total_llr()
@@ -666,49 +682,58 @@ def improve(result: Result, params: SolverParams) -> Result:
 
     Each gap is filled with the parameters of the run and, if that does not help, without
     lookahead: the other order of placements can escape where the first one repeats its error.
-    If neither helps, pieces are exchanged directly (``best_exchanges``).
+    If neither helps, pieces are exchanged directly (``best_exchanges``), and finally larger and
+    larger surroundings are taken out as well.
     """
-    best = quality(result.board)
     fillers = [params]
     if params.lookahead:
         fillers.append(replace(params, lookahead=False))
     tried: set[tuple[frozenset[Cell], bool]] = set()
-    improved = True
-    while improved:
-        improved = False
-        for below in params.improve_below:
-            doubtful = doubtful_cells(result.board, below)
+
+    def refill(reach: int) -> Result | None:
+        # Around every slightly bad seam it would be half the puzzle: only around the worst.
+        for below in params.improve_below[: 1 if reach else None]:
+            cells = grown(result.board, doubtful_cells(result.board, below), reach)
             for filler in fillers:
-                attempt = (frozenset(doubtful), filler.lookahead)
-                if not doubtful or attempt in tried:
+                attempt = (frozenset(cells), filler.lookahead)
+                if not cells or attempt in tried:
                     continue
                 tried.add(attempt)
-                board = result.board.empty_copy()
-                for cell, placement in result.board.cells.items():
-                    if cell not in doubtful:
-                        board.place(cell, placement)
-                steps = fill(Search(board, filler), filler)
-                value = quality(board)
-                # The margin ignores rounding of the sum, which depends on the order.
-                if value[0] > best[0] or (value[0] == best[0] and value[1] > best[1] + 1e-6):
-                    kept = [s for s in result.steps if s.cell not in doubtful]
-                    unfilled = [c for c in board.frame.cells() if c not in board.cells]
-                    result = Result(board, kept + steps, result.method, unfilled)
-                    best = value
-                    tried.clear()
-                    improved = True
-                    break
-            if improved:
-                break
-        if not improved and params.improve_below:
-            doubtful = doubtful_cells(result.board, params.improve_below[0])
-            new = best_exchanges(result.board, doubtful)
-            if new:
-                result = _apply_exchange(result, new, params)
-                best = quality(result.board)
-                tried.clear()
-                improved = True
+                new = _refilled(result, cells, filler)
+                if _better(new.board, result.board):
+                    return new
+        return None
+
+    def exchange() -> Result | None:
+        new = best_exchanges(result.board, doubtful_cells(result.board, params.improve_below[0]))
+        return _apply_exchange(result, new, params) if new else None
+
+    if not params.improve_below:
+        return result
+    steps = [lambda: refill(0), exchange]
+    steps += [lambda reach=reach: refill(reach) for reach in params.improve_reach]
+    while (new := next((n for step in steps if (n := step()) is not None), None)) is not None:
+        result = new
+        tried.clear()
     return result
+
+
+def _better(a: Board, b: Board) -> bool:
+    qa, qb = quality(a), quality(b)
+    # The margin ignores rounding of the sum, which depends on the order.
+    return qa[0] > qb[0] or (qa[0] == qb[0] and qa[1] > qb[1] + 1e-6)
+
+
+def _refilled(result: Result, cells: set[Cell], params: SolverParams) -> Result:
+    """The result with the pieces on ``cells`` taken out and all gaps filled again."""
+    board = result.board.empty_copy()
+    for cell, placement in result.board.cells.items():
+        if cell not in cells:
+            board.place(cell, placement)
+    kept = [s for s in result.steps if s.cell not in cells]
+    steps = kept + fill(Search(board, params), params)
+    unfilled = [c for c in board.frame.cells() if c not in board.cells]
+    return Result(board, steps, result.method, unfilled)
 
 
 def greedy_from(board: Board, start: Placement | None, params: SolverParams) -> Result:
