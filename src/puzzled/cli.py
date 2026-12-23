@@ -216,6 +216,58 @@ def cmd_groundtruth(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reference(args: argparse.Namespace) -> int:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import cv2
+
+    from puzzled import box, mosaic
+
+    out = args.puzzle_dir / "reference.png"
+    paths = sorted(p for p in args.puzzle_dir.glob(args.scans) if p != out)
+    if not paths:
+        raise puzzle.PuzzleError(f"no scan matches {args.puzzle_dir / args.scans}")
+    if out.exists() and not args.force:
+        raise puzzle.PuzzleError(f"{out} exists (overwrite it with --force)")
+    if not 0 < args.scale <= 1:
+        raise puzzle.PuzzleError("--scale must be in (0, 1]")
+
+    def read(path: Path):
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise puzzle.PuzzleError(f"cannot read {path}")
+        if args.scale == 1:
+            return image
+        return cv2.resize(image, None, fx=args.scale, fy=args.scale, interpolation=cv2.INTER_AREA)
+
+    with ThreadPoolExecutor(4) as pool:
+        tiles = list(pool.map(read, paths))
+    try:
+        result = box.compose(tiles)
+    except (box.BoxError, ValueError) as e:
+        raise puzzle.PuzzleError(str(e)) from None
+    for link in result.stitched.links:
+        names = f"{paths[link.i].name} - {paths[link.j].name}"
+        print(f"  {names}  {link.inliers} matches, rms {link.rms:.2f} px")
+    h, w = result.image.shape[:2]
+    masked = (result.image[..., 3] == 0).mean()
+    print(f"reference {w} x {h} px, turned by {result.angle_deg:.2f} deg, {masked:.1%} masked")
+    if result.margin_px is not None:
+        widths = zip(box.SIDES, result.margin_px, (h, w, h, w), strict=True)
+        text = ", ".join(f"{side} {px:.0f} px ({px / full:.1%})" for side, px, full in widths)
+        print(f"margin    {text}")
+    for warning in result.warnings:
+        print(f"warning: {warning}")
+    cv2_imwrite(out, result.image)
+    print(f"wrote {out}")
+    if args.debug:
+        path = args.puzzle_dir / "work" / "debug" / "reference_scans.jpg"
+        outline = mosaic.draw_tiles(result.stitched, [t.shape[:2] for t in tiles])
+        cv2_imwrite(path, cv2.resize(outline, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA))
+        print(f"wrote {path}")
+    return 0
+
+
 def cmd_match(args: argparse.Namespace) -> int:
     import time
 
@@ -720,6 +772,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("info", help="validate a puzzle directory and show a summary")
     p.add_argument("puzzle_dir", type=Path)
     p.set_defaults(func=cmd_info)
+
+    p = sub.add_parser("reference", help="stitch scans of the box lid into reference.png")
+    p.add_argument("puzzle_dir", type=Path, help="needs no puzzle.toml yet")
+    p.add_argument(
+        "--scans", default="reference-*.png", metavar="GLOB", help="scans (default: %(default)s)"
+    )
+    p.add_argument(
+        "--scale", type=float, default=0.75, help="resize the scans first (default: %(default)s)"
+    )
+    p.add_argument("--force", action="store_true", help="overwrite an existing reference.png")
+    p.add_argument("--debug", action="store_true", help="write work/debug/reference_scans.jpg")
+    p.set_defaults(func=cmd_reference)
 
     p = sub.add_parser("segment", help="find pieces in the scans (phase 1)")
     p.add_argument("puzzle_dir", type=Path)

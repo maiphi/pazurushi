@@ -15,6 +15,11 @@ same resolution, so tiles differ only by a rigid transform (rotation + translati
    farthest from the tile's border. Blending slightly misregistered tiles would blur seams
    and motif.
 
+Cardboard that does not lie flat on the glass is distorted differently in every scan. With
+``warp_degree`` > 0, step 3 is followed by a smooth correction: one polynomial displacement per
+tile, fitted to all links at once and damped, so that a tile stays as it is where no other tile
+says otherwise.
+
 The mosaic has the orientation of tile 0; positions in it are what phase 3 reports.
 """
 
@@ -46,6 +51,15 @@ class MosaicParams:
     mask_erode_px: int = 8
     # Inlier pairs per link used in the global adjustment.
     adjust_points: int = 500
+    # Degree of the polynomial displacement per tile, 0 = rigid tiles. ransac_px must then admit
+    # the distortion.
+    warp_degree: int = 0
+    # Weight of the squared displacement over the whole tile against the squared link residuals.
+    warp_damping: float = 0.05
+    # Choose the tile by the puzzle area (see _composite) or only by the distance to its border.
+    use_foreground: bool = True
+    # A link with a larger RMS after the adjustment gives a warning (px).
+    warn_rms: float = 1.5
 
 
 @dataclass
@@ -67,6 +81,29 @@ class Mosaic:
     transforms: list[np.ndarray]
     links: list[Link]
     warnings: list[str]
+    # Mosaic pixels that lie in at least one tile (255), else 0.
+    covered: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class Warp:
+    """Smooth displacement of a tile, in mosaic pixels as a function of the tile position."""
+
+    size: tuple[int, int]  # tile width, height
+    degree: int
+    coefficients: np.ndarray  # terms x 2
+
+    def __call__(self, points: np.ndarray) -> np.ndarray:
+        inside = np.clip(points, 0, self.size)
+        return _terms(inside, self.size, self.degree) @ self.coefficients
+
+
+def _terms(points: np.ndarray, size: tuple[int, int], degree: int) -> np.ndarray:
+    half = np.array(size, float) / 2
+    u = (points - half) / half
+    return np.stack(
+        [u[:, 0] ** a * u[:, 1] ** b for a in range(degree + 1) for b in range(degree + 1 - a)], 1
+    )
 
 
 def rigid(angle: float, tx: float, ty: float) -> np.ndarray:
@@ -203,8 +240,65 @@ def _adjust(
     return unpack(result.x)
 
 
+def _fit_warps(
+    transforms: list[np.ndarray],
+    links: list[Link],
+    sizes: list[tuple[int, int]],
+    params: MosaicParams,
+) -> list[Warp]:
+    """One displacement per tile such that linked points coincide (robust linear least squares)."""
+    degree = params.warp_degree
+    grids = []
+    for size in sizes:
+        x, y = np.meshgrid(*(np.linspace(0, extent, 12) for extent in size))
+        grids.append(_terms(np.stack([x.ravel(), y.ravel()], 1), size, degree))
+    n, k = len(transforms), grids[0].shape[1]
+    systems = []
+    for link in links:
+        i, j = link.i, link.j
+        a = np.zeros((len(link.points_i), n * k))
+        a[:, i * k : (i + 1) * k] = _terms(link.points_i, sizes[i], degree)
+        a[:, j * k : (j + 1) * k] = -_terms(link.points_j, sizes[j], degree)
+        gap = apply(transforms[j], link.points_j) - apply(transforms[i], link.points_i)
+        systems.append((a, gap))
+    damping = np.zeros((n * k, n * k))
+    for t, grid in enumerate(grids):
+        block = slice(t * k, (t + 1) * k)
+        damping[block, block] = params.warp_damping * grid.T @ grid / len(grid)
+    weights = [np.ones(len(gap)) for _, gap in systems]
+    x = np.zeros((n * k, 2))
+    for _ in range(8):
+        lhs, rhs = damping.copy(), np.zeros((n * k, 2))
+        for (a, gap), w in zip(systems, weights, strict=True):
+            lhs += (a * w[:, None]).T @ a / len(a)
+            rhs += (a * w[:, None]).T @ gap / len(a)
+        x = np.linalg.solve(lhs, rhs)
+        # Cauchy weights: wrong matches pass the wide RANSAC threshold.
+        weights = [1 / (1 + (np.linalg.norm(a @ x - g, axis=1) / 1.5) ** 2) for a, g in systems]
+    return [Warp(sizes[t], degree, x[t * k : (t + 1) * k]) for t in range(n)]
+
+
+def _inverse_maps(m: np.ndarray, warp: Warp, size: tuple[int, int]) -> tuple:
+    """Maps for cv2.remap: the tile position of every mosaic pixel. Calculated on a coarse grid
+    and interpolated, the displacement is smooth."""
+    step = 16
+    gx, gy = np.meshgrid(np.arange(0, size[0] + step, step), np.arange(0, size[1] + step, step))
+    target = np.stack([gx.ravel(), gy.ravel()], 1).astype(float)
+    inverse = cv2.invertAffineTransform(m)
+    p = apply(inverse, target)
+    for _ in range(3):
+        p = apply(inverse, target - warp(p))
+    up = np.array([[step, 0, 0], [0, step, 0]], float)
+    return tuple(
+        cv2.warpAffine(p[:, c].reshape(gx.shape).astype(np.float32), up, size) for c in (0, 1)
+    )
+
+
 def _composite(
-    tiles: list[np.ndarray], transforms: list[np.ndarray], params: MosaicParams
+    tiles: list[np.ndarray],
+    transforms: list[np.ndarray],
+    params: MosaicParams,
+    warps: list[Warp] | None = None,
 ) -> tuple:
     """Every mosaic pixel is taken from the tile where it lies deepest inside that tile's puzzle
     area, so that parts shown dark in one tile (pieces lifted off the glass at the scan border)
@@ -221,7 +315,7 @@ def _composite(
     shifted = []
     image = np.zeros((size[1], size[0], 3), np.uint8)
     best = np.zeros((size[1], size[0]), np.float32)
-    for tile, m in zip(tiles, transforms, strict=True):
+    for t, (tile, m) in enumerate(zip(tiles, transforms, strict=True)):
         m = m.copy()
         m[:, 2] -= lo
         shifted.append(m)
@@ -229,16 +323,24 @@ def _composite(
         inside = np.zeros((h + 2, w + 2), np.uint8)
         inside[1:-1, 1:-1] = 1
         dist = cv2.distanceTransform(inside, cv2.DIST_L2, 5)[1:-1, 1:-1]
-        mask = (foreground_mask(tile, unshrunk) > 0).astype(np.uint8)
-        depth = cv2.distanceTransform(mask * inside[1:-1, 1:-1], cv2.DIST_L2, 5)
-        # Tile distance only breaks ties outside the puzzle area (it is < 1 after scaling).
-        weight = depth + dist / (dist.max() + 1.0)
-        wd = cv2.warpAffine(weight, m, size, flags=cv2.INTER_LINEAR)
-        wi = cv2.warpAffine(tile, m, size, flags=cv2.INTER_LINEAR)
+        if params.use_foreground:
+            mask = (foreground_mask(tile, unshrunk) > 0).astype(np.uint8)
+            depth = cv2.distanceTransform(mask * inside[1:-1, 1:-1], cv2.DIST_L2, 5)
+            # Tile distance only breaks ties outside the puzzle area (it is < 1 after scaling).
+            weight = depth + dist / (dist.max() + 1.0)
+        else:
+            weight = dist
+        if warps is None:
+            wd = cv2.warpAffine(weight, m, size, flags=cv2.INTER_LINEAR)
+            wi = cv2.warpAffine(tile, m, size, flags=cv2.INTER_LINEAR)
+        else:
+            maps = _inverse_maps(m, warps[t], size)
+            wd = cv2.remap(weight, *maps, cv2.INTER_LINEAR)
+            wi = cv2.remap(tile, *maps, cv2.INTER_CUBIC)
         take = wd > best
         image[take] = wi[take]
         best[take] = wd[take]
-    return image, shifted
+    return image, shifted, (best > 0).astype(np.uint8) * 255
 
 
 def stitch(tiles: list[np.ndarray], params: MosaicParams | None = None) -> Mosaic:
@@ -257,14 +359,19 @@ def stitch(tiles: list[np.ndarray], params: MosaicParams | None = None) -> Mosai
     if missing:
         raise ValueError(f"tiles {missing} share no consistent overlap with tile 0")
     transforms = _adjust(initial, links, params)
+    warps = None
+    if params.warp_degree > 0:
+        warps = _fit_warps(transforms, links, [t.shape[1::-1] for t in tiles], params)
     warnings = []
     for link in links:
         d = apply(transforms[link.i], link.points_i) - apply(transforms[link.j], link.points_j)
+        if warps is not None:
+            d += warps[link.i](link.points_i) - warps[link.j](link.points_j)
         link.rms = float(np.sqrt(np.mean(np.sum(d**2, axis=1))))
-        if link.rms > params.ransac_px / 2:
+        if link.rms > params.warn_rms:
             warnings.append(f"tiles {link.i}-{link.j}: residual {link.rms:.2f} px after adjustment")
-    image, transforms = _composite(tiles, transforms, params)
-    return Mosaic(image=image, transforms=transforms, links=links, warnings=warnings)
+    image, transforms, covered = _composite(tiles, transforms, params, warps)
+    return Mosaic(image, transforms, links, warnings, covered)
 
 
 def draw_tiles(mosaic: Mosaic, shapes: list[tuple[int, int]]) -> np.ndarray:

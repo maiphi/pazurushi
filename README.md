@@ -7,6 +7,7 @@ See [docs/plan.md](docs/plan.md).
 
 ```
 uv sync --extra gui
+uv run puzzled reference data/<puzzle>  # optional: stitch reference-*.png (box lid) into reference.png
 uv run puzzled init data/<puzzle>   # create puzzle.toml, then edit it
 uv run puzzled info data/<puzzle>
 uv run pytest
