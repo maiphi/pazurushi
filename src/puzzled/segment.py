@@ -4,10 +4,11 @@ Pieces lie on a dark background. Per scan:
 
 1. Foreground mask from the brightest colour channel (dark motif areas are mostly not black in all
    channels) with a threshold relative to the local background: the scanner's illumination varies
-   smoothly across the bed by more than the contrast of the darkest motif areas.
+   smoothly across the bed by more than the contrast of the darkest motif areas. Close to bright
+   motif the threshold is higher, because white areas cast a faint halo onto the background.
 2. Connected components; holes are filled, dust is dropped, pieces that touch each other in a
-   narrow bridge are separated, components touching the scan border or with suspicious area are
-   reported.
+   narrow bridge are separated, pieces cut off by the scan border are dropped and reported,
+   components with suspicious area are reported.
 3. Sub-pixel contour per piece: marching squares at half the local edge height, i.e. halfway
    between the background level and the piece's intensity just inside the edge. A fixed level
    would shift the contour depending on local contrast (bright motif vs. dark motif at the edge).
@@ -43,6 +44,13 @@ class SegmentParams:
     threshold_offset: float = 10.0
     # Absolute threshold on a uniform background; overrides the automatic one when set.
     threshold: float | None = None
+    # The threshold is at least this fraction of the brightest motif within halo_px. Dark motif
+    # next to white reaches down to about 0.1, halos of the scanner up to about 0.05.
+    halo_ratio: float = 0.06
+    halo_px: int = 30
+    # A piece at the scan border is kept if at most this length (px) of its outline is cut off.
+    # For a tab bulb this means that less than one pixel is missing.
+    max_border_cut_px: float = 12.0
     # The background model is fitted to pixels at most this far above the background peak.
     background_range: float = 20.0
     # Gaussian sigma (px) applied before thresholding and contour extraction.
@@ -169,7 +177,7 @@ def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResul
     # Brightness above the local background.
     smooth = cv2.GaussianBlur(v.astype(np.float32) - local, (0, 0), params.blur_sigma)
 
-    binary = (smooth > offset).astype(np.uint8)
+    binary = (smooth > np.maximum(offset, _halo_level(smooth, params))).astype(np.uint8)
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     # Fill holes: draw every external outline filled.
     outlines, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -205,7 +213,9 @@ def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResul
         if area < params.min_area_ratio * median_area:
             continue
         cx, cy = x + bw / 2, y + bh / 2
-        if x == 0 or y == 0 or x + bw == w or y + bh == h:
+        if (x == 0 or y == 0 or x + bw == w or y + bh == h) and _is_cut_off(
+            smooth, labels, label, offset, params
+        ):
             warnings.append(f"tray {tray}: piece at ({cx:.0f}, {cy:.0f}) touches the scan border")
             continue
         if area > params.max_area_ratio * median_area:
@@ -244,6 +254,29 @@ def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResul
             )
         )
     return ScanResult(tray, background, threshold, pieces, warnings)
+
+
+def _halo_level(smooth: np.ndarray, params: SegmentParams) -> np.ndarray:
+    """Brightness up to which a pixel may be the halo of bright motif nearby."""
+    size = 2 * params.halo_px + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    # Blurred first, so that single bright dust specks do not count.
+    return params.halo_ratio * cv2.dilate(cv2.GaussianBlur(smooth, (0, 0), 2.0), kernel)
+
+
+def _is_cut_off(
+    smooth: np.ndarray, labels: np.ndarray, label: int, offset: float, params: SegmentParams
+) -> bool:
+    """Whether a relevant part of a component at the scan border is outside the scan.
+
+    The blur alone makes the mask of a piece touch the border from one or two pixels away.
+    """
+    contour = _subpixel_contour(smooth, (labels == label).astype(np.uint8), offset, params)
+    h, w = smooth.shape
+    outside = (contour <= 0) | (contour >= (w - 1, h - 1))
+    # The cut runs along x at the top and bottom border and along y at the left and right one.
+    cuts = [contour[outside[:, 1 - axis], axis] for axis in (0, 1)]
+    return any(c.size > 0 and np.ptp(c) > params.max_border_cut_px for c in cuts)
 
 
 def _label_boxes(labels: np.ndarray) -> dict[int, tuple[int, int, int, int, int]]:

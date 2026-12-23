@@ -116,14 +116,7 @@ def cmd_sides(args: argparse.Namespace) -> int:
 
     pz = puzzle.load(args.puzzle_dir)
     pieces = segment.load(pz)
-    params = sides.SidesParams()
-    results = []
-    failed = {}
-    for piece in pieces:
-        try:
-            results.append(sides.analyze_piece(piece, params))
-        except sides.SidesError as e:
-            failed[piece.id] = str(e)
+    results, failed = sides.analyze_pieces(pieces, sides.SidesParams())
     sides.save(pz, results, failed)
 
     found = sides.counts(results)

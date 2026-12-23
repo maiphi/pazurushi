@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import pytest
 import synth
@@ -88,3 +90,32 @@ def test_expected_counts() -> None:
     assert (c[sides.CORNER], c[sides.EDGE], c[sides.INTERIOR]) == (4, 12, 8)
     assert c[sides.TAB] == c[sides.BLANK] == 38
     assert c[sides.FLAT] == 20
+
+
+def test_body_far_below_the_median_is_searched_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    piece, correct, _ = analyze(["tab", "blank", "tab", "blank"], 0.0)
+    ids = ["a", "b", "c"]
+    pieces = [dataclasses.replace(piece, id=i) for i in ids]
+    center = correct.corners.mean(axis=0)
+    small = dataclasses.replace(correct, corners=center + 0.7 * (correct.corners - center))
+    calls = []
+
+    def fake(p, params, min_body=0.0):
+        calls.append((p.id, min_body))
+        return dataclasses.replace(small if p.id == "b" and min_body == 0.0 else correct, id=p.id)
+
+    monkeypatch.setattr(sides, "analyze_piece", fake)
+    results, failed = sides.analyze_pieces(pieces, PARAMS)
+    assert not failed
+    assert [r.id for r in results] == ids
+    assert all(np.allclose(r.corners, correct.corners) for r in results)
+    assert [i for i, bound in calls if bound > 0] == ["b"]
+
+
+def test_lower_bound_on_the_body_is_respected() -> None:
+    piece, ps, _ = analyze(["tab", "blank", "tab", "blank"], 0.0)
+    body = sides.polygon_area(ps.corners)
+    again = sides.analyze_piece(piece, PARAMS, 0.9 * body)
+    np.testing.assert_allclose(again.corners, ps.corners)
+    with pytest.raises(sides.SidesError):
+        sides.analyze_piece(piece, PARAMS, 1.5 * body)

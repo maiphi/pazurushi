@@ -21,10 +21,11 @@ so ``angle_deg`` is the orientation of the best-fitting rectangle: the mean of t
 directions, each reduced by its nominal multiple of 90 degrees.
 """
 
+import contextlib
 import itertools
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -56,6 +57,9 @@ class SidesParams:
     # The body rectangle covers at least this fraction of the piece area (four large tabs leave
     # about two thirds). Rejects a rectangle around half of the piece.
     min_body_ratio: float = 0.55
+    # The body rectangle covers at least this fraction of the puzzle's median body rectangle
+    # (correct ones: 0.77 and more; rectangles between tab necks: about 0.6).
+    min_typical_ratio: float = 0.7
     # A side is flat if its maximum deviation from the chord is below this fraction of its length.
     flat_ratio: float = 0.1
 
@@ -201,12 +205,14 @@ def rectangle_cost(quad: np.ndarray) -> float:
     return float(angle_cost + side_cost)
 
 
-def find_corners(points: np.ndarray, arm: int, params: SidesParams) -> tuple[list[int], float]:
+def find_corners(
+    points: np.ndarray, arm: int, params: SidesParams, min_body: float = 0.0
+) -> tuple[list[int], float]:
     costs = corner_costs(points, arm, params)
     candidates = candidate_indices(costs, window=arm, limit=params.max_candidates)
     if len(candidates) < 4:
         raise SidesError(f"only {len(candidates)} corner candidates")
-    min_area = params.min_body_ratio * polygon_area(points)
+    min_area = max(params.min_body_ratio * polygon_area(points), min_body)
     best: tuple[float, tuple[int, ...]] | None = None
     for combo in itertools.combinations(candidates, 4):
         if polygon_area(points[list(combo)]) < min_area:
@@ -276,11 +282,12 @@ def piece_kind(kinds: list[str]) -> str:
     return INVALID
 
 
-def analyze_piece(piece: Piece, params: SidesParams) -> PieceSides:
+def analyze_piece(piece: Piece, params: SidesParams, min_body: float = 0.0) -> PieceSides:
+    """Corners and sides of a piece whose body rectangle covers at least ``min_body`` px^2."""
     contour = piece.contour
     points = smooth_closed(resample(contour, params.step_px), params.smooth_sigma)
     arm = max(3, int(round(params.arm_ratio * math.sqrt(piece.area_px) / params.step_px)))
-    idx, cost = find_corners(points, arm, params)
+    idx, cost = find_corners(points, arm, params, min_body)
     corners = np.array([refine_corner(points, i, arm) for i in idx])
 
     # Split indices in the original contour: nearest original point to each refined corner.
@@ -315,6 +322,35 @@ def analyze_piece(piece: Piece, params: SidesParams) -> PieceSides:
         cost=cost,
         sides=sides,
     )
+
+
+def analyze_pieces(
+    pieces: list[Piece], params: SidesParams
+) -> tuple[list[PieceSides], dict[str, str]]:
+    """All pieces of a puzzle: (results, reason per failed piece).
+
+    Pieces of one puzzle have similar body rectangles. Those far below the median are searched
+    again with a lower bound and more corner candidates (a rounded corner may rank behind the tab
+    necks); if that finds nothing, the first result is kept.
+    """
+    wider = replace(params, max_candidates=2 * params.max_candidates)
+    results: list[PieceSides] = []
+    failed: dict[str, str] = {}
+    for piece in pieces:
+        try:
+            results.append(analyze_piece(piece, params))
+        except SidesError as e:
+            failed[piece.id] = str(e)
+    if not results:
+        return results, failed
+    bodies = [polygon_area(r.corners) for r in results]
+    min_body = params.min_typical_ratio * float(np.median(bodies))
+    by_id = {p.id: p for p in pieces}
+    for k, body in enumerate(bodies):
+        if body < min_body:
+            with contextlib.suppress(SidesError):
+                results[k] = analyze_piece(by_id[results[k].id], wider, min_body)
+    return results, failed
 
 
 # --- checks against the grid -----------------------------------------------------------------

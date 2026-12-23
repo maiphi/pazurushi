@@ -142,3 +142,22 @@ def test_dark_motif_on_uneven_background() -> None:
     )
     assert len(result.pieces) == 1
     assert result.pieces[0].area_px == pytest.approx(200 * 200, rel=0.02)
+
+
+def test_halo_of_white_piece_is_not_foreground() -> None:
+    img = blank_scan()
+    img[100:300, 280:300] += 13  # halo to the right of the piece
+    cv2.rectangle(img, (100, 100), (279, 299), (250, 250, 250), cv2.FILLED)
+    result = segment.segment_scan(img, "T1", PARAMS)
+    assert len(result.pieces) == 1
+    assert result.pieces[0].area_px == pytest.approx(180 * 200, rel=0.01)
+
+
+@pytest.mark.parametrize(("center_y", "kept"), [(61.5, True), (57.0, False)])
+def test_piece_next_to_scan_border(center_y: float, kept: bool) -> None:
+    """A piece one pixel away from the border is complete although its blur reaches it."""
+    img = blank_scan()
+    draw_disc(img, (200, center_y), 60.0, (200, 200, 200))
+    result = segment.segment_scan(img, "T1", PARAMS)
+    assert len(result.pieces) == kept
+    assert len(result.warnings) == (not kept)
