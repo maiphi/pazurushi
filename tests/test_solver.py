@@ -258,3 +258,57 @@ def test_parallel_corner_starts_give_the_same_result(monkeypatch) -> None:
     parallel = solver.solve(board)
     assert parallel.board.cells == serial.board.cells
     assert [s.confidence for s in parallel.steps[1:]] == [s.confidence for s in serial.steps[1:]]
+
+
+def filled(frame, kinds, scores, cells):
+    """Result of a finished run with the given placements."""
+    board = truth_board(frame, kinds, scores, cells)
+    steps = [solver.Step(c, p, 0.0, 1.0, []) for c, p in cells.items()]
+    return solver.Result(board, steps, "greedy")
+
+
+def test_improve_takes_back_wrong_pieces() -> None:
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=2)
+    truth_llr = truth_board(frame, kinds, scores, truth).total_llr()
+    # Two interior pieces exchanged, each in a rotation that fits the side kinds.
+    options = [
+        (a, b, pa, pb)
+        for a in truth
+        for b in truth
+        if a < b and frame.flat_sides(a) == frame.flat_sides(b) == 0
+        for pa in [bd.Placement(truth[b].piece, r) for r in range(4)]
+        for pb in [bd.Placement(truth[a].piece, r) for r in range(4)]
+        if np.isfinite(truth_board(frame, kinds, scores, truth | {a: pa, b: pb}).total_llr())
+    ]
+    assert options
+    a, b, pa, pb = options[0]
+    start = filled(frame, kinds, scores, truth | {a: pa, b: pb})
+    for params in (
+        solver.SolverParams(improve_below=(0.0,)),
+        solver.SolverParams(improve_below=(0.0,), lookahead=True),
+    ):
+        result = solver.improve(start, params)
+        assert result.board.cells == truth
+        assert result.board.total_llr() == pytest.approx(truth_llr)
+        assert {s.cell for s in result.steps} == set(truth)
+    assert solver.improve(start, solver.SolverParams(improve_below=())) is start
+
+
+def test_exchange_moves_pairs_of_neighbours() -> None:
+    """Two pairs exchanged as a whole: any single exchange breaks the seam inside a pair."""
+    frame = bd.Frame(1, 6, frozenset())
+    kinds = {p: ["blank", "tab", "tab", "blank"] for p in "abcdef"}
+    scores = [
+        PairScore(f"{x}/1", f"{y}/3", 0, 0, 0, 0, 5.0 if ord(y) - ord(x) == 1 else -5.0)
+        for x in "abcdef"
+        for y in "abcdef"
+        if x != y
+    ]
+    truth = {(0, c): bd.Placement(p, 0) for c, p in enumerate("abcdef")}
+    cells = {(0, c): bd.Placement(p, 0) for c, p in enumerate("cdabef")}
+    board = truth_board(frame, kinds, scores, cells)
+    # Only one cell of each pair lies at a doubtful seam.
+    new = solver.best_exchange(board, {(0, 1), (0, 2)})
+    assert new is not None
+    assert board.cells == cells  # unchanged
+    assert cells | new == truth

@@ -20,6 +20,10 @@ If pieces are missing, "this cell stays empty" competes with the pieces (``Board
 is never placed: it lowers the confidence of pieces that fit badly, so the holes are left over
 at the end.
 
+The greedy run never takes a piece back, so one wrong piece leaves a trail: it is missing at its
+own cell, where another wrong piece ends up. ``improve`` therefore takes out all pieces at bad
+seams and around unfilled cells and fills the gaps again, as long as the result gets better.
+
 ``assist`` runs the assisted mode against a simulated user (ground truth) and counts the
 suggestions the user had to reject.
 """
@@ -29,7 +33,7 @@ import math
 import os
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -85,6 +89,9 @@ class SolverParams:
     deep_top: int = 5
     # Extra factor on the term of loops with two unknown cells (noisier than single ones).
     deep_weight: float = 1.0
+    # Improvement rounds (``improve``): pieces at seams with a lower LLR are taken out, trying
+    # the thresholds in this order. Empty: no improvement.
+    improve_below: tuple[float, ...] = (-6.0, -3.0)
 
 
 class Candidates:
@@ -335,6 +342,182 @@ def method_name(params: SolverParams) -> str:
     return "lookahead" if params.lookahead else "greedy"
 
 
+def fill(search: Search, params: SolverParams) -> list[Step]:
+    """Fill the board greedily, the most certain cell first."""
+    steps = []
+    while (found := search.best()) is not None:
+        cell, hyps = found
+        h = hyps[0]
+        search.place(cell, h.placement)
+        steps.append(
+            Step(cell, h.placement, h.llr, h.confidence, hyps[1 : 1 + params.alternatives])
+        )
+    return steps
+
+
+def doubtful_cells(board: Board, below: float) -> set[Cell]:
+    """Occupied cells at a seam with an LLR lower than ``below``, and those next to an empty cell
+    if more cells are empty than pieces are missing."""
+    out = set()
+    for cell, placement in board.cells.items():
+        for d in (1, 2):
+            n = neighbour(cell, d)
+            other = board.cells.get(n)
+            if other is not None and board.seam_llr(placement, d, other) < below:
+                out |= {cell, n}
+    empty = [c for c in board.frame.cells() if c not in board.cells]
+    if len(empty) > sum(board.missing.values()):
+        around = {neighbour(c, d) for c in empty for d in STEP}
+        out |= {c for c in around if c in board.cells}
+    return out
+
+
+def quality(board: Board) -> tuple[int, float]:
+    """Order of solutions: more pieces first, then the higher total LLR."""
+    return len(board.cells), board.total_llr()
+
+
+def _exchanged(
+    board: Board, a: tuple[Cell, ...], b: tuple[Cell, ...]
+) -> dict[Cell, Placement] | None:
+    """Best placements after exchanging the pieces of two blocks of the same shape, or None if the
+    side kinds do not allow it. Single pieces may turn, larger blocks keep their rotation."""
+    moves = [(board.cells[s], d) for s, d in zip(a + b, b + a, strict=True)]
+    turns = range(4) if len(a) == 1 else (0,)
+    out: dict[Cell, Placement] = {}
+    removed = {c: board.remove(c) for c in a + b}
+    try:
+        for placement, target in moves:
+            options = [Placement(placement.piece, (placement.rotation + r) % 4) for r in turns]
+            best = max(options, key=lambda q: board.placement_llr(target, q))
+            if board.placement_llr(target, best) == -math.inf:
+                return None
+            board.place(target, best)
+            out[target] = best
+        return out
+    finally:
+        for c in out:
+            board.remove(c)
+        for c, placement in removed.items():
+            board.place(c, placement)
+
+
+def _local_llr(board: Board, cells: tuple[Cell, ...]) -> float:
+    """Part of the total LLR that depends on the pieces on ``cells``."""
+    removed = {}
+    total = 0.0
+    for c in cells:
+        placement = board.remove(c)
+        total += board.placement_llr(c, placement)
+        removed[c] = placement
+    for c, placement in removed.items():
+        board.place(c, placement)
+    return total
+
+
+def best_exchange(board: Board, doubtful: set[Cell]) -> dict[Cell, Placement] | None:
+    """Exchange of two pieces on doubtful cells, or of two pairs of neighbours with at least one
+    doubtful cell each, that raises the total LLR most. Pairs matter where similar pieces were
+    placed together: exchanging only one of them would look worse."""
+    blocks: list[list[tuple[Cell, ...]]] = [[(c,) for c in sorted(doubtful)]]
+    for d in (1, 2):
+        pairs = {(c, neighbour(c, d)) for c in doubtful}
+        pairs |= {(neighbour(c, (d + 2) % 4), c) for c in doubtful}
+        blocks.append(sorted(p for p in pairs if p[0] in board.cells and p[1] in board.cells))
+    best: tuple[float, dict[Cell, Placement]] | None = None
+    for group in blocks:
+        for i, a in enumerate(group):
+            for b in group[i + 1 :]:
+                if set(a) & set(b) or any(
+                    board.frame.flat_sides(x) != board.frame.flat_sides(y)
+                    for x, y in zip(a, b, strict=True)
+                ):
+                    continue
+                new = _exchanged(board, a, b)
+                if new is None:
+                    continue
+                before = _local_llr(board, a + b)
+                old = {c: board.remove(c) for c in a + b}
+                for c, placement in new.items():
+                    board.place(c, placement)
+                gain = _local_llr(board, a + b) - before
+                for c in a + b:
+                    board.remove(c)
+                for c, placement in old.items():
+                    board.place(c, placement)
+                if gain > 1e-6 and (best is None or gain > best[0]):
+                    best = (gain, new)
+    return None if best is None else best[1]
+
+
+def _apply_exchange(result: Result, new: dict[Cell, Placement], params: SolverParams) -> Result:
+    board = result.board.empty_copy()
+    for cell, placement in result.board.cells.items():
+        board.place(cell, new.get(cell, placement))
+    search = Search(board, params)
+    steps = [s for s in result.steps if s.cell not in new]
+    for cell, placement in new.items():
+        # Confidence as if the piece was placed last.
+        search.remove(cell)
+        hyps = search.hypotheses(cell)
+        chosen = next((h for h in hyps if h.placement == placement), None)
+        others = [h for h in hyps if h.placement != placement][: params.alternatives]
+        llr = board.placement_llr(cell, placement)
+        steps.append(Step(cell, placement, llr, chosen.confidence if chosen else 0.0, others))
+        search.place(cell, placement)
+    return Result(board, steps, result.method, result.unfilled)
+
+
+def improve(result: Result, params: SolverParams) -> Result:
+    """Take out the pieces at doubtful cells and fill the gaps again until nothing gets better.
+
+    Each gap is filled with the parameters of the run and, if that does not help, without
+    lookahead: the other order of placements can escape where the first one repeats its error.
+    If neither helps, pieces are exchanged directly (``best_exchange``).
+    """
+    best = quality(result.board)
+    fillers = [params]
+    if params.lookahead:
+        fillers.append(replace(params, lookahead=False))
+    tried: set[tuple[frozenset[Cell], bool]] = set()
+    improved = True
+    while improved:
+        improved = False
+        for below in params.improve_below:
+            doubtful = doubtful_cells(result.board, below)
+            for filler in fillers:
+                attempt = (frozenset(doubtful), filler.lookahead)
+                if not doubtful or attempt in tried:
+                    continue
+                tried.add(attempt)
+                board = result.board.empty_copy()
+                for cell, placement in result.board.cells.items():
+                    if cell not in doubtful:
+                        board.place(cell, placement)
+                steps = fill(Search(board, filler), filler)
+                value = quality(board)
+                # The margin ignores rounding of the sum, which depends on the order.
+                if value[0] > best[0] or (value[0] == best[0] and value[1] > best[1] + 1e-6):
+                    kept = [s for s in result.steps if s.cell not in doubtful]
+                    unfilled = [c for c in board.frame.cells() if c not in board.cells]
+                    result = Result(board, kept + steps, result.method, unfilled)
+                    best = value
+                    tried.clear()
+                    improved = True
+                    break
+            if improved:
+                break
+        if not improved and params.improve_below:
+            doubtful = doubtful_cells(result.board, params.improve_below[0])
+            new = best_exchange(result.board, doubtful)
+            if new is not None:
+                result = _apply_exchange(result, new, params)
+                best = quality(result.board)
+                tried.clear()
+                improved = True
+    return result
+
+
 def greedy_from(board: Board, start: Placement | None, params: SolverParams) -> Result:
     """Greedy run from ``start`` in the top left cell, or without a start from the cells the
     prior claims (``board.prior`` required)."""
@@ -343,16 +526,10 @@ def greedy_from(board: Board, start: Placement | None, params: SolverParams) -> 
     if start is not None:
         search.place((0, 0), start)
         steps.append(Step((0, 0), start, 0.0, float("nan"), []))
-    while (found := search.best()) is not None:
-        cell, hyps = found
-        h = hyps[0]
-        search.place(cell, h.placement)
-        steps.append(
-            Step(cell, h.placement, h.llr, h.confidence, hyps[1 : 1 + params.alternatives])
-        )
+    steps += fill(search, params)
     b = search.board
     unfilled = [c for c in b.frame.cells() if c not in b.cells]
-    return Result(b, steps, method_name(params), unfilled)
+    return improve(Result(b, steps, method_name(params), unfilled), params)
 
 
 def corner_starts(board: Board) -> list[Placement]:
@@ -384,7 +561,7 @@ def solve(board: Board, params: SolverParams | None = None) -> Result:
         with ProcessPoolExecutor(workers) as pool:
             n = len(starts)
             runs = list(pool.map(greedy_from, [board] * n, starts, [params] * n))
-    return max(runs, key=lambda r: (len(r.board.cells), r.board.total_llr()))
+    return max(runs, key=lambda r: quality(r.board))
 
 
 # --- assisted mode with a simulated user ------------------------------------------------------
