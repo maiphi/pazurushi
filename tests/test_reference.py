@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 
 import cv2
@@ -90,3 +91,12 @@ def test_pieces_on_masked_areas_stay_unlocated(tmp_path: Path) -> None:
     assert len(loc.placements) + len(loc.unlocated) == len(all_sides)
     ev = reference.evaluate(loc, truth)
     assert not ev.wrong
+
+
+def test_first_index_without_border_pieces() -> None:
+    """Pieces without a flat side cannot lie in the first or last column."""
+    assert reference._first_index(np.arange(5, 9), 6, Counter()) == (4, True)
+    first, certain = reference._first_index(np.arange(5, 8), 6, Counter())
+    assert first in (3, 4)
+    assert not certain
+    assert reference._first_index(np.arange(5, 9), 6, Counter({5: 3, 4: 1})) == (5, True)

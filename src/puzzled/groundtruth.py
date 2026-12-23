@@ -8,6 +8,8 @@ Every piece is located in the assembled scan by template matching (same scale, s
 and rotation are unknown):
 
 1. Coarse search on a downscaled image for the 4 orientations of the canonically oriented piece.
+   Pieces without texture (white border, empty sea) are searched by their outline instead: the
+   template then includes a narrow dark ring around the piece, which fits the seams.
 2. Refinement at full resolution: position and a small residual angle (pieces are not exact
    rectangles and the assembled puzzle may lie slightly rotated).
 
@@ -16,6 +18,9 @@ the assembled scan (corner i of one side on corner i+1 of the other, since all c
 clockwise). This needs no grid assumption and yields the (piece, side) pairs used to evaluate
 matching. Grid cells are derived from the neighbour graph afterwards.
 
+Pieces that contradict the grid (two on one cell, tab on tab, no connection) are taken out and
+assigned to the cells left empty, see ``repair``. This concerns pieces without texture.
+
 A pose maps crop coordinates p of a piece to assembled coordinates:
 ``R(angle_deg) @ (p - center) + position``, with R rotating counter-clockwise on screen (OpenCV
 convention) and center the mean of the piece's 4 refined corners.
@@ -23,12 +28,16 @@ convention) and center the mean of the piece's 4 refined corners.
 
 import json
 import math
+import multiprocessing
+import os
 from collections import deque
-from dataclasses import dataclass
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import cv2
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
 from puzzled import sides as sides_mod
@@ -41,6 +50,8 @@ SOLUTION_FILE = "solution.json"
 # Version 2: list of images (tiles) with their transforms into the mosaic.
 FORMAT_VERSION = 2
 READABLE_VERSIONS = (1, 2)
+# Below this number of pieces, starting worker processes does not pay off.
+PARALLEL_MIN_PIECES = 50
 
 
 @dataclass(frozen=True)
@@ -52,6 +63,14 @@ class GroundTruthParams:
     angle_step_deg: float = 0.25
     # The piece mask is eroded by this many px so that seams in the assembled scan are ignored.
     mask_erode_px: int = 3
+    # Pieces whose brightness varies less than this (standard deviation) are located by their
+    # outline: the mask is widened by outline_px and the coarse search uses a smaller factor,
+    # because the seams are only one or two px wide.
+    min_texture: float = 10.0
+    outline_px: int = 2
+    outline_coarse_factor: int = 2
+    # repair: search range around the expected centre of an empty cell.
+    repair_margin_px: float = 15.0
     # Corners of adjacent sides must coincide within this fraction of the median side length.
     corner_tolerance: float = 0.12
     # Matches with a lower normalized correlation are reported.
@@ -91,7 +110,10 @@ def transform(points: np.ndarray, center: np.ndarray, angle_deg: float, position
 def _template(
     crop_bgra: np.ndarray, center: np.ndarray, angle_deg: float, erode_px: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Rotated piece image and mask on a square canvas; returns (bgr, mask, canvas centre)."""
+    """Rotated piece image and mask on a square canvas; returns (bgr, mask, canvas centre).
+
+    A negative ``erode_px`` widens the mask into the dark background around the piece.
+    """
     h, w = crop_bgra.shape[:2]
     size = int(math.ceil(math.hypot(w, h))) + 2
     half = np.array([size / 2, size / 2])
@@ -99,9 +121,10 @@ def _template(
     m[:, 2] += half - center
     warped = cv2.warpAffine(crop_bgra, m, (size, size), flags=cv2.INTER_LINEAR)
     mask = (warped[:, :, 3] > 250).astype(np.uint8)
-    if erode_px > 0:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1, 2 * erode_px + 1))
-        mask = cv2.erode(mask, k)
+    if erode_px != 0:
+        size = 2 * abs(erode_px) + 1
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        mask = cv2.erode(mask, k) if erode_px > 0 else cv2.dilate(mask, k)
     ys, xs = np.nonzero(mask)
     y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
     bgr = np.ascontiguousarray(warped[y0:y1, x0:x1, :3])
@@ -156,9 +179,24 @@ def locate_piece(
     if best is None:
         raise ValueError(f"{ps.id}: piece larger than the assembled scan")
     _, coarse_angle, coarse_loc = best
+    pose = refine_pose(assembled, crop_bgra, ps, coarse_angle, coarse_loc, 2 * f + 2, params)
+    if pose is None:
+        raise ValueError(f"{ps.id}: refinement window outside the assembled scan")
+    return pose
 
-    # Fine: residual angle and position at full resolution in a window around the coarse hit.
-    margin = 2 * f + 2
+
+def refine_pose(
+    assembled: np.ndarray,
+    crop_bgra: np.ndarray,
+    ps: PieceSides,
+    coarse_angle: float,
+    coarse_loc: np.ndarray,
+    margin: float,
+    params: GroundTruthParams,
+) -> Pose | None:
+    """Residual angle and position at full resolution, within ``margin`` px of the template
+    position ``coarse_loc``; None if the window lies outside the scan."""
+    center = ps.corners.mean(axis=0)
     best_fine = None
     steps = int(round(params.angle_range_deg / params.angle_step_deg))
     for i in range(-steps, steps + 1):
@@ -176,7 +214,7 @@ def locate_piece(
         if best_fine is None or score > best_fine[0]:
             best_fine = (score, angle, loc + (x0, y0) + tcenter)
     if best_fine is None:
-        raise ValueError(f"{ps.id}: refinement window outside the assembled scan")
+        return None
     score, angle, position = best_fine
     return Pose(
         id=ps.id,
@@ -263,6 +301,124 @@ def grid_cells(
     return cells, warnings
 
 
+def contradicting_pieces(
+    poses: dict[str, Pose],
+    all_sides: dict[str, PieceSides],
+    pairs: list[tuple[str, int, str, int]],
+) -> tuple[set[str], dict[str, tuple[int, int]]]:
+    """Pieces that contradict the grid, and the cells of all others."""
+    neighbours: dict[str, set[str]] = {pid: set() for pid in poses}
+    suspects = set()
+    for a, i, b, j in pairs:
+        neighbours[a].add(b)
+        neighbours[b].add(a)
+        if {all_sides[a].sides[i].kind, all_sides[b].sides[j].kind} != {
+            sides_mod.TAB,
+            sides_mod.BLANK,
+        }:
+            suspects |= {a, b}
+    components: list[set[str]] = []
+    left = set(poses)
+    while left:
+        component, stack = set(), [min(left)]
+        while stack:
+            pid = stack.pop()
+            if pid not in component:
+                component.add(pid)
+                stack += neighbours[pid] - component
+        components.append(component)
+        left -= component
+    main = max(components, key=len)
+    suspects |= set(poses) - main
+    cells, _ = grid_cells(
+        {pid: pose for pid, pose in poses.items() if pid in main},
+        [pair for pair in pairs if pair[0] in main],
+    )
+    by_cell: dict[tuple[int, int], list[str]] = {}
+    for pid, cell in cells.items():
+        by_cell.setdefault(cell, []).append(pid)
+    for pids in by_cell.values():
+        if len(pids) > 1:
+            suspects.update(pids)
+    return suspects, {pid: cell for pid, cell in cells.items() if pid not in suspects}
+
+
+def repair(
+    pieces_dir: Path,
+    assembled: np.ndarray,
+    poses: dict[str, Pose],
+    all_sides: dict[str, PieceSides],
+    pairs: list[tuple[str, int, str, int]],
+    params: GroundTruthParams,
+) -> dict[str, Pose]:
+    """New poses for the pieces that contradict the grid.
+
+    Each of them is compared with the scan at every cell that is empty without them, in the
+    rotations that fit the puzzle border and the kinds of the neighbouring sides. The assignment
+    with the highest sum of scores wins.
+    """
+    suspects, cells = contradicting_pieces(poses, all_sides, pairs)
+    if not suspects or len(cells) < 6:
+        return {}
+    at = {cell: pid for pid, cell in cells.items()}
+    r0, c0 = min(r for r, _ in at), min(c for _, c in at)
+    rows, cols = 1 + max(r for r, _ in at), 1 + max(c for _, c in at)
+    empty = [(r, c) for r in range(r0, rows) for c in range(c0, cols) if (r, c) not in at]
+    known = np.array(list(at), float)
+    centers = np.array([poses[pid].corners.mean(axis=0) for pid in at.values()])
+    tree = cKDTree(known)
+    # Per empty cell: expected centre and required side kind per direction (None = unknown).
+    expected, required = [], []
+    for r, c in empty:
+        # Local affine map from cells to positions: assembled puzzles are slightly distorted.
+        _, idx = tree.query((r, c), k=min(16, len(known)))
+        a = np.column_stack([known[idx], np.ones(len(idx))])
+        expected.append(np.array([r, c, 1.0]) @ np.linalg.lstsq(a, centers[idx], rcond=None)[0])
+        kinds: dict[int, str | None] = {}
+        for d, (dr, dc) in _DIRECTION_STEP.items():
+            n = (r + dr, c + dc)
+            other = at.get(n)
+            if not (r0 <= n[0] < rows and c0 <= n[1] < cols):
+                kinds[d] = sides_mod.FLAT
+            elif other is None:
+                kinds[d] = None
+            else:
+                facing = next(i for i in range(4) if side_direction(poses[other], i) == (d + 2) % 4)
+                kind = all_sides[other].sides[facing].kind
+                kinds[d] = {sides_mod.TAB: sides_mod.BLANK, sides_mod.BLANK: sides_mod.TAB}.get(
+                    kind, sides_mod.FLAT
+                )
+        required.append(kinds)
+
+    outline = replace(params, mask_erode_px=-params.outline_px)
+    ordered = sorted(suspects)
+    score = np.full((len(ordered), len(empty)), -10.0)
+    found: dict[tuple[int, int], Pose] = {}
+    for n, pid in enumerate(ordered):
+        ps = all_sides[pid]
+        crop = cv2.imread(str(pieces_dir / f"{pid}.png"), cv2.IMREAD_UNCHANGED)
+        for k in range(4):
+            # Turned by angle_deg, side 0 is on top; 90 degrees more move it to the left.
+            angle = ps.angle_deg + 90.0 * k
+            facing = {d: ps.sides[(d + k) % 4].kind for d in range(4)}
+            _, _, tcenter = _template(crop, ps.corners.mean(axis=0), angle, outline.mask_erode_px)
+            for m, (center, kinds) in enumerate(zip(expected, required, strict=True)):
+                fits = all(
+                    facing[d] == kind if kind else facing[d] != sides_mod.FLAT
+                    for d, kind in kinds.items()
+                )
+                if not fits:
+                    continue
+                pose = refine_pose(
+                    assembled, crop, ps, angle, center - tcenter, params.repair_margin_px, outline
+                )
+                if pose is not None and pose.score > score[n, m]:
+                    score[n, m] = pose.score
+                    found[n, m] = pose
+    assigned = zip(*linear_sum_assignment(score, maximize=True), strict=True)
+    return {ordered[n]: found[n, m] for n, m in assigned if (n, m) in found}
+
+
 def check(
     puzzle: Puzzle,
     poses: dict[str, Pose],
@@ -297,6 +453,71 @@ def check(
     return warnings
 
 
+def texture(crop_bgra: np.ndarray, erode_px: int) -> float:
+    """Standard deviation of the piece's brightness, without its cut edge and scan noise."""
+    size = 2 * erode_px + 3
+    mask = cv2.erode((crop_bgra[:, :, 3] > 250).astype(np.uint8), np.ones((size, size), np.uint8))
+    gray = cv2.cvtColor(crop_bgra[:, :, :3], cv2.COLOR_BGR2GRAY)
+    values = cv2.GaussianBlur(gray, (0, 0), 1.5)[mask > 0]
+    return float(values.std()) if values.size else 0.0
+
+
+class _Locator:
+    """Locates pieces in one assembled scan; the downscaled scans are prepared once."""
+
+    def __init__(self, pieces_dir: Path, assembled: np.ndarray, params: GroundTruthParams):
+        self.pieces_dir = pieces_dir
+        self.assembled = assembled
+        self.textured = params
+        self.outline = replace(
+            params, coarse_factor=params.outline_coarse_factor, mask_erode_px=-params.outline_px
+        )
+        self.small = {
+            f: cv2.resize(assembled, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+            for f in {params.coarse_factor, params.outline_coarse_factor}
+        }
+
+    def __call__(self, ps: PieceSides) -> Pose:
+        crop = cv2.imread(str(self.pieces_dir / f"{ps.id}.png"), cv2.IMREAD_UNCHANGED)
+        plain = texture(crop, self.textured.mask_erode_px) < self.textured.min_texture
+        params = self.outline if plain else self.textured
+        return locate_piece(self.assembled, self.small[params.coarse_factor], crop, ps, params)
+
+
+# Locator of a worker process, see _init_worker.
+_worker_locator: _Locator | None = None
+
+
+def _init_worker(*args) -> None:
+    global _worker_locator
+    # The processes already use all cores.
+    cv2.setNumThreads(1)
+    _worker_locator = _Locator(*args)
+
+
+def _locate_in_worker(ps: PieceSides) -> Pose:
+    assert _worker_locator is not None
+    return _worker_locator(ps)
+
+
+def locate_pieces(
+    pieces_dir: Path, all_sides: list[PieceSides], assembled: np.ndarray, params: GroundTruthParams
+) -> dict[str, Pose]:
+    workers = max(1, (os.cpu_count() or 1) - 2)
+    if workers == 1 or len(all_sides) < PARALLEL_MIN_PIECES:
+        poses = list(map(_Locator(pieces_dir, assembled, params), all_sides))
+    else:
+        # Not forked: OpenCV's threads may be running already.
+        with ProcessPoolExecutor(
+            workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_worker,
+            initargs=(pieces_dir, assembled, params),
+        ) as pool:
+            poses = list(pool.map(_locate_in_worker, all_sides, chunksize=4))
+    return {pose.id: pose for pose in poses}
+
+
 def solve(
     puzzle: Puzzle,
     pieces: list[Piece],
@@ -304,16 +525,14 @@ def solve(
     assembled: np.ndarray,
     params: GroundTruthParams,
 ) -> Solution:
-    f = params.coarse_factor
-    small = cv2.resize(assembled, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
     by_id = {ps.id: ps for ps in all_sides}
-    poses = {}
-    for piece in pieces:
-        if piece.id not in by_id:
-            continue
-        crop = cv2.imread(str(puzzle.pieces_dir / f"{piece.id}.png"), cv2.IMREAD_UNCHANGED)
-        poses[piece.id] = locate_piece(assembled, small, crop, by_id[piece.id], params)
+    present = [by_id[piece.id] for piece in pieces if piece.id in by_id]
+    poses = locate_pieces(puzzle.pieces_dir, present, assembled, params)
     pairs = find_pairs(poses, by_id, params.corner_tolerance)
+    repaired = repair(puzzle.pieces_dir, assembled, poses, by_id, pairs, params)
+    if repaired:
+        poses |= repaired
+        pairs = find_pairs(poses, by_id, params.corner_tolerance)
     cells, warnings = grid_cells(poses, pairs)
     warnings += check(puzzle, poses, by_id, pairs, cells, params)
     return Solution(poses=poses, pairs=pairs, cells=cells, warnings=warnings)

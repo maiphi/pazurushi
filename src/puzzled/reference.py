@@ -239,6 +239,19 @@ def side_direction(corners: np.ndarray, side: int, grid_angle_deg: float) -> int
     return int(round((grid_angle_deg - angle) / 90.0)) % 4
 
 
+def _first_index(raw: np.ndarray, count: int, votes: Counter[int]) -> tuple[int, bool]:
+    """Raw index of column (row) 0 and whether it is certain.
+
+    Without votes of border pieces, no located piece has a flat side in this direction, so all of
+    them lie in the inner columns 1 .. count - 2.
+    """
+    if votes:
+        return votes.most_common(1)[0][0], True
+    highest = int(raw.min()) - 1
+    lowest = int(raw.max()) - (count - 2)
+    return (lowest + highest) // 2, lowest == highest
+
+
 def fit_grid(
     placements: list[Placement], all_sides: dict[str, PieceSides], rows: int, cols: int
 ) -> tuple[Grid, list[str]]:
@@ -294,11 +307,13 @@ def fit_grid(
             else:
                 col_votes[c - (cols - 1)] += 1
     from_border = (bool(col_votes), bool(row_votes))
-    col0 = col_votes.most_common(1)[0][0] if col_votes else int(col_raw.min())
-    row0 = row_votes.most_common(1)[0][0] if row_votes else int(row_raw.min())
-    for name, votes in (("column", col_votes), ("row", row_votes)):
-        if not votes:
-            warnings.append(f"no border piece located: grid {name}s counted from the extent")
+    col0, cols_known = _first_index(col_raw, cols, col_votes)
+    row0, rows_known = _first_index(row_raw, rows, row_votes)
+    for name, votes, known in (("column", col_votes, cols_known), ("row", row_votes, rows_known)):
+        if not votes and not known:
+            warnings.append(
+                f"no border piece located in {name} direction: grid {name}s are ambiguous"
+            )
         elif len(votes) > 1:
             warnings.append(f"border pieces disagree on the grid {name} offset: {dict(votes)}")
     origin = (col0 + phase_u) * width * u + (row0 + phase_v) * height * v
@@ -343,11 +358,9 @@ def locate(
     matcher.add([descriptors])
     matcher.train()
 
-    crops = {}
     fits = {}
     for ps in all_sides:
         crop = cv2.imread(str(puzzle.pieces_dir / f"{ps.id}.png"), cv2.IMREAD_UNCHANGED)
-        crops[ps.id] = crop
         fits[ps.id] = match_piece(crop, ref_points, matcher, params)
 
     scales = [_similarity_parts(m)[0] for m, n in fits.values() if n >= params.scale_inliers]
@@ -385,12 +398,14 @@ def locate(
         resized = cv2.resize(
             reference, None, fx=1 / scale, fy=1 / scale, interpolation=cv2.INTER_AREA
         )
-        gt_params = groundtruth.GroundTruthParams()
-        f = gt_params.coarse_factor
-        small = cv2.resize(resized, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+        # The reference shows no seams, so pieces without texture have no outline to search for.
+        gt_params = groundtruth.GroundTruthParams(min_texture=0.0)
+        poses = groundtruth.locate_pieces(
+            puzzle.pieces_dir, [sides_by_id[pid] for pid in weak], resized, gt_params
+        )
         for pid in weak:
             ps = sides_by_id[pid]
-            pose = groundtruth.locate_piece(resized, small, crops[pid], ps, gt_params)
+            pose = poses[pid]
             center = ps.corners.mean(axis=0)
             rot = groundtruth.rotation(pose.angle_deg)
             # Pose (piece scale) -> reference: crop point p maps to scale * (R (p - c) + pos).

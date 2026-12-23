@@ -50,3 +50,56 @@ def test_ground_truth_end_to_end(tmp_path: Path) -> None:
     assert math.isclose(
         loaded.poses[pieces[0].id].angle_deg, solution.poses[pieces[0].id].angle_deg
     )
+
+
+def test_repair_puts_misplaced_pieces_on_the_empty_cells(tmp_path: Path) -> None:
+    rows, cols = 3, 4
+    kinds = {}
+    for r in range(rows):
+        for c in range(cols):
+            top = "flat" if r == 0 else "blank"
+            right = "flat" if c == cols - 1 else "tab"
+            bottom = "flat" if r == rows - 1 else "tab"
+            left = "flat" if c == 0 else "blank"
+            kinds[f"{r}{c}"] = [top, right, bottom, left]
+    outlines = {
+        pid: synth.piece_outline(k, 100, 100, 0, (100 + 100 * int(pid[1]), 100 + 100 * int(pid[0])))
+        for pid, k in kinds.items()
+    }
+    # A white puzzle: thin dark seams are the only structure.
+    image = np.full((400, 500, 3), 5, np.uint8)
+    for outline, _ in outlines.values():
+        cv2.fillPoly(image, [np.round(outline).astype(np.int32)], (240, 240, 240))
+    for outline, _ in outlines.values():
+        cv2.polylines(image, [np.round(outline).astype(np.int32)], True, (40, 40, 40), 1)
+
+    all_sides, poses = {}, {}
+    for pid, (outline, corners) in outlines.items():
+        x, y = np.floor(outline.min(axis=0) - 5).astype(int)
+        w, h = np.ceil(outline.max(axis=0) + 5).astype(int) - (x, y)
+        alpha = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(alpha, [np.round(outline - (x, y)).astype(np.int32)], 255)
+        crop = np.dstack([np.where(alpha > 0, 240, 5).astype(np.uint8)] * 3 + [alpha])
+        cv2.imwrite(str(tmp_path / f"{pid}.png"), crop)
+        all_sides[pid] = sides.PieceSides(
+            pid,
+            "",
+            corners - (x, y),
+            0.0,
+            0.0,
+            [sides.Side(k, 0, 0, 100.0, 0.0) for k in kinds[pid]],
+        )
+        poses[pid] = groundtruth.Pose(pid, tuple(corners.mean(axis=0)), 0.0, 1.0, corners)
+    truth = {pid: np.array(pose.position) for pid, pose in poses.items()}
+    # One piece lies on top of another one.
+    poses["11"] = groundtruth.Pose("11", poses["12"].position, 0.0, 0.9, poses["12"].corners)
+
+    params = groundtruth.GroundTruthParams()
+    pairs = groundtruth.find_pairs(poses, all_sides, params.corner_tolerance)
+    suspects, _ = groundtruth.contradicting_pieces(poses, all_sides, pairs)
+    assert suspects == {"11", "12"}
+    repaired = groundtruth.repair(tmp_path, image, poses, all_sides, pairs, params)
+    assert set(repaired) == suspects
+    # Both pieces have the same shape here, so only the set of positions is determined.
+    found = sorted(tuple(np.round(p.position)) for p in repaired.values())
+    np.testing.assert_allclose(found, sorted(tuple(truth[p]) for p in suspects), atol=2)

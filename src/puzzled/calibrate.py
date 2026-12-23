@@ -176,12 +176,20 @@ def fit(x: np.ndarray, y: np.ndarray, features: tuple[str, ...], reg: float = 1.
 
 
 def cross_validated_llr(
-    x: np.ndarray, y: np.ndarray, groups: np.ndarray, features: tuple[str, ...], reg: float = 1.0
+    x: np.ndarray,
+    y: np.ndarray,
+    groups: np.ndarray,
+    features: tuple[str, ...],
+    reg: float = 1.0,
+    max_folds: int = 50,
 ) -> np.ndarray:
-    """Out-of-fold LLR for every sample; one fold per group (e.g. per tab side)."""
+    """Out-of-fold LLR for every sample; groups (e.g. the pairs of a tab side) are never split.
+    One fold per group, or ``max_folds`` folds of several groups if there are more."""
     out = np.empty(len(y))
-    for g in np.unique(groups):
-        test = groups == g
+    _, folds = np.unique(groups, return_inverse=True)
+    folds = folds % max_folds
+    for fold in np.unique(folds):
+        test = folds == fold
         model = fit(x[~test], y[~test], features, reg)
         out[test] = model.llr(x[test])
     return out
