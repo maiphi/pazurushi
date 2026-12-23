@@ -115,31 +115,29 @@ class Prior:
 
     A located piece is at its cell and rotation with probability P (``reliability``), else
     anywhere: LLR log(P * 4N) there and log((1 - P) * 4N / (4N - 1)) elsewhere, N cells. An
-    unlocated piece is at a cell no located piece claims with probability 1 - eps (eps: the
-    mean unreliability of the claims, since a wrong claim frees a cell for an unlocated
-    piece), uniform within each group, any rotation.
+    unlocated piece is at a cell in proportion to the probability that no located piece is there,
+    the product of 1 - P over the pieces that claim it: 1 for unclaimed cells. Any rotation.
     """
 
     cells: int
     located: dict[str, PiecePrior]
     at: dict[Cell, list[str]] = field(init=False)
-    claimed_llr: float = field(init=False)
-    unclaimed_llr: float = field(init=False)
+    _claimed_llr: dict[Cell, float] = field(init=False)
+    _unclaimed_llr: float = field(init=False)
 
     def __post_init__(self) -> None:
         at: dict[Cell, list[str]] = defaultdict(list)
         for pid, p in self.located.items():
             at[p.cell].append(pid)
         self.at = dict(at)
-        n, m = self.cells, len(self.at)
-        if self.located and m < n:
-            mean = sum(p.reliability for p in self.located.values()) / len(self.located)
-            eps = min(max(1.0 - mean, 1e-6), 0.5)
-            self.claimed_llr = math.log(eps * n / m)
-            self.unclaimed_llr = math.log((1.0 - eps) * n / (n - m))
-        else:
-            # All cells claimed (or none): nothing to say about unlocated pieces.
-            self.claimed_llr = self.unclaimed_llr = 0.0
+        left = {
+            cell: max(math.prod(1.0 - self.located[pid].reliability for pid in pids), 1e-6)
+            for cell, pids in self.at.items()
+        }
+        # Claims outside the grid make this more than the number of cells.
+        free = max(self.cells - len(left), 0) + sum(left.values())
+        self._unclaimed_llr = math.log(self.cells / free)
+        self._claimed_llr = {cell: self._unclaimed_llr + math.log(v) for cell, v in left.items()}
 
     def llr(self, cell: Cell, placement: Placement) -> float:
         p = self.located.get(placement.piece)
@@ -151,7 +149,7 @@ class Prior:
         return math.log((1.0 - p.reliability) * places / (places - 1))
 
     def unlocated_llr(self, cell: Cell) -> float:
-        return self.claimed_llr if cell in self.at else self.unclaimed_llr
+        return self._claimed_llr.get(cell, self._unclaimed_llr)
 
     def rotated(self, rows: int) -> "Prior":
         """The prior for the board turned by 90 degrees clockwise (``rows`` before turning)."""

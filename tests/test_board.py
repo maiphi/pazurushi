@@ -149,8 +149,13 @@ def test_prior_llr_values() -> None:
     )
     # Unlocated pieces: likely at the two unclaimed cells, unlikely at claimed ones.
     lost = truth[(0, 0)].piece
-    assert inner.llr((1, 1), bd.Placement(lost, 0)) == pytest.approx(math.log(0.99 * n / 2))
-    assert inner.llr((0, 1), bd.Placement(lost, 0)) == pytest.approx(math.log(0.01 * n / 10))
+    assert inner.llr((1, 1), bd.Placement(lost, 0)) == pytest.approx(math.log(n / 2.1))
+    assert inner.llr((0, 1), bd.Placement(lost, 0)) == pytest.approx(math.log(0.01 * n / 2.1))
+    # Two claims leave less room than one, a weak claim more than a strong one.
+    claims = {"x": (0, 0, 0.9), "y": (0, 0, 0.5), "z": (0, 1, 0.2)}
+    mixed = bd.Prior(4, {q: bd.PiecePrior((r, c), 0, rel) for q, (r, c, rel) in claims.items()})
+    weights = [math.exp(mixed.unlocated_llr(c)) for c in ((0, 0), (0, 1), (1, 0), (1, 1))]
+    assert weights == pytest.approx([4 * v / 2.85 for v in (0.05, 0.8, 1.0, 1.0)])
     # Probabilities over all cells stay normalized for an unlocated piece.
     total = sum(math.exp(inner.unlocated_llr(c)) for c in frame.cells()) / n
     assert total == pytest.approx(1.0)
@@ -169,7 +174,7 @@ def test_prior_turns_with_the_board() -> None:
             board.prior_llr(board.where[p.piece], board.cells[board.where[p.piece]])
         )
     assert board.total_llr() == pytest.approx(
-        5.0 * 17 + 9 * math.log(0.99 * 48) + 3 * math.log(0.99 * 12 / 3)
+        5.0 * 17 + 9 * math.log(0.99 * 48) + 3 * math.log(12 / 3.09)
     )
 
 

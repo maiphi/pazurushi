@@ -470,6 +470,8 @@ def cmd_score(args: argparse.Namespace) -> int:
 def cmd_locate(args: argparse.Namespace) -> int:
     import time
 
+    import numpy as np
+
     from puzzled import groundtruth, reference, sides
 
     pz = puzzle.load(args.puzzle_dir)
@@ -497,7 +499,10 @@ def cmd_locate(args: argparse.Namespace) -> int:
     if visible is not None:
         print(f"masked    {(visible == 0).mean():.1%} of the reference")
     if loc.unlocated:
-        print(f"unlocated {len(loc.unlocated)} on masked areas: {', '.join(loc.unlocated)}")
+        print(f"unlocated {len(loc.unlocated)} without a clear cell: {', '.join(loc.unlocated)}")
+    if loc.cell_model:
+        m = loc.cell_model
+        print(f"cells     correlation weight {m.weight:.1f}, masked cells count as {m.masked:.2f}")
     print(f"scale     {loc.scale:.4f} (reference px per scan px)")
     if loc.grid:
         g = loc.grid
@@ -517,6 +522,12 @@ def cmd_locate(args: argparse.Namespace) -> int:
             f"within 1 cell {ev.near}/{ev.pieces}, rotation {ev.rotation}/{ev.pieces}"
         )
         print(f"truth     by features: cell {ev.confident_cell}/{ev.confident}")
+        wrong_ids = {w[0] for w in ev.wrong}
+        rated = [p for p in placements if p.reliability is not None]
+        if rated:
+            conf = np.array([p.reliability for p in rated])
+            right = np.array([p.id not in wrong_ids for p in rated], float)
+            print_calibration(conf, right, "truth", "probability by correlation")
         if ev.wrong:
             listed = ", ".join(f"{pid} {got} != {exp} ({m})" for pid, got, exp, m in ev.wrong)
             print(f"wrong     {listed}")

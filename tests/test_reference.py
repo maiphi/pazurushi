@@ -3,6 +3,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 import synth
 
 from puzzled import groundtruth, puzzle, reference, segment, sides
@@ -100,3 +101,53 @@ def test_first_index_without_border_pieces() -> None:
     assert first in (3, 4)
     assert not certain
     assert reference._first_index(np.arange(5, 9), 6, Counter({5: 3, 4: 1})) == (5, True)
+
+
+def test_cell_model_probabilities_match_the_hit_rate() -> None:
+    """Pieces whose correlations are drawn from a known model: the fit finds its weight, and the
+    best cells are right as often as their probability says."""
+    rng = np.random.default_rng(5)
+    true = reference.CellModel(weight=15.0, masked=0.3)
+    shape = (600, 8, 9, 4)
+    ncc = rng.normal(0.3, 0.15, shape)
+    visible = np.ones(shape)
+    visible[:, :2, :3] = 0.0
+    allowed = np.ones(shape, bool)
+    allowed[:, 0] = False
+    p = true.probabilities(ncc, visible, allowed)
+    assert p.sum(axis=(1, 2, 3)) == pytest.approx(1.0)
+    assert not p[:, 0].any()
+    flat = p.reshape(len(p), -1)
+    cells = np.array([rng.choice(flat.shape[1], p=q) for q in flat])
+    truth = np.column_stack(np.unravel_index(cells, shape[1:]))
+    model = reference.fit_cell_model(ncc[:400], visible[:400], allowed[:400], truth[:400])
+    assert model.weight == pytest.approx(15.0, rel=0.15)
+    assert model.masked == pytest.approx(0.3, abs=0.05)
+    q = model.probabilities(ncc[400:], visible[400:], allowed[400:]).reshape(200, -1)
+    assert q.max(axis=1).mean() == pytest.approx((q.argmax(axis=1) == cells[400:]).mean(), abs=0.1)
+    few = reference.fit_cell_model(ncc[:5], visible[:5], allowed[:5], truth[:5])
+    assert few == reference.CellModel()
+
+
+def test_correlation_in_cells_finds_every_piece(tmp_path: Path) -> None:
+    """All pieces but one treated as if they had no features."""
+    pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
+    loc = reference.locate(pz, all_sides, assembled)
+    first = all_sides[0]
+    found, model = reference.locate_in_cells(
+        pz,
+        all_sides[1:],
+        [(first, loc.placements[first.id])],
+        assembled,
+        None,
+        loc.scale,
+        loc.grid,
+        reference.ReferenceParams(),
+    )
+    assert model == reference.CellModel()
+    assert len(found) == len(all_sides) - 1
+    for pid, p in found.items():
+        by_features = loc.placements[pid]
+        assert (p.cell, p.rotation) == (by_features.cell, by_features.rotation)
+        assert 0.1 <= p.reliability <= 1.0
+        assert np.abs(p.corners - by_features.corners).max() < 0.15 * loc.grid.width

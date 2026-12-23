@@ -397,7 +397,8 @@ def repair(
     jobs = [(all_sides[pid], expected, required) for pid in ordered]
     score = np.full((len(ordered), len(empty)), -10.0)
     found: dict[tuple[int, int], Pose] = {}
-    tried = _in_workers(_poses_at_cells, jobs, (pieces_dir, assembled, params), REPAIR_MIN_PIECES)
+    args = (pieces_dir, assembled, params)
+    tried = in_workers(_poses_at_cells, jobs, _Locator, args, REPAIR_MIN_PIECES)
     for n, poses_at in enumerate(tried):
         for m, pose in poses_at.items():
             score[n, m] = pose.score
@@ -508,34 +509,34 @@ def _poses_at_cells(locator: _Locator, job: tuple) -> dict[int, Pose]:
     return out
 
 
-# Locator of a worker process, see _init_worker.
-_worker_locator: _Locator | None = None
+# Shared state of a worker process, see _init_worker.
+_worker_state = None
 
 
-def _init_worker(*args) -> None:
-    global _worker_locator
+def _init_worker(create, args: tuple) -> None:
+    global _worker_state
     # The processes already use all cores.
     cv2.setNumThreads(1)
-    _worker_locator = _Locator(*args)
+    _worker_state = create(*args)
 
 
 def _call_in_worker(function, job):
-    assert _worker_locator is not None
-    return function(_worker_locator, job)
+    return function(_worker_state, job)
 
 
-def _in_workers(function, jobs: list, locator_args: tuple, min_jobs: int) -> list:
-    """``function(locator, job)`` for all jobs, in worker processes from ``min_jobs`` jobs on."""
+def in_workers(function, jobs: list, create, args: tuple, min_jobs: int) -> list:
+    """``function(state, job)`` for all jobs, in worker processes from ``min_jobs`` jobs on. The
+    state ``create(*args)``, e.g. prepared images, is made once per process."""
     workers = min(len(jobs), max(1, (os.cpu_count() or 1) - 2))
     if workers <= 1 or len(jobs) < min_jobs:
-        locator = _Locator(*locator_args)
-        return [function(locator, job) for job in jobs]
+        state = create(*args)
+        return [function(state, job) for job in jobs]
     # Not forked: OpenCV's threads may be running already.
     with ProcessPoolExecutor(
         workers,
         mp_context=multiprocessing.get_context("spawn"),
         initializer=_init_worker,
-        initargs=locator_args,
+        initargs=(create, args),
     ) as pool:
         chunksize = max(1, min(4, len(jobs) // (4 * workers)))
         return list(pool.map(_call_in_worker, repeat(function), jobs, chunksize=chunksize))
@@ -545,7 +546,7 @@ def locate_pieces(
     pieces_dir: Path, all_sides: list[PieceSides], assembled: np.ndarray, params: GroundTruthParams
 ) -> dict[str, Pose]:
     args = (pieces_dir, assembled, params)
-    poses = _in_workers(_locate, all_sides, args, PARALLEL_MIN_PIECES)
+    poses = in_workers(_locate, all_sides, _Locator, args, PARALLEL_MIN_PIECES)
     return {pose.id: pose for pose in poses}
 
 
