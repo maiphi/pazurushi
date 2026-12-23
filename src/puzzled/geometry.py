@@ -18,6 +18,8 @@ Additional filters:
 
 * Topology: a side next to a flat side lies on the puzzle border; its neighbour must also lie on
   the border, with the flat side on the opposite end (because of the reversed traversal).
+* Coarse alignment: with few points and for all blanks of a tab at once; only the best pairs of
+  every side are aligned exactly.
 * Features: a compact shape descriptor (chord length, depth, widths and centres at several
   heights of the tab-like profile) for a cheap pre-selection in large puzzles.
 """
@@ -26,6 +28,7 @@ import json
 import math
 import os
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import numpy as np
@@ -59,6 +62,12 @@ class MatchParams:
     prefilter: int = 0
     # Correspondences within this distance of the target curve's ends are ignored by ICP (px).
     end_trim_px: float = 3.0
+    # Coarse pass: every compatible pair is aligned with ``coarse_points`` points of the blank;
+    # only pairs among the ``refine`` best of their tab or blank are aligned with all points
+    # (0: all pairs). On the 1000 piece map 60 loses none of the 20 best per side, 40 a few.
+    refine: int = 60
+    coarse_points: int = 40
+    coarse_iterations: int = 8
     # score = curve RMS + corner_weight * corner RMS
     corner_weight: float = 0.5
 
@@ -252,36 +261,102 @@ def match_pair(tab: SideCurve, blank: SideCurve, tab_tree: cKDTree, params: Matc
     )
 
 
+def coarse_scores(tab: SideCurve, blanks: list[SideCurve], params: MatchParams) -> np.ndarray:
+    """Approximate ``Match.score`` of a tab with many blanks: the ICP of ``match_pair`` for all
+    blanks at once, with a fixed number of iterations, few points per blank and only the
+    distances from the blank to the tab."""
+    target = tab.points
+    tree = cKDTree(target)
+    normals = _normals(target)
+    end = max(1, int(round(params.end_trim_px / params.step_px)))
+    n = params.coarse_points
+    moved = np.stack(
+        [-b.points[::-1][np.linspace(0, len(b.points) - 1, n).round().astype(int)] for b in blanks]
+    )
+    corners = np.zeros((len(blanks), 2, 2))
+    corners[:, 1, 0] = [b.length / 2 for b in blanks]
+    corners[:, 0, 0] = -corners[:, 1, 0]
+    for _ in range(params.coarse_iterations):
+        _, idx = tree.query(moved)
+        inner = ((idx >= end) & (idx < len(target) - end)).astype(float)
+        nrm = normals[idx]
+        c = moved.mean(axis=1, keepdims=True)
+        p = moved - c
+        a = np.concatenate([(p[..., 0] * nrm[..., 1] - p[..., 1] * nrm[..., 0])[..., None], nrm], 2)
+        b = np.einsum("ijk,ijk->ij", target[idx] - moved, nrm)
+        aw = a * inner[..., None]
+        # The small diagonal keeps degenerate cases solvable.
+        lhs = aw.transpose(0, 2, 1) @ a + 1e-6 * np.eye(3)
+        x = np.linalg.solve(lhs, np.einsum("ijk,ij->ik", aw, b)[..., None])[..., 0]
+        cos, sin = np.cos(x[:, 0]), np.sin(x[:, 0])
+        # Transposed rotation, for points as rows.
+        rot_t = np.stack([np.stack([cos, sin], -1), np.stack([-sin, cos], -1)], 1)
+        shift = c + x[:, None, 1:]
+        moved = p @ rot_t + shift
+        corners = (corners - c) @ rot_t + shift
+    dist, _ = tree.query(moved)
+    tab_corners = np.array([[-tab.length / 2, 0.0], [tab.length / 2, 0.0]])
+    corner_rms = np.sqrt(np.mean(np.sum((corners - tab_corners) ** 2, axis=2), axis=1))
+    return np.sqrt(np.mean(dist**2, axis=1)) + params.corner_weight * corner_rms
+
+
+def _coarse_row(job: tuple[SideCurve, list[SideCurve], MatchParams]) -> np.ndarray:
+    tab, blanks, params = job
+    out = np.full(len(blanks), np.inf)
+    fits = [i for i, b in enumerate(blanks) if compatible(tab, b)]
+    if fits:
+        out[fits] = coarse_scores(tab, [blanks[i] for i in fits], params)
+    return out
+
+
+def _best_pairs(scores: np.ndarray, keep: int) -> np.ndarray:
+    """Mask of the entries among the ``keep`` lowest of their row or their column."""
+    mask = np.zeros(scores.shape, bool)
+    for axis in (0, 1):
+        k = min(keep, scores.shape[axis])
+        best = np.argpartition(scores, k - 1, axis=axis).take(range(k), axis=axis)
+        np.put_along_axis(mask, best, True, axis=axis)
+    return mask & np.isfinite(scores)
+
+
 def _match_tab(job: tuple[SideCurve, list[SideCurve], MatchParams]) -> list[Match]:
     tab, blanks, params = job
     tree = cKDTree(tab.points)
     return [match_pair(tab, b, tree, params) for b in blanks if compatible(tab, b)]
 
 
+def _run(function, jobs: list, pool: ProcessPoolExecutor | None) -> list:
+    if pool is None:
+        return [function(job) for job in jobs]
+    return list(pool.map(function, jobs, chunksize=4))
+
+
 def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
-    """All compatible tab/blank pairs (or the feature-preselected ones), best first."""
+    """Compatible tab/blank pairs, best first: those preselected by the coarse pass, or by the
+    features (``params.prefilter``), or all of them (``params.refine`` = 0)."""
     tabs = [c for c in curves if c.kind == sides_mod.TAB]
     blanks = [c for c in curves if c.kind == sides_mod.BLANK]
     if not tabs or not blanks:
         return []
-    candidates: dict[str, list[SideCurve]] = {}
+    if 0 < params.refine < params.keep:
+        raise ValueError(f"refine ({params.refine}) must not be less than keep ({params.keep})")
+    candidates = [blanks] * len(tabs)
     if params.prefilter > 0:
         tree = cKDTree(np.array([b.features for b in blanks]))
         k = min(params.prefilter, len(blanks))
-        for t in tabs:
-            _, idx = tree.query(t.features, k=k)
-            candidates[t.key] = [blanks[i] for i in np.atleast_1d(idx)]
-    else:
-        candidates = {t.key: blanks for t in tabs}
+        candidates = [
+            [blanks[i] for i in np.atleast_1d(tree.query(t.features, k=k)[1])] for t in tabs
+        ]
 
-    jobs = [(t, candidates[t.key], params) for t in tabs]
     workers = max(1, (os.cpu_count() or 1) - 2)
-    if workers == 1 or sum(len(c) for c in candidates.values()) < PARALLEL_MIN_PAIRS:
-        results = map(_match_tab, jobs)
-        matches = [m for part in results for m in part]
-    else:
-        with ProcessPoolExecutor(workers) as pool:
-            matches = [m for part in pool.map(_match_tab, jobs, chunksize=4) for m in part]
+    parallel = workers > 1 and sum(map(len, candidates)) >= PARALLEL_MIN_PAIRS
+    with ProcessPoolExecutor(workers) if parallel else nullcontext() as pool:
+        if params.prefilter <= 0 and 0 < params.refine < max(len(tabs), len(blanks)):
+            jobs = [(t, blanks, params) for t in tabs]
+            chosen = _best_pairs(np.array(_run(_coarse_row, jobs, pool)), params.refine)
+            candidates = [[blanks[i] for i in np.flatnonzero(row)] for row in chosen]
+        jobs = [(t, c, params) for t, c in zip(tabs, candidates, strict=True)]
+        matches = [m for part in _run(_match_tab, jobs, pool) for m in part]
     matches.sort(key=lambda m: m.score)
     return matches
 

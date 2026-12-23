@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -128,3 +129,22 @@ def test_save_load_and_evaluate(tmp_path) -> None:
     assert ev.top(1) == 1.0
     assert ev.mutual_best == 2
     assert ev.false_mutual_best == 0
+
+
+def test_coarse_pass_keeps_the_best_candidates() -> None:
+    rng = np.random.default_rng(3)
+    curves = []
+    for n in range(40):
+        shape = synth.TabShape.random(rng)
+        length = rng.uniform(140, 160)
+        curves.append(curve("tab", shape, length, piece=f"T{n}"))
+        curves.append(curve("blank", shape, length + rng.normal(0, 1), piece=f"B{n}"))
+    every = geometry.ranked(geometry.match_all(curves, replace(PARAMS, refine=0)))
+    few = replace(PARAMS, refine=12, keep=4)
+    matches = geometry.match_all(curves, few)
+    assert len(matches) < 40 * 40
+    chosen = geometry.ranked(matches)
+    for key, matches in every.items():
+        assert chosen[key][:4] == matches[:4]
+    with pytest.raises(ValueError):
+        geometry.match_all(curves, replace(PARAMS, refine=5, keep=20))

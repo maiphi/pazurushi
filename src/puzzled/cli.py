@@ -232,7 +232,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     geometry.save(pz, matches, params.keep)
     tabs = sum(c.kind == sides.TAB for c in curves)
     print(
-        f"matched   {tabs} tabs x {len(curves) - tabs} blanks: {len(matches)} compatible pairs "
+        f"matched   {tabs} tabs x {len(curves) - tabs} blanks: {len(matches)} pairs aligned "
         f"in {elapsed:.1f} s"
     )
 
