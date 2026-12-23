@@ -24,6 +24,9 @@ The greedy run never takes a piece back, so one wrong piece leaves a trail: it i
 own cell, where another wrong piece ends up. ``improve`` therefore takes out all pieces at bad
 seams and around unfilled cells and fills the gaps again, as long as the result gets better.
 
+``resolve`` adapts a full solution to the decisions of a user (``Constraints``): confirmed pieces
+stay where they are and rejected placements are not used again.
+
 ``assist`` runs the assisted mode against a simulated user (ground truth) and counts the
 suggestions the user had to reject.
 """
@@ -32,6 +35,7 @@ import json
 import math
 import os
 from collections import defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -40,13 +44,15 @@ from itertools import repeat
 import numpy as np
 
 from puzzled import sides as sides_mod
-from puzzled.board import STEP, Board, Cell, Placement, neighbour, piece_class
+from puzzled.board import STEP, Board, Cell, Frame, Placement, neighbour, piece_class
 from puzzled.puzzle import Puzzle
 
 SOLUTION_FILE = "solution.json"
 FORMAT_VERSION = 1
 # Below this number of pieces, starting worker processes for the corner starts does not pay off.
 PARALLEL_MIN_PIECES = 100
+# Bad seams up to this many cells from a change can be its consequence (``improve``).
+CHANGE_REACH = 3
 
 
 @dataclass
@@ -102,6 +108,17 @@ class SolverParams:
     # Only the best runs of all corner starts are improved. Runs from a bad start have hundreds of
     # doubtful cells: improving them takes minutes, and on the 1000 piece map none caught up.
     improve_starts: int = 2
+
+
+@dataclass(frozen=True)
+class Constraints:
+    """Decisions of the user that the solver must not change."""
+
+    locked: frozenset[Cell] = frozenset()  # cells whose piece stays
+    excluded: frozenset[tuple[Cell, Placement]] = frozenset()  # rejected placements
+
+
+NO_CONSTRAINTS = Constraints()
 
 
 # Kind of the side that joins a side.
@@ -257,12 +274,12 @@ class Search:
         self,
         board: Board,
         params: SolverParams,
-        excluded: set[tuple[Cell, Placement]] | None = None,
+        excluded: Iterable[tuple[Cell, Placement]] = (),
     ):
         self.board = board
         self.params = params
         self.candidates = Candidates(board)
-        self.excluded = excluded if excluded is not None else set()
+        self.excluded = set(excluded)
         self.cache: dict[Cell, tuple[list[Hypothesis], float]] = {}
 
     def hypotheses(self, cell: Cell) -> list[Hypothesis]:
@@ -455,10 +472,14 @@ def quality(board: Board) -> tuple[int, float]:
 
 
 def _exchanged(
-    board: Board, a: tuple[Cell, ...], b: tuple[Cell, ...]
+    board: Board,
+    a: tuple[Cell, ...],
+    b: tuple[Cell, ...],
+    excluded: frozenset[tuple[Cell, Placement]] = frozenset(),
 ) -> dict[Cell, Placement] | None:
     """Best placements after exchanging the pieces of two blocks of the same shape, or None if the
-    side kinds do not allow it. Single pieces may turn, larger blocks keep their rotation."""
+    side kinds or the excluded placements do not allow it. Single pieces may turn, larger blocks
+    keep their rotation."""
     moves = [(board.cells[s], d) for s, d in zip(a + b, b + a, strict=True)]
     turns = range(4) if len(a) == 1 else (0,)
     out: dict[Cell, Placement] = {}
@@ -466,6 +487,9 @@ def _exchanged(
     try:
         for placement, target in moves:
             options = [Placement(placement.piece, (placement.rotation + r) % 4) for r in turns]
+            options = [q for q in options if (target, q) not in excluded]
+            if not options:
+                return None
             best = max(options, key=lambda q: board.placement_llr(target, q))
             if board.placement_llr(target, best) == -math.inf:
                 return None
@@ -493,10 +517,13 @@ def _local_llr(board: Board, cells: tuple[Cell, ...]) -> float:
 
 
 def _exchange_gain(
-    board: Board, a: tuple[Cell, ...], b: tuple[Cell, ...]
+    board: Board,
+    a: tuple[Cell, ...],
+    b: tuple[Cell, ...],
+    excluded: frozenset[tuple[Cell, Placement]] = frozenset(),
 ) -> tuple[float, dict[Cell, Placement]] | None:
     """Gain in total LLR and new placements of one exchange, by trying it out."""
-    new = _exchanged(board, a, b)
+    new = _exchanged(board, a, b, excluded)
     if new is None:
         return None
     before = _local_llr(board, a + b)
@@ -516,7 +543,12 @@ class _ExchangeTable:
     neighbours: total[cell, piece, turn] and, for the present rotation of the piece,
     present[cell, piece], the sum of ``base`` (border and prior) and the seams per direction."""
 
-    def __init__(self, board: Board, cells: list[Cell]):
+    def __init__(
+        self,
+        board: Board,
+        cells: list[Cell],
+        excluded: frozenset[tuple[Cell, Placement]] = frozenset(),
+    ):
         n = len(cells)
         placed = [board.cells[c] for c in cells]
         rotation = np.array([p.rotation for p in placed])
@@ -569,6 +601,16 @@ class _ExchangeTable:
             self.base[t] = np.where(bad[rows, rotation], board.params.violation_llr, 0.0)
             if board.prior is not None:
                 self.base[t] += [board.prior.llr(cell, p) for p in placed]
+        # Rejected placements are as impossible as a violation of the side kinds.
+        row_of = {cell: t for t, cell in enumerate(cells)}
+        column_of = {p.piece: m for m, p in enumerate(placed)}
+        for cell, p in excluded:
+            t, m = row_of.get(cell), column_of.get(p.piece)
+            if t is None or m is None:
+                continue
+            self.total[t, m, p.rotation] = -math.inf
+            if rotation[m] == p.rotation:
+                self.base[t, m] = -math.inf
         self.present = self.total[:, rows, rotation]
 
     def without(self, direction: int) -> np.ndarray:
@@ -576,17 +618,20 @@ class _ExchangeTable:
         return self.base + sum(self.seams[d] for d in STEP if d != direction)
 
 
-def exchanges(board: Board, doubtful: set[Cell]) -> list[tuple[float, dict[Cell, Placement]]]:
+def exchanges(
+    board: Board, doubtful: set[Cell], constraints: Constraints = NO_CONSTRAINTS
+) -> list[tuple[float, dict[Cell, Placement]]]:
     """Exchanges of two pieces on doubtful cells, or of two pairs of neighbours with at least one
     doubtful cell each, that raise the total LLR, with their gains. Pairs matter where similar
     pieces were placed together: exchanging only one of them would look worse."""
-    doubtful = {c for c in doubtful if c in board.cells}
+    movable = board.cells.keys() - constraints.locked
+    doubtful = doubtful & movable
     around = {neighbour(c, d) for c in doubtful for d in STEP}
-    cells = sorted(doubtful | {c for c in around if c in board.cells})
+    cells = sorted(doubtful | (around & movable))
     if len(cells) < 2:
         return []
     index = {c: n for n, c in enumerate(cells)}
-    table = _ExchangeTable(board, cells)
+    table = _ExchangeTable(board, cells, constraints.excluded)
     flats = np.array([board.frame.flat_sides(c) for c in cells])
 
     singles = [(c,) for c in sorted(doubtful)]
@@ -626,7 +671,7 @@ def exchanges(board: Board, doubtful: set[Cell]) -> list[tuple[float, dict[Cell,
                     gain[i, j] = gain[j, i] = -math.inf
                     if set(block) & set(blocks[j]) or not same[i, j]:
                         continue
-                    tried = _exchange_gain(board, block, blocks[j])
+                    tried = _exchange_gain(board, block, blocks[j], constraints.excluded)
                     if tried is not None and tried[0] > 1e-6:
                         found.append(tried)
         for i, j in np.argwhere(np.triu(gain, 1) > 1e-6):
@@ -642,10 +687,12 @@ def exchanges(board: Board, doubtful: set[Cell]) -> list[tuple[float, dict[Cell,
     return found
 
 
-def best_exchanges(board: Board, doubtful: set[Cell]) -> dict[Cell, Placement]:
+def best_exchanges(
+    board: Board, doubtful: set[Cell], constraints: Constraints = NO_CONSTRAINTS
+) -> dict[Cell, Placement]:
     """The best exchange and all further ones that do not touch a better one, so that their gains
     add up, as new placements."""
-    found = sorted(exchanges(board, doubtful), key=lambda f: -f[0])
+    found = sorted(exchanges(board, doubtful, constraints), key=lambda f: -f[0])
     out: dict[Cell, Placement] = {}
     blocked: set[Cell] = set()
     for _, new in found:
@@ -659,11 +706,13 @@ def _touch(a: tuple[Cell, ...], b: tuple[Cell, ...]) -> bool:
     return any(abs(x[0] - y[0]) + abs(x[1] - y[1]) <= 1 for x in a for y in b)
 
 
-def _apply_exchange(result: Result, new: dict[Cell, Placement], params: SolverParams) -> Result:
+def _apply_exchange(
+    result: Result, new: dict[Cell, Placement], params: SolverParams, constraints: Constraints
+) -> Result:
     board = result.board.empty_copy()
     for cell, placement in result.board.cells.items():
         board.place(cell, new.get(cell, placement))
-    search = Search(board, params)
+    search = Search(board, params, constraints.excluded)
     steps = [s for s in result.steps if s.cell not in new]
     for cell, placement in new.items():
         # Confidence as if the piece was placed last.
@@ -677,13 +726,21 @@ def _apply_exchange(result: Result, new: dict[Cell, Placement], params: SolverPa
     return Result(board, steps, result.method, result.unfilled)
 
 
-def improve(result: Result, params: SolverParams) -> Result:
+def improve(
+    result: Result,
+    params: SolverParams,
+    constraints: Constraints = NO_CONSTRAINTS,
+    previous: dict[Cell, Placement] | None = None,
+) -> Result:
     """Take out the pieces at doubtful cells and fill the gaps again until nothing gets better.
 
     Each gap is filled with the parameters of the run and, if that does not help, without
     lookahead: the other order of placements can escape where the first one repeats its error.
     If neither helps, pieces are exchanged directly (``best_exchanges``), and finally larger and
-    larger surroundings are taken out as well.
+    larger surroundings are taken out as well. Pieces on locked cells stay.
+
+    ``previous``: an already improved solution that ``result`` was derived from. The larger
+    surroundings, by far the slowest step, are then only taken out near cells that differ from it.
     """
     fillers = [params]
     if params.lookahead:
@@ -693,20 +750,27 @@ def improve(result: Result, params: SolverParams) -> Result:
     def refill(reach: int) -> Result | None:
         # Around every slightly bad seam it would be half the puzzle: only around the worst.
         for below in params.improve_below[: 1 if reach else None]:
-            cells = grown(result.board, doubtful_cells(result.board, below), reach)
+            doubtful = doubtful_cells(result.board, below)
+            if reach and previous is not None:
+                now = result.board.cells
+                changed = {c for c in now.keys() | previous if now.get(c) != previous.get(c)}
+                doubtful &= grown(result.board, changed, CHANGE_REACH)
+            cells = grown(result.board, doubtful, reach)
+            cells -= constraints.locked
             for filler in fillers:
                 attempt = (frozenset(cells), filler.lookahead)
                 if not cells or attempt in tried:
                     continue
                 tried.add(attempt)
-                new = _refilled(result, cells, filler)
+                new = _refilled(result, cells, filler, constraints)
                 if _better(new.board, result.board):
                     return new
         return None
 
     def exchange() -> Result | None:
-        new = best_exchanges(result.board, doubtful_cells(result.board, params.improve_below[0]))
-        return _apply_exchange(result, new, params) if new else None
+        doubtful = doubtful_cells(result.board, params.improve_below[0])
+        new = best_exchanges(result.board, doubtful, constraints)
+        return _apply_exchange(result, new, params, constraints) if new else None
 
     if not params.improve_below:
         return result
@@ -724,16 +788,57 @@ def _better(a: Board, b: Board) -> bool:
     return qa[0] > qb[0] or (qa[0] == qb[0] and qa[1] > qb[1] + 1e-6)
 
 
-def _refilled(result: Result, cells: set[Cell], params: SolverParams) -> Result:
+def _refilled(
+    result: Result,
+    cells: set[Cell],
+    params: SolverParams,
+    constraints: Constraints = NO_CONSTRAINTS,
+) -> Result:
     """The result with the pieces on ``cells`` taken out and all gaps filled again."""
     board = result.board.empty_copy()
     for cell, placement in result.board.cells.items():
         if cell not in cells:
             board.place(cell, placement)
     kept = [s for s in result.steps if s.cell not in cells]
-    steps = kept + fill(Search(board, params), params)
+    steps = kept + fill(Search(board, params, constraints.excluded), params)
     unfilled = [c for c in board.frame.cells() if c not in board.cells]
     return Result(board, steps, result.method, unfilled)
+
+
+def resolve(
+    board: Board,
+    steps: list[Step],
+    confirmed: dict[Cell, Placement],
+    excluded: frozenset[tuple[Cell, Placement]],
+    params: SolverParams,
+) -> Result:
+    """Adapt a solution (``steps``) to the user's decisions: the confirmed pieces are placed
+    first, then every step that is still possible next to them, and the gaps are filled and
+    improved. ``board`` supplies the frame, the scores and the prior; its cells are not used.
+    ``steps`` must come from ``solve`` or ``resolve``: far from the changes they are taken as
+    already improved."""
+    work = board.empty_copy()
+    previous = {s.cell: s for s in steps}
+    kept = []
+    for cell, placement in confirmed.items():
+        step = previous.get(cell)
+        if step is None or step.placement != placement:
+            step = Step(cell, placement, work.placement_llr(cell, placement), math.nan, [])
+        work.place(cell, placement)
+        kept.append(step)
+    for step in steps:
+        if step.cell in work.cells or step.placement.piece in work.where:
+            continue
+        if (step.cell, step.placement) in excluded:
+            continue
+        if work.placement_llr(step.cell, step.placement) == -math.inf:
+            continue
+        work.place(step.cell, step.placement)
+        kept.append(step)
+    constraints = Constraints(frozenset(confirmed), excluded)
+    start = Result(work, kept, method_name(params))
+    start = _refilled(start, set(), params, constraints)
+    return improve(start, params, constraints, {s.cell: s.placement for s in steps})
 
 
 def greedy_from(board: Board, start: Placement | None, params: SolverParams) -> Result:
@@ -1023,6 +1128,30 @@ def save(puzzle: Puzzle, result: Result, model_labels: str) -> None:
     }
     puzzle.work_dir.mkdir(parents=True, exist_ok=True)
     (puzzle.work_dir / SOLUTION_FILE).write_text(json.dumps(doc, indent=1))
+
+
+def load(puzzle: Puzzle) -> tuple[Frame, list[Step]]:
+    """The grid and the placements of work/solution.json, in the order they were made."""
+    path = puzzle.work_dir / SOLUTION_FILE
+    doc = json.loads(path.read_text())
+    if doc.get("version") != FORMAT_VERSION:
+        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    steps = [
+        Step(
+            cell=tuple(p["cell"]),
+            placement=Placement(p["piece"], p["rotation"]),
+            llr=p["llr"],
+            confidence=math.nan if p["confidence"] is None else p["confidence"],
+            alternatives=[
+                Hypothesis(
+                    Placement(a["piece"], a["rotation"]), a["llr"], a["llr"], a["confidence"]
+                )
+                for a in p["alternatives"]
+            ],
+        )
+        for p in doc["placements"]
+    ]
+    return Frame(doc["rows"], doc["cols"], frozenset(doc["border"])), steps
 
 
 # --- debug output ----------------------------------------------------------------------------

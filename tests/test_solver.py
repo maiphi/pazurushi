@@ -376,3 +376,73 @@ def test_improve_moves_a_shifted_block() -> None:
     result = solver.improve(start, solver.SolverParams())
     assert result.board.cells == truth
     assert {s.cell for s in result.steps} == set(truth)
+
+
+def swapped_situation():
+    """A solved puzzle with two interior pieces exchanged such that the side kinds still fit."""
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=2)
+    inner = [c for c in truth if frame.flat_sides(c) == 0]
+    for a in inner:
+        for b in inner:
+            for ra, rb in np.ndindex(4, 4):
+                cells = truth | {
+                    a: bd.Placement(truth[b].piece, ra),
+                    b: bd.Placement(truth[a].piece, rb),
+                }
+                if a < b and np.isfinite(truth_board(frame, kinds, scores, cells).total_llr()):
+                    return frame, kinds, scores, truth, cells, a, b
+    raise AssertionError("no exchange fits")
+
+
+def test_improve_keeps_locked_pieces() -> None:
+    frame, kinds, scores, _, cells, a, b = swapped_situation()
+    start = filled(frame, kinds, scores, cells)
+    params = solver.SolverParams(improve_below=(0.0,))
+    result = solver.improve(start, params, solver.Constraints(locked=frozenset({a, b})))
+    assert result.board.cells[a] == cells[a] and result.board.cells[b] == cells[b]
+    everything = solver.Constraints(locked=frozenset(cells))
+    assert solver.improve(start, params, everything).board.cells == cells
+    assert solver.exchanges(start.board, set(cells), everything) == []
+
+
+def test_exchanges_do_not_use_excluded_placements() -> None:
+    frame, kinds, scores, truth, cells, a, b = swapped_situation()
+    board = truth_board(frame, kinds, scores, cells)
+    banned = (a, truth[a])
+    assert any(new.get(a) == truth[a] for _, new in solver.exchanges(board, {a, b}))
+    constraints = solver.Constraints(excluded=frozenset({banned}))
+    found = solver.exchanges(board, set(cells), constraints)
+    assert all(np.isfinite(gain) for gain, _ in found)
+    assert all(banned not in new.items() for _, new in found)
+
+
+def test_resolve_follows_the_user() -> None:
+    frame, kinds, scores, truth, cells, a, b = swapped_situation()
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    steps = filled(frame, kinds, scores, cells).steps
+    params = solver.SolverParams(lookahead=True)
+    # Rejecting a wrong piece, or placing the right one by hand, repairs both cells.
+    rejected = solver.resolve(board, steps, {}, frozenset({(a, cells[a])}), params)
+    assert rejected.board.cells == truth
+    placed = solver.resolve(board, steps, {a: truth[a]}, frozenset(), params)
+    assert placed.board.cells == truth
+    assert sorted(s.cell for s in placed.steps) == sorted(truth)
+    # A true placement the user rejected stays away, a wrong one they confirmed stays.
+    result = solver.resolve(board, steps, {b: cells[b]}, frozenset({(a, truth[a])}), params)
+    assert result.board.cells[b] == cells[b]
+    assert result.board.cells.get(a) != truth[a]
+    assert not board.cells
+
+
+def test_saved_solution_can_be_loaded(tmp_path) -> None:
+    from puzzled.puzzle import Puzzle
+
+    frame, kinds, scores, _ = logical_puzzle(3, 4, seed=5)
+    result = solver.solve(bd.Board(frame, kinds, bd.PairTable(scores)))
+    pz = Puzzle(root=tmp_path, name="t", piece_count=12, dpi=100.0, scans=())
+    solver.save(pz, result, "truth")
+    loaded_frame, steps = solver.load(pz)
+    assert loaded_frame == frame
+    assert {s.cell: s.placement for s in steps} == result.board.cells
+    assert np.isnan(steps[0].confidence)
+    assert [len(s.alternatives) for s in steps] == [len(s.alternatives) for s in result.steps]
