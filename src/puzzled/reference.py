@@ -42,6 +42,11 @@ from puzzled.puzzle import Puzzle
 from puzzled.segment import DEBUG_DIR
 from puzzled.sides import PieceSides
 
+# Fit of the grid to the located pieces: size (cells) of the first part around the middle, and how
+# far (cells) a piece may lie off the lattice to be used.
+LATTICE_START = 6
+LATTICE_TOLERANCE = 0.35
+
 REFERENCE_FILE = "reference.json"
 FORMAT_VERSION = 1
 
@@ -257,24 +262,54 @@ def side_direction(corners: np.ndarray, side: int, grid_angle_deg: float) -> int
     return int(round((grid_angle_deg - angle) / 90.0)) % 4
 
 
-def _first_index(raw: np.ndarray, count: int, votes: Counter[int]) -> tuple[int, bool]:
-    """Raw index of column (row) 0 and whether it is certain.
+def _fit_lattice(
+    centers: np.ndarray, u: np.ndarray, v: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Column and row vector of the lattice through the piece centres, and (col, row) of every
+    centre up to a common offset. ``u`` and ``v`` are first estimates.
 
-    Without votes of border pieces, no located piece has a flat side in this direction, so all of
-    them lie in the inner columns 1 .. count - 2.
+    The size of the pieces is only close to that of the cells, and over a large puzzle the
+    difference adds up to more than a cell. The lattice therefore starts in the middle, where the
+    estimate suffices, and is fitted again with every ring of pieces it is extended by.
+    """
+    origin = centers[np.linalg.norm(centers - np.median(centers, axis=0), axis=1).argmin()]
+    radius = LATTICE_START
+    while True:
+        exact = np.linalg.solve(np.column_stack([u, v]), (centers - origin).T).T
+        index = np.round(exact).astype(int)
+        distance = np.abs(index).max(axis=1)
+        # Pieces far off the lattice are located wrongly.
+        used = (distance <= radius) & (np.abs(exact - index).max(axis=1) < LATTICE_TOLERANCE)
+        a = np.column_stack([index[used], np.ones(used.sum())])
+        if used.sum() >= 6 and np.linalg.matrix_rank(a) == 3:
+            u, v, origin = np.linalg.lstsq(a, centers[used], rcond=None)[0]
+        if radius >= distance.max():
+            exact = np.linalg.solve(np.column_stack([u, v]), (centers - origin).T).T
+            return u, v, np.round(exact).astype(int)
+        radius = math.ceil(1.3 * radius)
+
+
+def _first_index(
+    raw: np.ndarray, count: int, votes: Counter[int], border: tuple[bool, bool] = (True, True)
+) -> tuple[int, bool]:
+    """Raw index of column (row) 0 and whether it is certain. ``border``: whether the first and
+    the last column are at the puzzle border.
+
+    Without votes of border pieces, no located piece has a flat side in this direction, so none of
+    them lies in a column at the border.
     """
     if votes:
         return votes.most_common(1)[0][0], True
-    highest = int(raw.min()) - 1
-    lowest = int(raw.max()) - (count - 2)
+    highest = int(raw.min()) - border[0]
+    lowest = int(raw.max()) - (count - 1 - border[1])
     return (lowest + highest) // 2, lowest == highest
 
 
 def fit_grid(
-    placements: list[Placement], all_sides: dict[str, PieceSides], rows: int, cols: int
+    placements: list[Placement], all_sides: dict[str, PieceSides], frame: board_mod.Frame
 ) -> tuple[Grid, list[str]]:
     """Grid from confidently located pieces: orientation and cell size from their corners,
-    origin from their positions modulo the cell size and, for the integer offset, from flat
+    the lattice from their positions and, for the integer offset, from flat
     sides (a flat side facing left lies in column 0, and so on)."""
     warnings = []
     # Grid orientation modulo 90 degrees: the chord directions of all sides.
@@ -300,13 +335,14 @@ def fit_grid(
     width, height = float(np.median(widths)), float(np.median(heights))
 
     centers = np.array([p.corners.mean(axis=0) for p in placements])
-    gu = centers @ u / width
-    gv = centers @ v / height
-    # Cell centres lie at half-integers: phase of the lattice.
-    phase_u = _circular_mean((gu - 0.5) * 360.0, 360.0) / 360.0
-    phase_v = _circular_mean((gv - 0.5) * 360.0, 360.0) / 360.0
-    col_raw = np.round(gu - 0.5 - phase_u).astype(int)
-    row_raw = np.round(gv - 0.5 - phase_v).astype(int)
+    u, v, index = _fit_lattice(centers, width * u, height * v)
+    # The grid has right angles: the mean direction of both axes.
+    angle = _circular_mean(
+        np.array([-math.degrees(math.atan2(u[1], u[0])), math.degrees(math.atan2(v[0], v[1]))]),
+        360.0,
+    )
+    width, height = float(np.linalg.norm(u)), float(np.linalg.norm(v))
+    col_raw, row_raw = index.T
 
     # Integer offsets from border pieces: votes for the index of column/row 0.
     col_votes: Counter[int] = Counter()
@@ -316,17 +352,29 @@ def fit_grid(
             if side.kind != sides_mod.FLAT:
                 continue
             direction = side_direction(p.corners, i, angle)
+            if direction not in frame.border:
+                continue  # a wrong fit: no flat side can lie there
             if direction == 0:
                 row_votes[r] += 1
             elif direction == 2:
-                row_votes[r - (rows - 1)] += 1
+                row_votes[r - (frame.rows - 1)] += 1
             elif direction == 3:
                 col_votes[c] += 1
             else:
-                col_votes[c - (cols - 1)] += 1
+                col_votes[c - (frame.cols - 1)] += 1
     from_border = (bool(col_votes), bool(row_votes))
-    col0, cols_known = _first_index(col_raw, cols, col_votes)
-    row0, rows_known = _first_index(row_raw, rows, row_votes)
+    col0, cols_known = _first_index(
+        col_raw,
+        frame.cols,
+        col_votes,
+        (board_mod.LEFT in frame.border, board_mod.RIGHT in frame.border),
+    )
+    row0, rows_known = _first_index(
+        row_raw,
+        frame.rows,
+        row_votes,
+        (board_mod.TOP in frame.border, board_mod.BOTTOM in frame.border),
+    )
     for name, votes, known in (("column", col_votes, cols_known), ("row", row_votes, rows_known)):
         if not votes and not known:
             warnings.append(
@@ -334,14 +382,15 @@ def fit_grid(
             )
         elif len(votes) > 1:
             warnings.append(f"border pieces disagree on the grid {name} offset: {dict(votes)}")
-    origin = (col0 + phase_u) * width * u + (row0 + phase_v) * height * v
-    grid = Grid(
-        angle_deg=angle,
-        width=width,
-        height=height,
-        origin=(float(origin[0]), float(origin[1])),
-        from_border=from_border,
+    grid = Grid(angle, width, height, (0.0, 0.0), from_border)
+    offset = np.median(
+        [
+            c - grid.cell_center(row - row0, col - col0)
+            for c, (col, row) in zip(centers, index, strict=True)
+        ],
+        axis=0,
     )
+    grid.origin = (float(offset[0]), float(offset[1]))
     return grid, warnings
 
 
@@ -397,11 +446,12 @@ def fit_cell_model(
     return CellModel(math.exp(found.x[0]), float(found.x[1]))
 
 
-def allowed_placements(ps: PieceSides, rows: int, cols: int) -> np.ndarray:
+def allowed_placements(ps: PieceSides, frame: board_mod.Frame) -> np.ndarray:
     """Mask (row, col, rotation) of the placements with the flat sides exactly on the border."""
     flat = np.array([s.kind == sides_mod.FLAT for s in ps.sides])
-    border = np.zeros((rows, cols, 4), bool)
-    border[0, :, 0] = border[:, -1, 1] = border[-1, :, 2] = border[:, 0, 3] = True
+    border = np.zeros((frame.rows, frame.cols, 4), bool)
+    for d, line in enumerate((np.s_[0, :], np.s_[:, -1], np.s_[-1, :], np.s_[:, 0])):
+        border[(*line, d)] = d in frame.border
     return np.stack(
         [(border == flat[(np.arange(4) - k) % 4]).all(axis=2) for k in range(4)], axis=2
     )
@@ -417,10 +467,11 @@ class _CellFitter:
         visible: np.ndarray | None,
         scale: float,
         grid: Grid,
-        shape: tuple[int, int],
+        frame: board_mod.Frame,
         params: ReferenceParams,
     ):
         self.pieces_dir, self.grid, self.params = pieces_dir, grid, params
+        self.frame = frame
         f = 1.0 / (scale * params.cell_factor)
         small = cv2.resize(reference, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
         if visible is None:
@@ -432,8 +483,7 @@ class _CellFitter:
         pad = int(math.ceil(max(grid.width, grid.height) * f * 1.5))
         self.image = cv2.copyMakeBorder(small, *[pad] * 4, cv2.BORDER_REPLICATE)
         self.shown = cv2.copyMakeBorder(shown, *[pad] * 4, cv2.BORDER_CONSTANT, value=0)
-        rows, cols = shape
-        centers = [[grid.cell_center(r, c) for c in range(cols)] for r in range(rows)]
+        centers = [[grid.cell_center(r, c) for c in range(frame.cols)] for r in range(frame.rows)]
         self.centers = np.array(centers) * f + pad
 
     def __call__(self, ps: PieceSides) -> tuple[np.ndarray, np.ndarray]:
@@ -446,7 +496,7 @@ class _CellFitter:
         share = np.zeros((rows, cols, 4), np.float32)
         erode = groundtruth.GroundTruthParams.mask_erode_px
         kernel = np.ones((2 * params.cell_margin + 1,) * 2, np.uint8)
-        possible = allowed_placements(ps, rows, cols).any(axis=(0, 1))
+        possible = allowed_placements(ps, self.frame).any(axis=(0, 1))
         for k in range(4):
             # A counter-clockwise quarter turn makes side 0 face left.
             rot = -k % 4
@@ -490,17 +540,17 @@ def locate_in_cells(
 ) -> tuple[dict[str, Placement], CellModel]:
     """Best cell of each ``weak`` piece with its probability; pieces without a clear one are left
     out. ``known``: pieces located by features, for the cell model."""
-    shape = (puzzle.rows, puzzle.cols)
-    known = [(ps, p) for ps, p in known if allowed_placements(ps, *shape)[*p.cell, p.rotation]]
+    frame = board_mod.Frame(puzzle.rows, puzzle.cols, puzzle.border)
+    known = [(ps, p) for ps, p in known if allowed_placements(ps, frame)[*p.cell, p.rotation]]
     known.sort(key=lambda item: item[1].inliers)
     known = known[: params.cell_model_pieces]
     pieces = [ps for ps, _ in known] + weak
-    args = (puzzle.pieces_dir, reference, visible, scale, grid, shape, params)
+    args = (puzzle.pieces_dir, reference, visible, scale, grid, frame, params)
     fits = groundtruth.in_workers(
         _fit_cells, pieces, _CellFitter, args, groundtruth.PARALLEL_MIN_PIECES
     )
     ncc, share = (np.array(a) for a in zip(*fits, strict=True))
-    allowed = np.array([allowed_placements(ps, *shape) for ps in pieces])
+    allowed = np.array([allowed_placements(ps, frame) for ps in pieces])
     n = len(known)
     truth = np.array([(*p.cell, p.rotation) for _, p in known], int).reshape(-1, 3)
     model = fit_cell_model(ncc[:n], share[:n], allowed[:n], truth)
@@ -592,7 +642,9 @@ def locate(
     grid = None
     if puzzle.rows and puzzle.cols:
         grid, grid_warnings = fit_grid(
-            list(placements.values()), sides_by_id, puzzle.rows, puzzle.cols
+            list(placements.values()),
+            sides_by_id,
+            board_mod.Frame(puzzle.rows, puzzle.cols, puzzle.border),
         )
         warnings += grid_warnings
         assign_cells(placements, grid)

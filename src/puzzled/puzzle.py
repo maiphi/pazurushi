@@ -20,6 +20,8 @@ from pathlib import Path
 PUZZLE_FILE = "puzzle.toml"
 IMAGE_SUFFIXES = frozenset({".png", ".tif", ".tiff"})
 MM_PER_INCH = 25.4
+# Names of the puzzle edges in puzzle.toml; the index is the direction used everywhere else.
+EDGES = ("top", "right", "bottom", "left")
 
 
 class PuzzleError(Exception):
@@ -44,6 +46,9 @@ class Puzzle:
     cols: int | None = None
     width_mm: float | None = None
     height_mm: float | None = None
+    # Edges (directions) with a straight border. The others are open: there the puzzle goes on in
+    # a neighbouring segment.
+    border: frozenset[int] = frozenset(range(4))
 
     @property
     def pieces_dir(self) -> Path:
@@ -108,6 +113,19 @@ def load(root: Path) -> Puzzle:
             f"{toml_path}: rows * cols = {rows * cols} does not match piece_count {piece_count}"
         )
 
+    border_names = get("border", list, required=False)
+    if border_names is None:
+        border = frozenset(range(4))
+    else:
+        unknown = [name for name in border_names if name not in EDGES]
+        if unknown:
+            raise PuzzleError(
+                f"{toml_path}: 'border' has unknown edge {unknown[0]!r} (known: {', '.join(EDGES)})"
+            )
+        border = frozenset(EDGES.index(name) for name in border_names)
+        if len(border) < 4 and rows is None:
+            raise PuzzleError(f"{toml_path}: a segment with open edges needs 'rows' and 'cols'")
+
     reference = None
     if reference_rel is not None:
         reference = root / reference_rel
@@ -127,6 +145,7 @@ def load(root: Path) -> Puzzle:
         cols=cols,
         width_mm=None if width_mm is None else float(width_mm),
         height_mm=None if height_mm is None else float(height_mm),
+        border=border,
     )
 
 
@@ -182,6 +201,8 @@ scans = [{scan_list}]
 # Optional: grid layout and finished size of the puzzle.
 # rows = 0
 # cols = 0
+# Edges with a straight border, if this is a segment of a larger puzzle.
+# border = ["top", "left"]
 # width_mm = 0.0
 # height_mm = 0.0
 """

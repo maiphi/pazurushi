@@ -128,3 +128,19 @@ def test_info_warns_on_dpi_mismatch(puzzle_dir: Path, capsys: pytest.CaptureFixt
     write_toml(puzzle_dir, BASE.replace("dpi = 100", "dpi = 400"))
     assert main(["info", str(puzzle_dir)]) == 0
     assert "embedded dpi 100.0 != 400" in capsys.readouterr().out
+
+
+def test_border_of_a_segment(puzzle_dir: Path) -> None:
+    grid = "rows = 4\ncols = 6\n"
+    write_toml(puzzle_dir, BASE + grid)
+    assert puzzle.load(puzzle_dir).border == {0, 1, 2, 3}
+    write_toml(puzzle_dir, BASE + grid + 'border = ["left", "top"]\n')
+    assert puzzle.load(puzzle_dir).border == {0, 3}
+    write_toml(puzzle_dir, BASE + grid + "border = []\n")
+    assert puzzle.load(puzzle_dir).border == set()
+    write_toml(puzzle_dir, BASE + grid + 'border = ["links"]\n')
+    with pytest.raises(puzzle.PuzzleError, match="unknown edge 'links'"):
+        puzzle.load(puzzle_dir)
+    write_toml(puzzle_dir, BASE + 'border = ["top"]\n')
+    with pytest.raises(puzzle.PuzzleError, match="needs 'rows' and 'cols'"):
+        puzzle.load(puzzle_dir)

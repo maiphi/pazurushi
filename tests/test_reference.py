@@ -151,3 +151,56 @@ def test_correlation_in_cells_finds_every_piece(tmp_path: Path) -> None:
         assert (p.cell, p.rotation) == (by_features.cell, by_features.rotation)
         assert 0.1 <= p.reliability <= 1.0
         assert np.abs(p.corners - by_features.corners).max() < 0.15 * loc.grid.width
+
+
+def test_open_edges_take_no_flat_sides() -> None:
+    from puzzled import board as bd
+
+    def piece(*kinds):
+        return sides.PieceSides(
+            "p", "", np.zeros((4, 2)), 0.0, 0.0, [sides.Side(k, 0, 0, 1.0, 0.0) for k in kinds]
+        )
+
+    frame = bd.Frame(3, 4, frozenset({bd.TOP, bd.LEFT}))
+    inner = reference.allowed_placements(piece("tab", "tab", "tab", "tab"), frame)
+    # Everywhere but in the first row and column, and there also at the open edges.
+    assert inner.all(axis=2).tolist() == [[r > 0 and c > 0 for c in range(4)] for r in range(3)]
+    edge = reference.allowed_placements(piece("flat", "tab", "tab", "tab"), frame)
+    assert {tuple(int(v) for v in p) for p in np.argwhere(edge)} == {
+        *((0, c, 0) for c in range(1, 4)),
+        *((r, 0, 3) for r in range(1, 3)),
+    }
+    # The last column is open: a located piece may lie there without a flat side.
+    assert reference._first_index(np.arange(5, 8), 4, Counter(), (True, False)) == (4, True)
+
+
+def test_grid_does_not_drift_over_many_columns() -> None:
+    """The corners make the pieces look 1.5 % wider than the cells, which adds up to a whole cell
+    over a large puzzle."""
+    from puzzled import board as bd
+
+    rows, cols, angle = 60, 75, 0.4
+    rng = np.random.default_rng(3)
+    grid = reference.Grid(angle, 100.0, 90.0, (37.0, -12.0), (True, True))
+    u, v = grid.axes
+    kinds = [sides.Side("tab", 0, 0, 1.0, 0.0)] * 4
+    placements, all_sides, truth = [], {}, {}
+    for n, (r, c) in enumerate(rng.permutation(list(np.ndindex(rows, cols)))[:900]):
+        r, c = int(r), int(c)
+        if r == 0 or c == 0:
+            continue
+        pid = str(n)
+        center = grid.cell_center(r, c) + rng.normal(0, 4, 2)
+        half_w, half_h = 0.5 * 101.5 * u, 0.5 * 91.0 * v
+        corners = center + np.array(
+            [-half_w - half_h, half_w - half_h, half_w + half_h, half_h - half_w]
+        )
+        placements.append(reference.Placement(pid, tuple(center), angle, "sift", 20, 20, corners))
+        all_sides[pid] = sides.PieceSides(pid, "", corners, 0.0, 0.0, kinds)
+        truth[pid] = (r, c)
+    frame = bd.Frame(rows, cols, frozenset({bd.TOP, bd.LEFT}))
+    fitted, _ = reference.fit_grid(placements, all_sides, frame)
+    by_id = {p.id: p for p in placements}
+    reference.assign_cells(by_id, fitted)
+    assert {pid: p.cell for pid, p in by_id.items()} == truth
+    assert abs(fitted.width - 100.0) < 0.05 and abs(fitted.height - 90.0) < 0.05
