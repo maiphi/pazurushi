@@ -33,6 +33,7 @@ import os
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
+from itertools import repeat
 from pathlib import Path
 
 import cv2
@@ -52,6 +53,8 @@ FORMAT_VERSION = 2
 READABLE_VERSIONS = (1, 2)
 # Below this number of pieces, starting worker processes does not pay off.
 PARALLEL_MIN_PIECES = 50
+# The same for ``repair``, which tries every piece at many cells.
+REPAIR_MIN_PIECES = 8
 
 
 @dataclass(frozen=True)
@@ -390,31 +393,15 @@ def repair(
                 )
         required.append(kinds)
 
-    outline = replace(params, mask_erode_px=-params.outline_px)
     ordered = sorted(suspects)
+    jobs = [(all_sides[pid], expected, required) for pid in ordered]
     score = np.full((len(ordered), len(empty)), -10.0)
     found: dict[tuple[int, int], Pose] = {}
-    for n, pid in enumerate(ordered):
-        ps = all_sides[pid]
-        crop = cv2.imread(str(pieces_dir / f"{pid}.png"), cv2.IMREAD_UNCHANGED)
-        for k in range(4):
-            # Turned by angle_deg, side 0 is on top; 90 degrees more move it to the left.
-            angle = ps.angle_deg + 90.0 * k
-            facing = {d: ps.sides[(d + k) % 4].kind for d in range(4)}
-            _, _, tcenter = _template(crop, ps.corners.mean(axis=0), angle, outline.mask_erode_px)
-            for m, (center, kinds) in enumerate(zip(expected, required, strict=True)):
-                fits = all(
-                    facing[d] == kind if kind else facing[d] != sides_mod.FLAT
-                    for d, kind in kinds.items()
-                )
-                if not fits:
-                    continue
-                pose = refine_pose(
-                    assembled, crop, ps, angle, center - tcenter, params.repair_margin_px, outline
-                )
-                if pose is not None and pose.score > score[n, m]:
-                    score[n, m] = pose.score
-                    found[n, m] = pose
+    tried = _in_workers(_poses_at_cells, jobs, (pieces_dir, assembled, params), REPAIR_MIN_PIECES)
+    for n, poses_at in enumerate(tried):
+        for m, pose in poses_at.items():
+            score[n, m] = pose.score
+            found[n, m] = pose
     assigned = zip(*linear_sum_assignment(score, maximize=True), strict=True)
     return {ordered[n]: found[n, m] for n, m in assigned if (n, m) in found}
 
@@ -484,6 +471,43 @@ class _Locator:
         return locate_piece(self.assembled, self.small[params.coarse_factor], crop, ps, params)
 
 
+def _locate(locator: _Locator, ps: PieceSides) -> Pose:
+    return locator(ps)
+
+
+def _poses_at_cells(locator: _Locator, job: tuple) -> dict[int, Pose]:
+    """Best pose of a piece at every empty cell whose side kinds it fits (see ``repair``), by
+    index of the cell."""
+    ps, expected, required = job
+    crop = cv2.imread(str(locator.pieces_dir / f"{ps.id}.png"), cv2.IMREAD_UNCHANGED)
+    params = locator.outline
+    out: dict[int, Pose] = {}
+    for k in range(4):
+        # Turned by angle_deg, side 0 is on top; 90 degrees more move it to the left.
+        angle = ps.angle_deg + 90.0 * k
+        facing = {d: ps.sides[(d + k) % 4].kind for d in range(4)}
+        _, _, tcenter = _template(crop, ps.corners.mean(axis=0), angle, params.mask_erode_px)
+        for m, (center, kinds) in enumerate(zip(expected, required, strict=True)):
+            fits = all(
+                facing[d] == kind if kind else facing[d] != sides_mod.FLAT
+                for d, kind in kinds.items()
+            )
+            if not fits:
+                continue
+            pose = refine_pose(
+                locator.assembled,
+                crop,
+                ps,
+                angle,
+                center - tcenter,
+                params.repair_margin_px,
+                params,
+            )
+            if pose is not None and (m not in out or pose.score > out[m].score):
+                out[m] = pose
+    return out
+
+
 # Locator of a worker process, see _init_worker.
 _worker_locator: _Locator | None = None
 
@@ -495,26 +519,33 @@ def _init_worker(*args) -> None:
     _worker_locator = _Locator(*args)
 
 
-def _locate_in_worker(ps: PieceSides) -> Pose:
+def _call_in_worker(function, job):
     assert _worker_locator is not None
-    return _worker_locator(ps)
+    return function(_worker_locator, job)
+
+
+def _in_workers(function, jobs: list, locator_args: tuple, min_jobs: int) -> list:
+    """``function(locator, job)`` for all jobs, in worker processes from ``min_jobs`` jobs on."""
+    workers = min(len(jobs), max(1, (os.cpu_count() or 1) - 2))
+    if workers <= 1 or len(jobs) < min_jobs:
+        locator = _Locator(*locator_args)
+        return [function(locator, job) for job in jobs]
+    # Not forked: OpenCV's threads may be running already.
+    with ProcessPoolExecutor(
+        workers,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_worker,
+        initargs=locator_args,
+    ) as pool:
+        chunksize = max(1, min(4, len(jobs) // (4 * workers)))
+        return list(pool.map(_call_in_worker, repeat(function), jobs, chunksize=chunksize))
 
 
 def locate_pieces(
     pieces_dir: Path, all_sides: list[PieceSides], assembled: np.ndarray, params: GroundTruthParams
 ) -> dict[str, Pose]:
-    workers = max(1, (os.cpu_count() or 1) - 2)
-    if workers == 1 or len(all_sides) < PARALLEL_MIN_PIECES:
-        poses = list(map(_Locator(pieces_dir, assembled, params), all_sides))
-    else:
-        # Not forked: OpenCV's threads may be running already.
-        with ProcessPoolExecutor(
-            workers,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=_init_worker,
-            initargs=(pieces_dir, assembled, params),
-        ) as pool:
-            poses = list(pool.map(_locate_in_worker, all_sides, chunksize=4))
+    args = (pieces_dir, assembled, params)
+    poses = _in_workers(_locate, all_sides, args, PARALLEL_MIN_PIECES)
     return {pose.id: pose for pose in poses}
 
 
