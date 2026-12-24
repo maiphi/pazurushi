@@ -220,6 +220,7 @@ def cmd_reference(args: argparse.Namespace) -> int:
     from concurrent.futures import ThreadPoolExecutor
 
     import cv2
+    import numpy as np
 
     from puzzled import box, mosaic
 
@@ -249,6 +250,13 @@ def cmd_reference(args: argparse.Namespace) -> int:
     for link in result.stitched.links:
         names = f"{paths[link.i].name} - {paths[link.j].name}"
         print(f"  {names}  {link.inliers} matches, rms {link.rms:.2f} px")
+    offsets = result.stitched.offsets
+    if offsets is not None and len(offsets):
+        print(
+            f"offset between overlapping scans: median {np.median(offsets):.2f} px, "
+            f"99% below {np.percentile(offsets, 99):.1f} px, max {offsets.max():.1f} px "
+            f"({len(offsets)} blocks)"
+        )
     h, w = result.image.shape[:2]
     masked = (result.image[..., 3] == 0).mean()
     print(f"reference {w} x {h} px, turned by {result.angle_deg:.2f} deg, {masked:.1%} masked")

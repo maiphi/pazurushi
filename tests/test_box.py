@@ -58,6 +58,36 @@ def test_lid_is_levelled_and_cropped(bend: float) -> None:
     assert result.warnings == []
 
 
+def test_plain_margin_goes_on_over_bent_edges() -> None:
+    image = lid()
+    # The edge bulges inwards: bare cardboard, a thin gap and background instead of the margin.
+    x = np.arange(LID[1])
+    depth = 14 + 8 * np.sin(x / LID[1] * np.pi)
+    y = np.arange(40)[:, None]
+    image[:40][y < depth] = (225, 230, 230)
+    image[:40][y < depth - 8] = (60, 80, 110)
+    image[:40][y < depth - 14] = 0
+    result = box.compose(scans(image))
+    w = result.image.shape[1]
+    margin = result.image[:60, 60 : w - 60, :3].astype(int)
+    assert result.image[..., 3].all()
+    assert np.abs(margin - GOLD).max() < 25
+    assert result.image[-1, 60 : w - 60, :3].std(axis=0).max() < 6
+
+
+def test_local_distortion_is_matched_in_blocks() -> None:
+    tiles = scans(lid())
+    # One scan is shifted by up to 8 px close to its lower end, which a polynomial cannot follow.
+    h, w = tiles[1].shape[:2]
+    x, y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    shift = 8 * np.exp(-(((y - h) / 120) ** 2)).astype(np.float32)
+    tiles[1] = cv2.remap(tiles[1], x + shift, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    offsets = box.compose(tiles).stitched.offsets
+    assert len(offsets) > 20
+    assert np.median(offsets) < 0.5
+    assert np.percentile(offsets, 95) < 2.0
+
+
 def test_missing_scan_is_masked_not_cropped() -> None:
     result = box.compose(scans(lid())[1:])
     h, w = result.image.shape[:2]

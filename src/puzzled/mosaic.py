@@ -13,12 +13,14 @@ same resolution, so tiles differ only by a rigid transform (rotation + translati
    tiles.
 4. Compositing without blending: every mosaic pixel comes from the tile in which it lies
    farthest from the tile's border. Blending slightly misregistered tiles would blur seams
-   and motif.
+   and motif. Tiles aligned by block matching (see below) may be blended (``feather_px``).
 
 Cardboard that does not lie flat on the glass is distorted differently in every scan. With
 ``warp_degree`` > 0, step 3 is followed by a smooth correction: one polynomial displacement per
 tile, fitted to all links at once and damped, so that a tile stays as it is where no other tile
-says otherwise.
+says otherwise. That is too stiff where cardboard curls up at its edges, and the matches there are
+rejected as outliers. ``refine_rounds`` times, the offset between overlapping tiles is therefore
+measured block by block, and a smooth displacement grid per tile is fitted to all blocks.
 
 The mosaic has the orientation of tile 0; positions in it are what phase 3 reports.
 """
@@ -54,10 +56,24 @@ class MosaicParams:
     # Degree of the polynomial displacement per tile, 0 = rigid tiles. ransac_px must then admit
     # the distortion.
     warp_degree: int = 0
+    # Rounds of block matching after the polynomial fit (needs warp_degree > 0).
+    refine_rounds: int = 0
+    # Distance and half size of the blocks (px of the mosaic), and the least phase correlation
+    # response and contrast (standard deviation) of a block that counts.
+    block_step: int = 100
+    block_half: int = 96
+    block_response: float = 0.2
+    block_contrast: float = 12.0
+    # Spacing of the displacement grid (px) and weight of its curvature against the blocks.
+    grid_step: int = 200
+    grid_stiffness: float = 0.3
     # Weight of the squared displacement over the whole tile against the squared link residuals.
     warp_damping: float = 0.05
     # Choose the tile by the puzzle area (see _composite) or only by the distance to its border.
     use_foreground: bool = True
+    # Width of the transition between tiles (px), 0 = hard seams. Only for tiles that fit to a
+    # fraction of a pixel (refine_rounds); it hides differences in brightness.
+    feather_px: float = 0.0
     # A link with a larger RMS after the adjustment gives a warning (px).
     warn_rms: float = 1.5
 
@@ -83,6 +99,8 @@ class Mosaic:
     warnings: list[str]
     # Mosaic pixels that lie in at least one tile (255), else 0.
     covered: np.ndarray | None = None
+    # Offsets (px) between overlapping tiles that remain after ``refine_rounds``, per block.
+    offsets: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +114,37 @@ class Warp:
     def __call__(self, points: np.ndarray) -> np.ndarray:
         inside = np.clip(points, 0, self.size)
         return _terms(inside, self.size, self.degree) @ self.coefficients
+
+
+@dataclass(frozen=True)
+class GridWarp:
+    """Displacement of a tile, interpolated linearly between the nodes of a grid."""
+
+    size: tuple[int, int]  # tile width, height
+    values: np.ndarray  # rows x columns x 2
+
+    def weights(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The four nodes around each point (indices into the flattened grid) and their weights."""
+        rows, cols = self.values.shape[:2]
+        x = np.clip(points[:, 0] / self.size[0], 0, 1) * (cols - 1)
+        y = np.clip(points[:, 1] / self.size[1], 0, 1) * (rows - 1)
+        c = np.minimum(x.astype(int), cols - 2)
+        r = np.minimum(y.astype(int), rows - 2)
+        fx, fy = x - c, y - r
+        first = r * cols + c
+        nodes = np.stack([first, first + 1, first + cols, first + cols + 1], 1)
+        return nodes, np.stack([(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy], 1)
+
+    def __call__(self, points: np.ndarray) -> np.ndarray:
+        nodes, weights = self.weights(points)
+        return (self.values.reshape(-1, 2)[nodes] * weights[..., None]).sum(axis=1)
+
+    @staticmethod
+    def of(warp: Warp, step: int) -> "GridWarp":
+        cols, rows = (max(2, round(extent / step) + 1) for extent in warp.size)
+        x, y = np.meshgrid(np.linspace(0, warp.size[0], cols), np.linspace(0, warp.size[1], rows))
+        values = warp(np.stack([x.ravel(), y.ravel()], 1))
+        return GridWarp(warp.size, values.reshape(rows, cols, 2))
 
 
 def _terms(points: np.ndarray, size: tuple[int, int], degree: int) -> np.ndarray:
@@ -278,31 +327,31 @@ def _fit_warps(
     return [Warp(sizes[t], degree, x[t * k : (t + 1) * k]) for t in range(n)]
 
 
-def _inverse_maps(m: np.ndarray, warp: Warp, size: tuple[int, int]) -> tuple:
+def _tile_positions(m: np.ndarray, warp: "Warp | GridWarp", target: np.ndarray) -> np.ndarray:
+    """Tile positions that show the mosaic positions ``target``."""
+    inverse = cv2.invertAffineTransform(m)
+    p = apply(inverse, target)
+    for _ in range(4):
+        p = apply(inverse, target - warp(p))
+    return p
+
+
+def _inverse_maps(m: np.ndarray, warp: "Warp | GridWarp", size: tuple[int, int]) -> tuple:
     """Maps for cv2.remap: the tile position of every mosaic pixel. Calculated on a coarse grid
     and interpolated, the displacement is smooth."""
     step = 16
     gx, gy = np.meshgrid(np.arange(0, size[0] + step, step), np.arange(0, size[1] + step, step))
-    target = np.stack([gx.ravel(), gy.ravel()], 1).astype(float)
-    inverse = cv2.invertAffineTransform(m)
-    p = apply(inverse, target)
-    for _ in range(3):
-        p = apply(inverse, target - warp(p))
+    p = _tile_positions(m, warp, np.stack([gx.ravel(), gy.ravel()], 1).astype(float))
     up = np.array([[step, 0, 0], [0, step, 0]], float)
     return tuple(
         cv2.warpAffine(p[:, c].reshape(gx.shape).astype(np.float32), up, size) for c in (0, 1)
     )
 
 
-def _composite(
-    tiles: list[np.ndarray],
-    transforms: list[np.ndarray],
-    params: MosaicParams,
-    warps: list[Warp] | None = None,
-) -> tuple:
-    """Every mosaic pixel is taken from the tile where it lies deepest inside that tile's puzzle
-    area, so that parts shown dark in one tile (pieces lifted off the glass at the scan border)
-    are taken from another tile that shows them. Outside all puzzle areas the deepest tile wins."""
+def _mosaic_frame(
+    tiles: list[np.ndarray], transforms: list[np.ndarray]
+) -> tuple[tuple[int, int], list[np.ndarray]]:
+    """Size (width, height) of the mosaic and the transforms into it."""
     corners = []
     for tile, m in zip(tiles, transforms, strict=True):
         h, w = tile.shape[:2]
@@ -310,15 +359,145 @@ def _composite(
     allc = np.vstack(corners)
     lo = np.floor(allc.min(axis=0))
     hi = np.ceil(allc.max(axis=0))
-    size = (int(hi[0] - lo[0]), int(hi[1] - lo[1]))
+    shifted = [np.column_stack([m[:, :2], m[:, 2] - lo]) for m in transforms]
+    return (int(hi[0] - lo[0]), int(hi[1] - lo[1])), shifted
+
+
+@dataclass
+class _Blocks:
+    """Offsets of tile j against tile i, measured at mosaic positions."""
+
+    i: int
+    j: int
+    points: np.ndarray
+    offsets: np.ndarray
+    response: np.ndarray
+
+
+def _match_blocks(
+    tiles: list[np.ndarray],
+    transforms: list[np.ndarray],
+    warps: list["GridWarp"],
+    size: tuple[int, int],
+    params: MosaicParams,
+) -> list[_Blocks]:
+    """Phase correlation of all overlapping tiles on a grid of blocks."""
+    half = params.block_half
+    window = cv2.createHanningWindow((2 * half, 2 * half), cv2.CV_32F)
+    images, inside = [], []
+    for tile, m, warp in zip(tiles, transforms, warps, strict=True):
+        maps = _inverse_maps(m, warp, size)
+        images.append(cv2.remap(tile, *maps, cv2.INTER_LINEAR).astype(np.float32))
+        full = np.full(tile.shape[:2], 255, np.uint8)
+        inside.append(cv2.remap(full, *maps, cv2.INTER_NEAREST) > 0)
+    ys = range(half, size[1] - half, params.block_step)
+    xs = range(half, size[0] - half, params.block_step)
+    out = []
+    for i in range(len(tiles)):
+        for j in range(i + 1, len(tiles)):
+            both = inside[i] & inside[j]
+            found = []
+            for y in ys:
+                for x in xs:
+                    at = np.s_[y - half : y + half, x - half : x + half]
+                    if not both[at].all():
+                        continue
+                    a, b = images[i][at], images[j][at]
+                    if min(a.std(), b.std()) < params.block_contrast:
+                        continue
+                    (dx, dy), response = cv2.phaseCorrelate(a, b, window)
+                    if response >= params.block_response and max(abs(dx), abs(dy)) < half / 2:
+                        found.append((x, y, dx, dy, response))
+            if found:
+                f = np.array(found)
+                out.append(_Blocks(i, j, f[:, :2], f[:, 2:4], f[:, 4]))
+    return out
+
+
+def _curvature(rows: int, cols: int) -> np.ndarray:
+    """Second differences of a grid along both axes, one equation per row."""
+    index = np.arange(rows * cols).reshape(rows, cols)
+    triples = np.concatenate(
+        [
+            np.stack([index[:-2], index[1:-1], index[2:]], -1).reshape(-1, 3),
+            np.stack([index[:, :-2], index[:, 1:-1], index[:, 2:]], -1).reshape(-1, 3),
+        ]
+    )
+    out = np.zeros((len(triples), rows * cols))
+    out[np.arange(len(triples))[:, None], triples] = (1.0, -2.0, 1.0)
+    return out
+
+
+def _refine_warps(
+    tiles: list[np.ndarray],
+    transforms: list[np.ndarray],
+    warps: list[Warp],
+    params: MosaicParams,
+) -> tuple[list["GridWarp"], np.ndarray]:
+    """Displacement grids that bring the blocks of overlapping tiles together, and the offsets
+    that remain."""
+    size, transforms = _mosaic_frame(tiles, transforms)
+    grids = [GridWarp.of(w, params.grid_step) for w in warps]
+    gray = [cv2.cvtColor(t, cv2.COLOR_BGR2GRAY) if t.ndim == 3 else t for t in tiles]
+    starts = np.cumsum([0] + [g.values.shape[0] * g.values.shape[1] for g in grids])
+    # A little damping fixes what no block determines.
+    regular = 1e-4 * np.eye(starts[-1])
+    for g, start in zip(grids, starts, strict=False):
+        bend = _curvature(*g.values.shape[:2])
+        part = slice(start, start + bend.shape[1])
+        regular[part, part] += params.grid_stiffness * bend.T @ bend
+    for _ in range(params.refine_rounds):
+        rows, gaps, weights = [], [], []
+        for blocks in _match_blocks(gray, transforms, grids, size, params):
+            a = np.zeros((len(blocks.points), starts[-1]))
+            line = np.arange(len(a))[:, None]
+            # What tile i shows at x, tile j shows at x + offset.
+            for t, at, sign in (
+                (blocks.i, blocks.points, 1.0),
+                (blocks.j, blocks.points + blocks.offsets, -1.0),
+            ):
+                nodes, w = grids[t].weights(_tile_positions(transforms[t], grids[t], at))
+                a[line, starts[t] + nodes] = sign * w
+            rows.append(a)
+            gaps.append(blocks.offsets)
+            weights.append(blocks.response)
+        if not rows:
+            break
+        a, gap, trust = np.vstack(rows), np.vstack(gaps), np.concatenate(weights)
+        w = trust
+        for _ in range(6):
+            x = np.linalg.solve((a * w[:, None]).T @ a + regular, (a * w[:, None]).T @ gap)
+            # Cauchy weights: repetitive print can match at the wrong place.
+            w = trust / (1 + (np.linalg.norm(a @ x - gap, axis=1) / 2.0) ** 2)
+        grids = [
+            replace(
+                g,
+                values=g.values + x[start : start + g.values[..., 0].size].reshape(g.values.shape),
+            )
+            for g, start in zip(grids, starts, strict=False)
+        ]
+    remaining = [
+        np.linalg.norm(b.offsets, axis=1)
+        for b in _match_blocks(gray, transforms, grids, size, params)
+    ]
+    return grids, np.concatenate(remaining) if remaining else np.zeros(0)
+
+
+def _composite(
+    tiles: list[np.ndarray],
+    transforms: list[np.ndarray],
+    params: MosaicParams,
+    warps: list[Warp] | list[GridWarp] | None = None,
+) -> tuple:
+    """Every mosaic pixel is taken from the tile where it lies deepest inside that tile's puzzle
+    area, so that parts shown dark in one tile (pieces lifted off the glass at the scan border)
+    are taken from another tile that shows them. Outside all puzzle areas the deepest tile wins."""
+    size, shifted = _mosaic_frame(tiles, transforms)
     unshrunk = replace(params, mask_erode_px=0)
-    shifted = []
     image = np.zeros((size[1], size[0], 3), np.uint8)
     best = np.zeros((size[1], size[0]), np.float32)
-    for t, (tile, m) in enumerate(zip(tiles, transforms, strict=True)):
-        m = m.copy()
-        m[:, 2] -= lo
-        shifted.append(m)
+    layers = []
+    for t, (tile, m) in enumerate(zip(tiles, shifted, strict=True)):
         h, w = tile.shape[:2]
         inside = np.zeros((h + 2, w + 2), np.uint8)
         inside[1:-1, 1:-1] = 1
@@ -337,9 +516,23 @@ def _composite(
             maps = _inverse_maps(m, warps[t], size)
             wd = cv2.remap(weight, *maps, cv2.INTER_LINEAR)
             wi = cv2.remap(tile, *maps, cv2.INTER_CUBIC)
+        if params.feather_px > 0:
+            layers.append((wd, wi))
+            best = np.maximum(best, wd)
+            continue
         take = wd > best
         image[take] = wi[take]
         best[take] = wd[take]
+    if layers:
+        # Highest weight for the deepest tile, falling to 0 for tiles feather_px less deep and
+        # towards the border of each tile.
+        total = np.zeros(best.shape, np.float32)
+        mixed = np.zeros(image.shape, np.float32)
+        for wd, wi in layers:
+            share = np.clip(1.0 - (best - wd) / params.feather_px, 0.0, 1.0) * wd
+            total += share
+            mixed += share[..., None] * wi
+        image = np.round(mixed / np.maximum(total, 1e-6)[..., None]).clip(0, 255).astype(np.uint8)
     return image, shifted, (best > 0).astype(np.uint8) * 255
 
 
@@ -362,6 +555,9 @@ def stitch(tiles: list[np.ndarray], params: MosaicParams | None = None) -> Mosai
     warps = None
     if params.warp_degree > 0:
         warps = _fit_warps(transforms, links, [t.shape[1::-1] for t in tiles], params)
+    offsets = None
+    if warps is not None and params.refine_rounds > 0:
+        warps, offsets = _refine_warps(tiles, transforms, warps, params)
     warnings = []
     for link in links:
         d = apply(transforms[link.i], link.points_i) - apply(transforms[link.j], link.points_j)
@@ -371,7 +567,7 @@ def stitch(tiles: list[np.ndarray], params: MosaicParams | None = None) -> Mosai
         if link.rms > params.warn_rms:
             warnings.append(f"tiles {link.i}-{link.j}: residual {link.rms:.2f} px after adjustment")
     image, transforms, covered = _composite(tiles, transforms, params, warps)
-    return Mosaic(image, transforms, links, warnings, covered)
+    return Mosaic(image, transforms, links, warnings, covered, offsets)
 
 
 def draw_tiles(mosaic: Mosaic, shapes: list[tuple[int, int]]) -> np.ndarray:

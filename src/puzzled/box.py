@@ -6,8 +6,8 @@
    the end of the lid.
 3. If the lid has a plain margin around the motif, level the image by the frame between margin
    and motif: it is printed, whereas the edges of the lid are bent. Otherwise level by the edges.
-4. Crop to the edges. Alpha 0 marks what is not the lid: slivers of background along the edges
-   and areas that no scan covers.
+4. Crop to the edges. Slivers of background remain along the bent edges: a plain margin is
+   continued over them, without one they get alpha 0, like areas that no scan covers.
 
 Print on top of the motif (titles, logos) is not recognized; it has to be masked by hand.
 """
@@ -17,11 +17,16 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+from scipy import ndimage
 
 from puzzled import mosaic
 
-STITCH_PARAMS = mosaic.MosaicParams(ransac_px=12.0, warp_degree=4, use_foreground=False)
+STITCH_PARAMS = mosaic.MosaicParams(
+    ransac_px=12.0, warp_degree=4, refine_rounds=4, use_foreground=False, feather_px=300.0
+)
 
+# Offset between overlapping scans that is reported if more than 5 % of the blocks exceed it (px).
+MAX_OFFSET = 2.0
 # Lab lightness (0..100) above which a pixel belongs to the lid.
 LID_LIGHTNESS = 25.0
 # Edges are searched on this many lines per side, on runs of at least EDGE_RUN pixels.
@@ -36,6 +41,14 @@ MARGIN_AB = 8.0
 MARGIN_L = 15.0
 # Background slivers along the edges are searched up to this depth (px).
 SLIVER_PX = 70
+# Lightness and colour distance from the plain margin next to it that are taken for the edge of
+# the lid (bare cardboard, shadow), and the shortest such run along the side (px).
+EDGE_L = 9.0
+EDGE_AB = 7.0
+EDGE_SPECK = 9
+# Window for smoothing the edge along the side, and how far inside of it the lid is used (px).
+EDGE_SMOOTH = 501
+EDGE_INSET = 8
 
 SIDES = ("top", "right", "bottom", "left")
 
@@ -180,26 +193,42 @@ def _inner_points(lab: np.ndarray, outer: list[np.ndarray], color: np.ndarray) -
     return out
 
 
-def _slivers(lab: np.ndarray, color: np.ndarray | None, depth: int) -> np.ndarray:
-    """Pixels along the image border that are not the lid (background, bare cardboard edge)."""
-    h, w = lab.shape[:2]
-    off = lab[..., 0] < LID_LIGHTNESS + 2
+def _edge_depths(lab: np.ndarray, color: np.ndarray | None, side: int, depth: int) -> np.ndarray:
+    """Per position along a side: the depth up to which there is background, shadow or bare
+    cardboard, as a smooth line of at most ``depth``."""
+    view = _from_side(lab, side)
+    strip = view[:depth]
+    off = strip[..., 0] < LID_LIGHTNESS + 2
     if color is not None:
-        off |= lab[..., 0] > color[0] + MARGIN_L
-    result = np.zeros((h, w), bool)
+        # Compare with the margin next to it: its lightness changes along the bent edge.
+        near = np.median(view[depth // 2 : depth], axis=0)
+        near = ndimage.median_filter(near, (101, 1), mode="nearest")
+        off |= np.abs(strip[..., 0] - near[:, 0]) > EDGE_L
+        off |= np.linalg.norm(strip[..., 1:] - near[:, 1:], axis=-1) > EDGE_AB
+    # Single specks are short.
+    off = cv2.morphologyEx(off.astype(np.uint8), cv2.MORPH_OPEN, np.ones((1, EDGE_SPECK), np.uint8))
+    last = np.where(off.any(axis=0), depth - off[::-1].argmax(axis=0), 0).astype(float)
+    # In the corners the neighbouring side is seen; it is cleaned on its own.
+    last[:depth], last[-depth:] = last[depth], last[-depth - 1]
+    last = ndimage.maximum_filter1d(last, EDGE_SMOOTH, mode="nearest")
+    smooth = ndimage.gaussian_filter1d(last, EDGE_SMOOTH / 4, mode="nearest")
+    return np.minimum(smooth + EDGE_INSET, depth)
+
+
+def _clean_edges(image: np.ndarray, color: np.ndarray | None, depth: int) -> np.ndarray:
+    """Replace what is not the lid along the image border (in place). A plain margin goes on
+    there: it is mirrored. Otherwise the motif is unknown: returns the mask of these pixels."""
+    hidden = np.zeros(image.shape[:2], bool)
+    lab = _lab(image, 1.5)
     for side in range(4):
-        band = _from_side(off, side)[:depth]
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(band.astype(np.uint8))
-        # Long components, and those that touch the image border; single specks are print.
-        keep = np.zeros(count, bool)
-        keep[1:] = stats[1:, cv2.CC_STAT_WIDTH] > 150
-        keep[np.unique(labels[0])] = True
-        keep[0] = False
-        found = cv2.dilate(keep[labels].astype(np.uint8), np.ones((9, 9), np.uint8))
-        # What lies outside of a sliver is not the lid either.
-        found = np.maximum.accumulate(found[::-1], axis=0)[::-1]
-        _from_side(result, side)[:depth] |= found > 0
-    return result
+        edges = np.round(_edge_depths(lab, color, side, depth)).astype(int)
+        rows, cols = np.nonzero(np.arange(depth)[:, None] < edges)
+        if color is None:
+            _from_side(hidden, side)[rows, cols] = True
+        else:
+            view = _from_side(image, side)
+            view[rows, cols] = view[2 * edges[cols] - rows, cols]
+    return hidden
 
 
 def compose(tiles: list[np.ndarray], params: mosaic.MosaicParams = STITCH_PARAMS) -> Box:
@@ -218,6 +247,12 @@ def compose(tiles: list[np.ndarray], params: mosaic.MosaicParams = STITCH_PARAMS
         raise BoxError(f"no lid edge found at: {', '.join(missing)}")
 
     warnings = list(stitched.warnings)
+    offsets = stitched.offsets
+    if offsets is not None and len(offsets) and np.percentile(offsets, 95) > MAX_OFFSET:
+        warnings.append(
+            f"overlapping scans still differ by {np.percentile(offsets, 95):.1f} px or more in 5% "
+            "of the overlap"
+        )
     outer_corners = _corners(outer_lines, w, h)
     frame = outer_corners
     color = _margin_color(lab, outer)
@@ -249,8 +284,8 @@ def compose(tiles: list[np.ndarray], params: mosaic.MosaicParams = STITCH_PARAMS
             size[1] - float(bl[1] + br[1]) / 2,
             float(tl[0] + bl[0]) / 2,
         )
-        depth = max(1, min(depth, int(min(margin_px) / 2)))
-    hidden = _slivers(_lab(level, 2.0), color, depth) | ~seen
+        depth = max(1, min(depth, int(min(margin_px) / 2.2)))
+    hidden = _clean_edges(level, color, depth) | ~seen
     fill = np.median(level[~hidden], axis=0)
     if color is not None:
         fill = cv2.cvtColor(color[None, None].astype(np.float32), cv2.COLOR_LAB2BGR)[0, 0] * 255
