@@ -611,8 +611,11 @@ def locate(
     reference: np.ndarray,
     params: ReferenceParams | None = None,
     visible: np.ndarray | None = None,
+    plain: frozenset[str] = frozenset(),
 ) -> Localization:
-    """``visible`` is the mask of read_image; without it the whole reference is used."""
+    """``visible`` is the mask of read_image; without it the whole reference is used. ``plain``:
+    pieces of a plain margin (margin.find), which look the same in many cells: they are not
+    searched and stay unlocated."""
     params = params or ReferenceParams()
     sides_by_id = {ps.id: ps for ps in all_sides}
     warnings = []
@@ -622,7 +625,7 @@ def locate(
     if descriptors is None:
         raise ValueError("no features in the reference image")
     ref_points = np.array([k.pt for k in keypoints], np.float64)
-    ids = [ps.id for ps in all_sides]
+    ids = [ps.id for ps in all_sides if ps.id not in plain]
     args = (puzzle.pieces_dir, ref_points, descriptors, params)
     found = workers.in_workers(
         _match_piece, ids, _PieceMatcher, args, groundtruth.PARALLEL_MIN_PIECES
@@ -670,7 +673,7 @@ def locate(
     else:
         warnings.append("rows/cols not set in puzzle.toml: no grid cells")
 
-    unlocated = []
+    unlocated = sorted(plain)
     model = None
     if weak and grid is not None:
         inside = [
@@ -691,7 +694,7 @@ def locate(
         for pid, p in found.items():
             p.inliers = fits[pid][1]
         placements |= found
-        unlocated = [pid for pid in weak if pid not in found]
+        unlocated += [pid for pid in weak if pid not in found]
     elif weak:
         # Normalized correlation on the reference resampled to the piece scale.
         resized = cv2.resize(

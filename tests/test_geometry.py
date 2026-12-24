@@ -140,7 +140,7 @@ def test_coarse_pass_keeps_the_best_candidates() -> None:
         curves.append(curve("tab", shape, length, piece=f"T{n}"))
         curves.append(curve("blank", shape, length + rng.normal(0, 1), piece=f"B{n}"))
     every = geometry.ranked(geometry.match_all(curves, replace(PARAMS, refine=0)))
-    few = replace(PARAMS, refine=12, keep=4)
+    few = replace(PARAMS, preselect=20, refine=12, keep=4)
     matches = geometry.match_all(curves, few)
     assert len(matches) < 40 * 40
     chosen = geometry.ranked(matches)
@@ -148,3 +148,5 @@ def test_coarse_pass_keeps_the_best_candidates() -> None:
         assert chosen[key][:4] == matches[:4]
     with pytest.raises(ValueError):
         geometry.match_all(curves, replace(PARAMS, refine=5, keep=20))
+    with pytest.raises(ValueError):
+        geometry.match_all(curves, replace(PARAMS, preselect=30, refine=40))

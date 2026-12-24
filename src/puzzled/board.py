@@ -128,6 +128,8 @@ class Prior:
     # 1 - reliability per located piece as integer multiples of 1 / DOUBT_UNIT: sums of them are
     # exact and do not depend on the order.
     doubt: dict[str, int] = field(init=False)
+    # LLR of a located piece at its cell and rotation, and anywhere else.
+    levels: dict[str, tuple[float, float]] = field(init=False)
     _claimed_llr: dict[Cell, float] = field(init=False)
     _unclaimed_llr: float = field(init=False)
 
@@ -138,6 +140,14 @@ class Prior:
         self.at = dict(at)
         self.doubt = {
             pid: round((1.0 - p.reliability) * DOUBT_UNIT) for pid, p in self.located.items()
+        }
+        places = 4 * self.cells
+        self.levels = {
+            pid: (
+                math.log(p.reliability * places),
+                math.log((1.0 - p.reliability) * places / (places - 1)),
+            )
+            for pid, p in self.located.items()
         }
         left = {
             cell: max(math.prod(1.0 - self.located[pid].reliability for pid in pids), 1e-6)
@@ -152,10 +162,8 @@ class Prior:
         p = self.located.get(placement.piece)
         if p is None:
             return self.unlocated_llr(cell)
-        places = 4 * self.cells
-        if p.cell == cell and p.rotation == placement.rotation:
-            return math.log(p.reliability * places)
-        return math.log((1.0 - p.reliability) * places / (places - 1))
+        here, elsewhere = self.levels[placement.piece]
+        return here if p.cell == cell and p.rotation == placement.rotation else elsewhere
 
     def unlocated_llr(self, cell: Cell) -> float:
         return self._claimed_llr.get(cell, self._unclaimed_llr)

@@ -523,7 +523,7 @@ def cmd_locate(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from puzzled import groundtruth, reference, sides
+    from puzzled import groundtruth, margin, reference, sides
 
     pz = puzzle.load(args.puzzle_dir)
     if pz.reference is None:
@@ -536,7 +536,11 @@ def cmd_locate(args: argparse.Namespace) -> int:
     image, visible = loaded
     start = time.perf_counter()
     try:
-        loc = reference.locate(pz, sides.load(pz), image, visible=visible)
+        all_sides = sides.load(pz)
+        plain = margin.find(pz, all_sides)
+        if plain:
+            print(f"margin    {len(plain)} pieces in the plain margin are not searched")
+        loc = reference.locate(pz, all_sides, image, visible=visible, plain=plain)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

@@ -153,6 +153,14 @@ def test_correlation_in_cells_finds_every_piece(tmp_path: Path) -> None:
         assert np.abs(p.corners - by_features.corners).max() < 0.15 * loc.grid.width
 
 
+def test_plain_pieces_are_not_searched(tmp_path: Path) -> None:
+    pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
+    plain = frozenset({all_sides[0].id, all_sides[3].id})
+    loc = reference.locate(pz, all_sides, assembled, plain=plain)
+    assert set(loc.unlocated) == plain
+    assert len(loc.placements) == len(all_sides) - 2
+
+
 def test_open_edges_take_no_flat_sides() -> None:
     from puzzled import board as bd
 

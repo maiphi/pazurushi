@@ -207,6 +207,56 @@ def test_wrong_located_piece_is_overruled_by_seams() -> None:
     assert result.board.cells == truth
 
 
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_search_bookkeeping_matches_a_full_scan(lookahead: bool) -> None:
+    from test_board import truth_prior
+
+    frame, kinds, scores, truth = noisy_puzzle(5, 6, seed=8, sigma=2.0)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    board.prior = truth_prior(frame, truth, keep=lambda c: (c[0] + c[1]) % 3 == 0)
+    search = solver.Search(board, solver.SolverParams(lookahead=lookahead))
+    rng = np.random.default_rng(1)
+    placed = 0
+    for _ in range(60):
+        found = search.best()
+        # The same from all frontier cells instead of the heap.
+        scan = None
+        for cell in board.frontier():
+            hyps = search.hypotheses(cell)
+            if hyps:
+                key = (hyps[0].confidence, board.occupied_neighbours(cell), hyps[0].score)
+                if scan is None or key > scan[0]:
+                    scan = (key, cell)
+        assert (found and found[0]) == (scan and scan[1])
+        if found is None:
+            break
+        cell, hyps = found
+        for h in hyps:
+            assert h.llr == pytest.approx(board.placement_llr(cell, h.placement))
+        action = rng.random()
+        if action < 0.15 and board.cells:
+            search.remove(sorted(board.cells)[rng.integers(len(board.cells))])
+        elif action < 0.3:
+            search.exclude(cell, hyps[0].placement)
+        elif action < 0.4:
+            search.set_excluded([(cell, hyps[0].placement)])
+        else:
+            search.place(cell, hyps[0].placement)
+            placed += 1
+        fresh = solver.FreePieces(board)
+        assert search.free.unlocated == fresh.unlocated
+        assert search.free.located == fresh.located and search.free.doubts == fresh.doubts
+    assert placed > 15
+
+
+def test_intended_gaps_are_not_doubtful() -> None:
+    frame, kinds, scores, truth = logical_puzzle(4, 5, seed=3)
+    board = truth_board(frame, kinds, scores, truth)
+    board.remove((1, 1))
+    assert (0, 1) in solver.doubtful_cells(board, -6.0)
+    assert not solver.doubtful_cells(board, -6.0, gaps=False)
+
+
 def without(cells, kinds, scores, truth):
     """The puzzle without the pieces of the given cells."""
     gone = {truth[c].piece for c in cells}

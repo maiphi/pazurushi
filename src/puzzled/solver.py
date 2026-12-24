@@ -158,6 +158,8 @@ class Candidates:
             by_side[tab].append((llr, blank))
             by_side[blank].append((llr, tab))
         self.partners = {k: [key for _, key in sorted(v, reverse=True)] for k, v in by_side.items()}
+        # LLR per side key and partner.
+        self.llr = {k: {key: llr for llr, key in v} for k, v in by_side.items()}
         # Pieces of the partners, without repetition.
         self.pieces = {
             k: dict.fromkeys(key.split("/")[0] for key in v) for k, v in self.partners.items()
@@ -236,20 +238,22 @@ class FreePieces:
         return unlocated, located, doubts / DOUBT_UNIT
 
 
-def enumerate_hypotheses(
+def placement_scores(
     board: Board, cell: Cell, candidates: Candidates, free: FreePieces
-) -> tuple[list[Hypothesis], float]:
-    """Valid hypotheses for an empty cell from the stored candidates of its occupied
-    neighbours and the located pieces the prior puts there (unsorted, without confidence), and
-    the log-weight of all other free pieces of the right class (one rotation each, at the floor
+) -> tuple[list[tuple[str, int, float]], float]:
+    """Valid placements (piece, rotation, placement LLR) on an empty cell from the stored
+    candidates of its occupied neighbours and the located pieces the prior puts there, and the
+    log-weight of all other free pieces of the right class (one rotation each, at the floor
     LLR of every seam plus their prior LLR here)."""
+    prior, table = board.prior, board.table
     # Pieces with a stored candidate here; a dict keeps their order, so runs are reproducible.
     explicit: dict[str, None] = {}
-    if board.prior is not None:
-        explicit.update((pid, None) for pid in board.prior.at.get(cell, []))
+    if prior is not None:
+        explicit.update((pid, None) for pid in prior.at.get(cell, []))
     floor = 0.0
     need: list[str | None] = [None] * 4
-    seams = []  # (direction, side key of the neighbour, whether that side is a tab)
+    # Direction, LLR of the stored partners of the neighbour's side, and its lowest LLR.
+    seams = []
     for d in board.frame.outer_edges(cell):
         if d in board.frame.border:
             need[d] = sides_mod.FLAT
@@ -259,51 +263,77 @@ def enumerate_hypotheses(
             continue
         i = other.side((d + 2) % 4)
         key = candidates.keys[other.piece][i]
-        kind = board.kinds[other.piece][i]
-        need[d] = PARTNER_KIND.get(kind, "none")
-        seams.append((d, key, kind == sides_mod.TAB))
+        need[d] = PARTNER_KIND.get(board.kinds[other.piece][i], "none")
+        partners = candidates.llr.get(key, {})
+        seams.append((d, partners, table.lowest.get(key, math.inf)))
         explicit.update(candidates.pieces.get(key, {}))
-        floor += board.table.lowest.get(key, board.table.global_lowest) - board.table.floor_margin
-    explicit = {pid: None for pid in explicit if pid not in board.where}
+        floor += table.lowest.get(key, table.global_lowest) - table.floor_margin
+    where = board.where
+    explicit = {pid: None for pid in explicit if pid not in where}
     out = []
     if board.params.violation_llr == -math.inf:
         # The same as placement_llr, only for the rotations that fit.
         turns = candidates.turns(tuple(need))
-        get = board.table.get
+        lowest, margin = table.lowest, table.floor_margin
+        unlocated_llr = 0.0 if prior is None else prior.unlocated_llr(cell)
+        levels = {} if prior is None else prior.levels
         for pid in explicit:
-            for r in turns[pid]:
-                p = Placement(pid, r)
-                llr = board.prior_llr(cell, p)
-                keys = candidates.keys[pid]
-                for d, key, is_tab in seams:
+            fits = turns[pid]
+            if not fits:
+                continue
+            keys = candidates.keys[pid]
+            here = elsewhere = unlocated_llr
+            turn = -1
+            if pid in levels:
+                here, elsewhere = levels[pid]
+                where_located = prior.located[pid]
+                if where_located.cell == cell:
+                    turn = where_located.rotation
+            for r in fits:
+                llr = here if r == turn else elsewhere
+                for d, partners, low in seams:
                     own = keys[(d - r) % 4]
-                    llr += get(key, own) if is_tab else get(own, key)
-                out.append(Hypothesis(p, llr, llr))
+                    value = partners.get(own)
+                    if value is None:
+                        # As PairTable.get for a pair that is not stored.
+                        value = min(low, lowest.get(own, math.inf))
+                        if value == math.inf:
+                            value = table.global_lowest
+                        value -= margin
+                    llr += value
+                out.append((pid, r, llr))
     else:
         for pid in explicit:
             for r in range(4):
-                p = Placement(pid, r)
-                llr = board.placement_llr(cell, p)
+                llr = board.placement_llr(cell, Placement(pid, r))
                 if llr > -math.inf:
-                    out.append(Hypothesis(p, llr, llr))
+                    out.append((pid, r, llr))
     unlocated, located, doubt = free.without(board.frame.flat_sides(cell), explicit)
     if unlocated + located == 0:
         return out, -math.inf
-    if board.prior is None:
+    if prior is None:
         return out, math.log(unlocated) + floor
     # None of these pieces is located here: the same for every rotation, and for all of them
     # that are not located anywhere.
-    weight = unlocated * math.exp(board.prior.unlocated_llr(cell))
-    places = 4 * board.prior.cells
+    weight = unlocated * math.exp(prior.unlocated_llr(cell))
+    places = 4 * prior.cells
     weight += doubt * places / (places - 1)
     return out, math.log(weight) + floor if weight > 0 else -math.inf
+
+
+def enumerate_hypotheses(
+    board: Board, cell: Cell, candidates: Candidates, free: FreePieces
+) -> tuple[list[Hypothesis], float]:
+    """``placement_scores`` as hypotheses (unsorted, without confidence)."""
+    scores, lump = placement_scores(board, cell, candidates, free)
+    return [Hypothesis(Placement(pid, r), llr, llr) for pid, r, llr in scores], lump
 
 
 def log_evidence(board: Board, cell: Cell, candidates: Candidates, free: FreePieces) -> float:
     """log of the summed likelihood ratio of all free pieces on an empty cell: how well
     *some* piece fits there (or, with missing pieces, that it is a hole)."""
-    hyps, lump = enumerate_hypotheses(board, cell, candidates, free)
-    values = [h.llr for h in hyps]
+    scores, lump = placement_scores(board, cell, candidates, free)
+    values = [llr for _, _, llr in scores]
     values += [lump, board.hole_llr(cell)]
     top = max(values)
     if top == -math.inf:
@@ -565,9 +595,9 @@ def fill(search: Search, params: SolverParams) -> list[Step]:
     return steps
 
 
-def doubtful_cells(board: Board, below: float) -> set[Cell]:
-    """Occupied cells at a seam with an LLR lower than ``below``, and those next to an empty cell
-    if more cells are empty than pieces are missing."""
+def doubtful_cells(board: Board, below: float, gaps: bool = True) -> set[Cell]:
+    """Occupied cells at a seam with an LLR lower than ``below``, and with ``gaps`` those next to
+    an empty cell if more cells are empty than pieces are missing."""
     out = set()
     for cell, placement in board.cells.items():
         for d in (1, 2):
@@ -575,6 +605,8 @@ def doubtful_cells(board: Board, below: float) -> set[Cell]:
             other = board.cells.get(n)
             if other is not None and board.seam_llr(placement, d, other) < below:
                 out |= {cell, n}
+    if not gaps:
+        return out
     empty = [c for c in board.frame.cells() if c not in board.cells]
     if len(empty) > sum(board.missing.values()):
         around = {neighbour(c, d) for c in empty for d in STEP}
@@ -874,11 +906,13 @@ def improve(
     if params.lookahead:
         fillers.append(replace(params, lookahead=False))
     tried: set[tuple[frozenset[Cell], bool]] = set()
+    # Cells left empty on purpose say nothing about the pieces around them.
+    gaps = params.min_confidence == 0
 
     def refill(reach: int) -> Result | None:
         # Around every slightly bad seam it would be half the puzzle: only around the worst.
         for below in params.improve_below[: 1 if reach else None]:
-            doubtful = doubtful_cells(result.board, below)
+            doubtful = doubtful_cells(result.board, below, gaps)
             if reach and previous is not None:
                 now = result.board.cells
                 changed = {c for c in now.keys() | previous if now.get(c) != previous.get(c)}
@@ -896,7 +930,7 @@ def improve(
         return None
 
     def exchange() -> Result | None:
-        doubtful = doubtful_cells(result.board, params.improve_below[0])
+        doubtful = doubtful_cells(result.board, params.improve_below[0], gaps)
         new = best_exchanges(result.board, doubtful, constraints)
         return _apply_exchange(result, new, params, constraints) if new else None
 
