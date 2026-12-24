@@ -726,6 +726,11 @@ class _ExchangeTable:
             if blank in at:
                 partners[tab].append((*at[blank], llr))
 
+        column_of = {p.piece: m for m, p in enumerate(placed)}
+        levels = {} if board.prior is None else board.prior.levels
+        located = np.array([p.piece in levels for p in placed])
+        elsewhere = np.array([levels.get(p.piece, (0.0, 0.0))[1] for p in placed])
+
         self.total = np.zeros((n, n, 4))
         self.base = np.zeros((n, n))
         self.seams = np.zeros((4, n, n))
@@ -751,19 +756,21 @@ class _ExchangeTable:
                 self.total[t] += llr[:, facing]
                 self.seams[d, t] = llr[rows, (d - rotation) % 4]
             self.total[t][bad] = board.params.violation_llr
+            prior_llr = np.zeros((n, 4))
             if board.prior is not None:
-                for m, p in enumerate(placed):
-                    # The same for all turns except the located one.
-                    where = board.prior.located.get(p.piece)
-                    turns = range(4) if where is not None and where.cell == cell else (0,)
-                    values = [board.prior.llr(cell, Placement(p.piece, r)) for r in turns]
-                    self.total[t, m] += values if len(values) == 4 else values[0]
+                # The same for all cells and turns except the located one.
+                prior_llr[:] = np.where(located, elsewhere, board.prior.unlocated_llr(cell))[
+                    :, None
+                ]
+                for pid in board.prior.at.get(cell, []):
+                    m = column_of.get(pid)
+                    if m is not None:
+                        prior_llr[m, board.prior.located[pid].rotation] = board.prior.levels[pid][0]
+            self.total[t] += prior_llr
             self.base[t] = np.where(bad[rows, rotation], board.params.violation_llr, 0.0)
-            if board.prior is not None:
-                self.base[t] += [board.prior.llr(cell, p) for p in placed]
+            self.base[t] += prior_llr[rows, rotation]
         # Rejected placements are as impossible as a violation of the side kinds.
         row_of = {cell: t for t, cell in enumerate(cells)}
-        column_of = {p.piece: m for m, p in enumerate(placed)}
         for cell, p in excluded:
             t, m = row_of.get(cell), column_of.get(p.piece)
             if t is None or m is None:
@@ -1076,6 +1083,10 @@ CORE_CONFIDENCE = 0.5
 SURE_CONFIDENCE = 0.99
 # The core may lie this many cells off the position the reference suggests, in each direction.
 MAX_SHIFT = 2
+# The second best shift is only solved properly if the best one leads by less than this much LLR
+# per margin piece. On noisy segments (111 to 416 margin pieces) the quick comparison was always
+# right, and solving both properly changed the lead by at most 1.2 per margin piece.
+CLEAR_LEAD = 1.5
 
 
 def _moved(steps: list[Step], rows: int, cols: int) -> list[Step]:
@@ -1178,13 +1189,14 @@ def solve_in_stages(
     if report is not None:
         report(core, ranked)
     # The quick solutions may be close: the best ones are solved properly.
-    best = [shift for _, shift in ranked[: max(1, params.improve_starts)]]
+    enough = ranked[0][0] - CLEAR_LEAD * len(margin)
+    best = [s for llr, s in ranked[: max(1, params.improve_starts)] if llr >= enough]
     parallel = parallel and len(best) > 1
     with _process_pool(len(best)) if parallel else nullcontext() as pool:
         run = map if pool is None else pool.map
         results = list(run(_solve_around, repeat(board), repeat(core.steps), best, repeat(params)))
     results.sort(key=lambda r: r.board.total_llr(), reverse=True)
-    lead = None
+    lead = ranked[0][0] - ranked[1][0] if len(ranked) > 1 else None
     if len(results) > 1:
         lead = results[0].board.total_llr() - results[1].board.total_llr()
     return replace(results[0], margin=margin, shift_lead=lead)
