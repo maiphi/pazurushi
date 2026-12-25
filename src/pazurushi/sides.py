@@ -30,8 +30,8 @@ from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 
-from puzzled.puzzle import Puzzle
-from puzzled.segment import DEBUG_DIR, Piece
+from pazurushi.puzzle import Puzzle
+from pazurushi.segment import DEBUG_DIR, Piece
 
 SIDES_FILE = "sides.json"
 FORMAT_VERSION = 1

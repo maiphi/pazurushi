@@ -31,11 +31,11 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import lsqr
 from scipy.spatial import cKDTree
 
-from puzzled import geometry
-from puzzled import sides as sides_mod
-from puzzled.board import STEP, Board, Cell, Placement, neighbour
-from puzzled.segment import Piece
-from puzzled.sides import PieceSides
+from pazurushi import geometry
+from pazurushi import sides as sides_mod
+from pazurushi.board import STEP, Board, Cell, Placement, neighbour
+from pazurushi.segment import Piece
+from pazurushi.sides import PieceSides
 
 
 @dataclass

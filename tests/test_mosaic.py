@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import synth
 
-from puzzled import groundtruth, mosaic, puzzle, segment, sides
+from pazurushi import groundtruth, mosaic, puzzle, segment, sides
 
 
 def make_tile(img: np.ndarray, x0: int, x1: int, angle_deg: float, offset, seed: int):

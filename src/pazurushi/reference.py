@@ -35,12 +35,12 @@ import cv2
 import numpy as np
 from scipy.optimize import minimize
 
-from puzzled import board as board_mod
-from puzzled import groundtruth, workers
-from puzzled import sides as sides_mod
-from puzzled.puzzle import Puzzle
-from puzzled.segment import DEBUG_DIR
-from puzzled.sides import PieceSides
+from pazurushi import board as board_mod
+from pazurushi import groundtruth, workers
+from pazurushi import sides as sides_mod
+from pazurushi.puzzle import Puzzle
+from pazurushi.segment import DEBUG_DIR
+from pazurushi.sides import PieceSides
 
 # Fit of the grid to the located pieces: size (cells) of the first part around the middle, and how
 # far (cells) a piece may lie off the lattice to be used.

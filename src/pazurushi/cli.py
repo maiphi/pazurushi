@@ -1,11 +1,11 @@
-"""Command line interface: ``puzzled <command> <puzzle-dir>``."""
+"""Command line interface: ``pazurushi <command> <puzzle-dir>``."""
 
 import argparse
 import sys
 from pathlib import Path
 
-from puzzled import puzzle
-from puzzled.images import image_info
+from pazurushi import puzzle
+from pazurushi.images import image_info
 
 REFERENCE_STEM = "reference"
 # Embedded dpi may be stored with rounding error (e.g. PNG stores pixels per metre).
@@ -80,7 +80,7 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 def cmd_segment(args: argparse.Namespace) -> int:
     # Imported here so that light commands do not pay for loading OpenCV.
-    from puzzled import segment
+    from pazurushi import segment
 
     pz = puzzle.load(args.puzzle_dir)
     params = segment.SegmentParams(threshold=args.threshold)
@@ -112,7 +112,7 @@ def cmd_segment(args: argparse.Namespace) -> int:
 
 
 def cmd_sides(args: argparse.Namespace) -> int:
-    from puzzled import segment, sides
+    from pazurushi import segment, sides
 
     pz = puzzle.load(args.puzzle_dir)
     pieces = segment.load(pz)
@@ -146,7 +146,7 @@ def cmd_sides(args: argparse.Namespace) -> int:
 def cmd_groundtruth(args: argparse.Namespace) -> int:
     import numpy as np
 
-    from puzzled import groundtruth, mosaic, segment, sides
+    from pazurushi import groundtruth, mosaic, segment, sides
 
     pz = puzzle.load(args.puzzle_dir)
     images = args.image or groundtruth.default_images(pz)
@@ -222,7 +222,7 @@ def cmd_reference(args: argparse.Namespace) -> int:
     import cv2
     import numpy as np
 
-    from puzzled import box, mosaic
+    from pazurushi import box, mosaic
 
     out = args.puzzle_dir / "reference.png"
     paths = sorted(p for p in args.puzzle_dir.glob(args.scans) if p != out)
@@ -279,7 +279,7 @@ def cmd_reference(args: argparse.Namespace) -> int:
 def cmd_match(args: argparse.Namespace) -> int:
     import time
 
-    from puzzled import geometry, groundtruth, segment, sides
+    from pazurushi import geometry, groundtruth, segment, sides
 
     pz = puzzle.load(args.puzzle_dir)
     pieces = segment.load(pz)
@@ -369,7 +369,7 @@ def print_calibration(
 ) -> None:
     """Rank-1 posterior per side in bins; with ground truth (correct per side) against the
     actual hit rate."""
-    from puzzled import calibrate
+    from pazurushi import calibrate
 
     p = f"{prefix:<10}" if prefix else ""
     parts = []
@@ -386,7 +386,7 @@ def cmd_score(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from puzzled import calibrate, color, geometry, groundtruth, segment, sides
+    from pazurushi import calibrate, color, geometry, groundtruth, segment, sides
 
     pz = puzzle.load(args.puzzle_dir)
     features = args.features or calibrate.DEFAULT_FEATURES
@@ -531,7 +531,7 @@ def cmd_locate(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from puzzled import groundtruth, margin, reference, sides
+    from pazurushi import groundtruth, margin, reference, sides
 
     pz = puzzle.load(args.puzzle_dir)
     if pz.reference is None:
@@ -606,7 +606,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from puzzled import (
+    from pazurushi import (
         assemble,
         board,
         calibrate,
@@ -748,7 +748,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
     if find_spec("PySide6") is None:
         print("error: PySide6 is not installed (uv sync --extra gui)", file=sys.stderr)
         return 1
-    from puzzled import gui
+    from pazurushi import gui
 
     return gui.run(puzzle.load(args.puzzle_dir), not args.no_reference)
 
@@ -762,7 +762,7 @@ def cv2_imwrite(path: Path, img) -> None:
 
 
 def feature_list(text: str) -> tuple[str, ...]:
-    from puzzled import calibrate
+    from pazurushi import calibrate
 
     try:
         return calibrate.parse_features(text)
@@ -771,7 +771,7 @@ def feature_list(text: str) -> tuple[str, ...]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="puzzled", description=__doc__)
+    parser = argparse.ArgumentParser(prog="pazurushi", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("init", help="create puzzle.toml from the images in a directory")

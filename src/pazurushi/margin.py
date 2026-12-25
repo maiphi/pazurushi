@@ -11,8 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 
-from puzzled.puzzle import Puzzle
-from puzzled.sides import PieceSides
+from pazurushi.puzzle import Puzzle
+from pazurushi.sides import PieceSides
 
 # Colour distance (Delta E 76) from the margin's colour that still counts as plain. The gold of the
 # box scans stays within 6 for 95 % of the pixels, and its lightness varies by 6 between scans.

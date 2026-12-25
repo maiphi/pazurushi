@@ -2,8 +2,8 @@ import cv2
 import numpy as np
 import pytest
 
-from puzzled import margin, sides
-from puzzled.puzzle import Puzzle
+from pazurushi import margin, sides
+from pazurushi.puzzle import Puzzle
 
 GOLD = (58, 118, 136)
 

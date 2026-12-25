@@ -2,9 +2,9 @@ import numpy as np
 import pytest
 from test_board import logical_puzzle
 
-from puzzled import board as bd
-from puzzled import solver
-from puzzled.calibrate import PairScore
+from pazurushi import board as bd
+from pazurushi import solver
+from pazurushi.calibrate import PairScore
 
 
 def truth_board(frame, kinds, scores, truth):
@@ -42,7 +42,7 @@ def test_noisy_scores_lower_confidence_and_are_evaluated() -> None:
 
 
 def test_save_writes_every_placement(tmp_path) -> None:
-    from puzzled.puzzle import Puzzle
+    from pazurushi.puzzle import Puzzle
 
     frame, kinds, scores, truth = logical_puzzle(3, 3, seed=5)
     result = solver.solve(bd.Board(frame, kinds, bd.PairTable(scores)))
@@ -485,7 +485,7 @@ def test_resolve_follows_the_user() -> None:
 
 
 def test_saved_solution_can_be_loaded(tmp_path) -> None:
-    from puzzled.puzzle import Puzzle
+    from pazurushi.puzzle import Puzzle
 
     frame, kinds, scores, _ = logical_puzzle(3, 4, seed=5)
     result = solver.solve(bd.Board(frame, kinds, bd.PairTable(scores)))

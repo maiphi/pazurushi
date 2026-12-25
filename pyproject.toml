@@ -1,5 +1,5 @@
 [project]
-name = "puzzled"
+name = "pazurushi"
 version = "0.1.0"
 description = "Computer-assisted assembly of large jigsaw puzzles from flatbed scans"
 readme = "README.md"
@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-puzzled = "puzzled.cli:main"
+pazurushi = "pazurushi.cli:main"
 
 [project.optional-dependencies]
 gui = [

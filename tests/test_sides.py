@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import synth
 
-from puzzled import segment, sides
+from pazurushi import segment, sides
 
 PARAMS = sides.SidesParams()
 

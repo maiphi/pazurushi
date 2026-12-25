@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 from test_board import logical_puzzle, truth_prior
 
-from puzzled import assemble, session, solver
-from puzzled import board as bd
-from puzzled import sides as sm
+from pazurushi import assemble, session, solver
+from pazurushi import board as bd
+from pazurushi import sides as sm
 
 
 def square_sides(kinds):

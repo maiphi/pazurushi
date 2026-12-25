@@ -6,7 +6,7 @@ import pytest
 import synth
 from PIL import Image
 
-from puzzled import puzzle, segment
+from pazurushi import puzzle, segment
 
 PARAMS = segment.SegmentParams()
 

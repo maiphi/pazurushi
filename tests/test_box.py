@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import synth
 
-from puzzled import box, cli
+from pazurushi import box, cli
 
 GOLD = (70, 110, 125)
 MARGINS = (140, 110, 75, 90)  # top, right, bottom, left

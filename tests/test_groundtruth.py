@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import synth
 
-from puzzled import groundtruth, puzzle, segment, sides
+from pazurushi import groundtruth, puzzle, segment, sides
 
 ROWS, COLS, CELL, MARGIN = synth.ROWS, synth.COLS, synth.CELL, synth.MARGIN
 

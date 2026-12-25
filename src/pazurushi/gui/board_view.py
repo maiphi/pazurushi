@@ -6,11 +6,11 @@ from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainterPath, QPen
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsView
 
-from puzzled.board import Cell, Placement
-from puzzled.gui.pixmaps import PiecePixmaps, outline, pose_transform
-from puzzled.gui.views import PIECE_MIME, SELECTED, ZoomView, moved_enough
-from puzzled.segment import Piece
-from puzzled.session import Session
+from pazurushi.board import Cell, Placement
+from pazurushi.gui.pixmaps import PiecePixmaps, outline, pose_transform
+from pazurushi.gui.views import PIECE_MIME, SELECTED, ZoomView, moved_enough
+from pazurushi.segment import Piece
+from pazurushi.session import Session
 
 PROPOSAL_OPACITY = 0.45
 PREVIEW_OPACITY = 0.8

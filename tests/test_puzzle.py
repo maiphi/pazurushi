@@ -3,8 +3,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from puzzled import puzzle
-from puzzled.cli import main
+from pazurushi import puzzle
+from pazurushi.cli import main
 
 
 def make_image(path: Path, size=(40, 30), dpi=100) -> Path:
@@ -95,7 +95,7 @@ def test_duplicate_tray(puzzle_dir: Path) -> None:
 
 
 def test_missing_toml(tmp_path: Path) -> None:
-    with pytest.raises(puzzle.PuzzleError, match="puzzled init"):
+    with pytest.raises(puzzle.PuzzleError, match="pazurushi init"):
         puzzle.load(tmp_path)
 
 

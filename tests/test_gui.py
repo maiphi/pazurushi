@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 import synth
 
-from puzzled import puzzle, session
-from puzzled.cli import main
+from pazurushi import puzzle, session
+from pazurushi.cli import main
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
@@ -18,7 +18,7 @@ from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from puzzled.gui.main_window import MainWindow, turn_text  # noqa: E402
+from pazurushi.gui.main_window import MainWindow, turn_text  # noqa: E402
 
 LEFT = Qt.MouseButton.LeftButton
 

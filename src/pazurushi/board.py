@@ -29,9 +29,9 @@ import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from puzzled import sides as sides_mod
-from puzzled.calibrate import PairScore
-from puzzled.sides import PieceSides
+from pazurushi import sides as sides_mod
+from pazurushi.calibrate import PairScore
+from pazurushi.sides import PieceSides
 
 TOP, RIGHT, BOTTOM, LEFT = 0, 1, 2, 3
 STEP = {TOP: (-1, 0), RIGHT: (0, 1), BOTTOM: (1, 0), LEFT: (0, -1)}  # (drow, dcol)
@@ -427,7 +427,7 @@ class Board:
 def truth_board(board: Board, solution) -> Board:
     """The ground-truth layout (groundtruth.Solution) on an empty copy of ``board``, turned by
     90 degrees if the assembled scan has rows and columns the other way round."""
-    from puzzled import groundtruth
+    from pazurushi import groundtruth
 
     out = board.empty_copy()
     rows = 1 + max(r for r, _ in solution.cells.values())

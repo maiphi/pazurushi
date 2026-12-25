@@ -37,12 +37,12 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
-from puzzled import sides as sides_mod
-from puzzled import workers
-from puzzled.images import image_info
-from puzzled.puzzle import IMAGE_SUFFIXES, Puzzle
-from puzzled.segment import DEBUG_DIR, Piece
-from puzzled.sides import PieceSides
+from pazurushi import sides as sides_mod
+from pazurushi import workers
+from pazurushi.images import image_info
+from pazurushi.puzzle import IMAGE_SUFFIXES, Puzzle
+from pazurushi.segment import DEBUG_DIR, Piece
+from pazurushi.sides import PieceSides
 
 SOLUTION_FILE = "solution.json"
 # Version 2: list of images (tiles) with their transforms into the mosaic.

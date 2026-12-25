@@ -46,8 +46,8 @@ from itertools import repeat
 
 import numpy as np
 
-from puzzled import sides as sides_mod
-from puzzled.board import (
+from pazurushi import sides as sides_mod
+from pazurushi.board import (
     DOUBT_UNIT,
     STEP,
     Board,
@@ -59,7 +59,7 @@ from puzzled.board import (
     neighbour,
     piece_class,
 )
-from puzzled.puzzle import Puzzle
+from pazurushi.puzzle import Puzzle
 
 SOLUTION_FILE = "solution.json"
 FORMAT_VERSION = 1

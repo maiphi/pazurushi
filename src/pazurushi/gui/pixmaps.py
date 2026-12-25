@@ -9,9 +9,9 @@ import numpy as np
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QImage, QPainterPath, QPixmap, QPolygonF, QTransform
 
-from puzzled.assemble import Pose, upright_angle
-from puzzled.segment import Piece
-from puzzled.sides import PieceSides
+from pazurushi.assemble import Pose, upright_angle
+from pazurushi.segment import Piece
+from pazurushi.sides import PieceSides
 
 # Median side length of a piece in the reduced images, px. Full scans of a large puzzle would need
 # gigabytes.

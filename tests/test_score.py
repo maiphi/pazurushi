@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 import synth
 
-from puzzled import calibrate, puzzle
-from puzzled.cli import main
+from pazurushi import calibrate, puzzle
+from pazurushi.cli import main
 
 
 @pytest.fixture(scope="module")

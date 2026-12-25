@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import synth
 
-from puzzled import groundtruth, puzzle, reference, segment, sides
+from pazurushi import groundtruth, puzzle, reference, segment, sides
 
 
 def test_rotate_cells_quarter_turn() -> None:
@@ -162,7 +162,7 @@ def test_plain_pieces_are_not_searched(tmp_path: Path) -> None:
 
 
 def test_open_edges_take_no_flat_sides() -> None:
-    from puzzled import board as bd
+    from pazurushi import board as bd
 
     def piece(*kinds):
         return sides.PieceSides(
@@ -185,7 +185,7 @@ def test_open_edges_take_no_flat_sides() -> None:
 def test_grid_does_not_drift_over_many_columns() -> None:
     """The corners make the pieces look 1.5 % wider than the cells, which adds up to a whole cell
     over a large puzzle."""
-    from puzzled import board as bd
+    from pazurushi import board as bd
 
     rows, cols, angle = 60, 75, 0.4
     rng = np.random.default_rng(3)

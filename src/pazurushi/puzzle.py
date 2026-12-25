@@ -77,7 +77,7 @@ def load(root: Path) -> Puzzle:
         with toml_path.open("rb") as f:
             data = tomllib.load(f)
     except FileNotFoundError:
-        raise PuzzleError(f"{toml_path} not found (create it with 'puzzled init')") from None
+        raise PuzzleError(f"{toml_path} not found (create it with 'pazurushi init')") from None
     except tomllib.TOMLDecodeError as e:
         raise PuzzleError(f"{toml_path}: {e}") from None
 

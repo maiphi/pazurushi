@@ -2,8 +2,8 @@ import cv2
 import numpy as np
 import synth
 
-from puzzled import assemble, groundtruth, puzzle, segment, sides
-from puzzled import board as bd
+from pazurushi import assemble, groundtruth, puzzle, segment, sides
+from pazurushi import board as bd
 
 
 def kabsch_rms(src: np.ndarray, dst: np.ndarray) -> float:

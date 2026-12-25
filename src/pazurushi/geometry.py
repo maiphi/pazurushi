@@ -36,10 +36,10 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial import cKDTree
 
-from puzzled import sides as sides_mod
-from puzzled.puzzle import Puzzle
-from puzzled.segment import Piece
-from puzzled.sides import PieceSides
+from pazurushi import sides as sides_mod
+from pazurushi.puzzle import Puzzle
+from pazurushi.segment import Piece
+from pazurushi.sides import PieceSides
 
 MATCHES_FILE = "matches.json"
 FORMAT_VERSION = 1

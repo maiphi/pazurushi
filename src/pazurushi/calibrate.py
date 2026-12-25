@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from puzzled.puzzle import Puzzle
+from pazurushi.puzzle import Puzzle
 
 SCORES_FILE = "scores.json"
 MODEL_FILE = "model.json"

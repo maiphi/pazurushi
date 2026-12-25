@@ -33,10 +33,10 @@ from datetime import datetime
 from multiprocessing.connection import Connection
 from pathlib import Path
 
-from puzzled import assemble, calibrate, reference, segment, sides, solver
-from puzzled.board import STEP, Board, Cell, Frame, Placement, Prior, neighbour
-from puzzled.puzzle import Puzzle, PuzzleError
-from puzzled.solver import Hypothesis, Step
+from pazurushi import assemble, calibrate, reference, segment, sides, solver
+from pazurushi.board import STEP, Board, Cell, Frame, Placement, Prior, neighbour
+from pazurushi.puzzle import Puzzle, PuzzleError
+from pazurushi.solver import Hypothesis, Step
 
 SESSION_FILE = "session.jsonl"
 FORMAT_VERSION = 1
@@ -640,7 +640,7 @@ def open_workspace(puzzle: Puzzle, use_reference: bool = True) -> Workspace:
         (puzzle.work_dir / solver.SOLUTION_FILE, "solve"),
     ):
         if not path.exists():
-            raise PuzzleError(f"{path} not found (run 'puzzled {command}' first)")
+            raise PuzzleError(f"{path} not found (run 'pazurushi {command}' first)")
     pieces = segment.load(puzzle)
     all_sides = sides.load(puzzle)
     scores = calibrate.load_scores(puzzle)

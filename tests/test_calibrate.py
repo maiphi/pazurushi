@@ -2,7 +2,7 @@ from pathlib import Path
 
 import numpy as np
 
-from puzzled import calibrate
+from pazurushi import calibrate
 
 
 def gaussian_data(rng, n_pos=400, n_neg=4000):

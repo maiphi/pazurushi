@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 from scipy import ndimage
 
-from puzzled import mosaic
+from pazurushi import mosaic
 
 STITCH_PARAMS = mosaic.MosaicParams(
     ransac_px=12.0, warp_degree=4, refine_rounds=4, use_foreground=False, feather_px=300.0

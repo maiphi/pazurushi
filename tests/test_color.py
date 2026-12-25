@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import synth
 
-from puzzled import color, geometry, groundtruth, puzzle, segment, sides
+from pazurushi import color, geometry, groundtruth, puzzle, segment, sides
 
 
 def test_colour_separates_identical_shapes(tmp_path: Path) -> None:

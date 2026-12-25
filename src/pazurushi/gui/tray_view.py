@@ -6,11 +6,11 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPixmap
 from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsView
 
-from puzzled.gui.board_view import cosmetic_pen
-from puzzled.gui.pixmaps import PiecePixmaps, outline
-from puzzled.gui.views import SELECTED, ZoomView, moved_enough
-from puzzled.puzzle import Puzzle
-from puzzled.segment import Piece
+from pazurushi.gui.board_view import cosmetic_pen
+from pazurushi.gui.pixmaps import PiecePixmaps, outline
+from pazurushi.gui.views import SELECTED, ZoomView, moved_enough
+from pazurushi.puzzle import Puzzle
+from pazurushi.segment import Piece
 
 # Scans kept in memory; one is about 15 MB at 200 dpi.
 CACHED_SCANS = 4

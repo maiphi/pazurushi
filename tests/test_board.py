@@ -3,9 +3,9 @@ import math
 import numpy as np
 import pytest
 
-from puzzled import board as bd
-from puzzled import sides as sm
-from puzzled.calibrate import PairScore
+from pazurushi import board as bd
+from pazurushi import sides as sm
+from pazurushi.calibrate import PairScore
 
 
 def logical_puzzle(rows, cols, seed=0, true_llr=5.0, wrong_llr=-3.0, border=bd.ALL_EDGES):

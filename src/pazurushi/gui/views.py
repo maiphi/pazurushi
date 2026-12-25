@@ -4,7 +4,7 @@ from PySide6.QtCore import QMimeData, QPoint, Qt
 from PySide6.QtGui import QColor, QDrag, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QGraphicsScene, QGraphicsView
 
-PIECE_MIME = "application/x-puzzled-piece"
+PIECE_MIME = "application/x-pazurushi-piece"
 BACKGROUND = QColor(40, 42, 46)
 SELECTED = QColor(255, 210, 0)
 

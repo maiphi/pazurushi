@@ -32,7 +32,7 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 
-from puzzled.segment import background_level, max_channel
+from pazurushi.segment import background_level, max_channel
 
 # Scans use a black background; its level is searched below this value.
 DARK_LIMIT = 64

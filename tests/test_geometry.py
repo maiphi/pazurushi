@@ -6,7 +6,7 @@ import pytest
 import synth
 from scipy.spatial import cKDTree
 
-from puzzled import geometry, segment, sides
+from pazurushi import geometry, segment, sides
 
 PARAMS = geometry.MatchParams()
 
@@ -107,7 +107,7 @@ def test_synthetic_puzzle_is_matched() -> None:
 
 
 def test_save_load_and_evaluate(tmp_path) -> None:
-    from puzzled import puzzle
+    from pazurushi import puzzle
 
     (tmp_path / "T.png").write_bytes(b"")
     pz = puzzle.Puzzle(root=tmp_path, name="t", piece_count=2, dpi=100, scans=())

@@ -30,7 +30,7 @@ from scipy import ndimage
 from skimage import measure
 from skimage.segmentation import watershed
 
-from puzzled.puzzle import Puzzle, Scan
+from pazurushi.puzzle import Puzzle, Scan
 
 PIECES_FILE = "pieces.json"
 CONTOURS_FILE = "contours.npz"

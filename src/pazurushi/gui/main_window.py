@@ -16,12 +16,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from puzzled.assemble import upright_angle
-from puzzled.board import STEP, Cell, Placement
-from puzzled.gui.board_view import BoardView
-from puzzled.gui.pixmaps import PiecePixmaps
-from puzzled.gui.tray_view import TrayView
-from puzzled.session import InvalidMove, Workspace
+from pazurushi.assemble import upright_angle
+from pazurushi.board import STEP, Cell, Placement
+from pazurushi.gui.board_view import BoardView
+from pazurushi.gui.pixmaps import PiecePixmaps
+from pazurushi.gui.tray_view import TrayView
+from pazurushi.session import InvalidMove, Workspace
 
 MESSAGE_MS = 6000
 ICON_PX = 96
@@ -46,7 +46,7 @@ class MainWindow(QMainWindow):
         self.pixmaps = PiecePixmaps(
             workspace.puzzle.pieces_dir, workspace.pieces, self.session.sides
         )
-        self.setWindowTitle(f"{workspace.puzzle.name} – puzzled")
+        self.setWindowTitle(f"{workspace.puzzle.name} – pazurushi")
 
         self.board = BoardView(self.session, workspace.pieces, self.pixmaps)
         self.board.selection_changed.connect(self._selection_changed)
