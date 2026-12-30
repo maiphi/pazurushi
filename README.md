@@ -12,6 +12,7 @@ uv sync --extra gui
 uv run pazurushi reference data/<puzzle>  # optional: stitch reference-*.png (box lid) into reference.png
 uv run pazurushi init data/<puzzle>   # create puzzle.toml, then edit it
 uv run pazurushi info data/<puzzle>
+uv run pazurushi rim data/<puzzle>    # preview the removal of the visible cut edges (automatic in segment)
 uv run pytest
 uv run ruff check && uv run ruff format --check
 ```

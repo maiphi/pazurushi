@@ -102,48 +102,65 @@ class ScanResult:
 
 
 def segment_scans(
-    scans: tuple[Scan, ...], params: SegmentParams, remove_rim: bool = True
+    puzzle: Puzzle, params: SegmentParams
 ) -> tuple[list[ScanResult], rim_mod.Rim | None]:
-    """Segment all scans and remove the visible cut edges, if they can be measured."""
-    rim_params = rim_mod.RimParams()
-    parts = workers.in_workers(_segment_job, list(scans), _job_state, (params, rim_params), 4)
-    results = [result for result, _ in parts]
-    if not remove_rim:
-        return results, None
-    width = max(w for _, (_, w) in parts)
-    rim = rim_mod.fit([e for _, (edges, _) in parts for e in edges], width, rim_params)
+    """Segment all scans and remove the visible cut edges, unless switched off for the puzzle."""
+    results, rim = measure_rim(puzzle, params)
     if rim is None:
         return results, None
-    return workers.in_workers(_rim_job, results, _job_state, (rim, rim_params), 4), rim
+    return workers.in_workers(_rim_job, results, _job_state, (rim,), 4), rim
+
+
+def measure_rim(
+    puzzle: Puzzle, params: SegmentParams
+) -> tuple[list[ScanResult], rim_mod.Rim | None]:
+    """Segment all scans and measure the cut edges, without removing them."""
+    rim_params = rim_mod.RimParams()
+    parts = workers.in_workers(
+        _segment_job, list(puzzle.scans), _job_state, (params, rim_params, puzzle.dpi), 4
+    )
+    results = [result for result, _, _ in parts]
+    if not puzzle.rim.remove:
+        return results, None
+    size = tuple(int(n) for n in np.max([size for _, _, size in parts], axis=0))
+    edges = [edge for _, found, _ in parts for edge in found]
+    try:
+        return results, rim_mod.fit(edges, size, puzzle.dpi, puzzle.rim, rim_params)
+    except rim_mod.RimError as e:
+        raise PuzzleError(
+            f"cannot measure the visible cut edges of the pieces: {e}. In the table [rim] of "
+            "puzzle.toml, set taper_mm, shift_mm and parallax (for example those of a larger "
+            "puzzle from the same scanner), or remove = false to keep the cut edges"
+        ) from None
 
 
 def _job_state(*args) -> tuple:
     return args
 
 
-def _segment_job(state: tuple, scan: Scan) -> tuple[ScanResult, tuple[list[tuple], int]]:
-    params, rim_params = state
+def _segment_job(state: tuple, scan: Scan) -> tuple[ScanResult, list[tuple], tuple[int, int]]:
+    params, rim_params, dpi = state
     img = read_scan(scan)
     result = segment_scan(img, scan.tray, params)
     v = max_channel(img).astype(np.float32)
     edges = [
         edge
         for piece in result.pieces
-        for edge in rim_mod.measure_edges(v, piece.contour + piece.bbox[:2], rim_params)
+        for edge in rim_mod.measure_edges(v, piece.contour + piece.bbox[:2], dpi, rim_params)
     ]
-    return result, (edges, v.shape[1])
+    return result, edges, (v.shape[1], v.shape[0])
 
 
 def _rim_job(state: tuple, result: ScanResult) -> ScanResult:
     return remove_rims(result, *state)
 
 
-def remove_rims(result: ScanResult, rim: rim_mod.Rim, rim_params: rim_mod.RimParams) -> ScanResult:
+def remove_rims(result: ScanResult, rim: rim_mod.Rim) -> ScanResult:
     """Replace the outlines by the cut contours and add the outlines of the motif."""
     pieces = []
     for piece in result.pieces:
         origin = np.array(piece.bbox[:2])
-        cut, motif = rim_mod.correct(piece.contour + origin, rim, rim_params)
+        cut, motif = rim_mod.correct(piece.contour + origin, rim)
         centroid = _centroid(cut)
         pieces.append(
             replace(
@@ -483,9 +500,68 @@ def save(
         "dpi": puzzle.dpi,
         "scans": {r.tray: {"background": r.background, "threshold": r.threshold} for r in results},
         "rim": asdict(rim) if rim else None,
+        "rim_settings": _settings_doc(puzzle),
         "pieces": meta,
     }
     (out / PIECES_FILE).write_text(json.dumps(doc, indent=1))
+
+
+def _settings_doc(puzzle: Puzzle) -> dict:
+    # As it looks after reading it back.
+    return json.loads(json.dumps(asdict(puzzle.rim)))
+
+
+def outdated(puzzle: Puzzle) -> str | None:
+    """Why the stored pieces do not match the settings for the cut edges, None if they do."""
+    path = puzzle.pieces_dir / PIECES_FILE
+    if not path.exists():
+        return None
+    doc = json.loads(path.read_text())
+    if "rim_settings" not in doc:
+        return "the pieces were cut out before cut edges were removed"
+    if doc["rim_settings"] != _settings_doc(puzzle):
+        return "[rim] in puzzle.toml has changed since the pieces were cut out"
+    return None
+
+
+def write_rim_preview(puzzle: Puzzle, results: list[ScanResult], rim: rim_mod.Rim) -> Path:
+    """Pieces from nine places on the scans: contours (left) and what the crops will show."""
+    pieces = [(result, piece) for result in results for piece in result.pieces]
+    half = round(np.percentile([max(piece.bbox[2:]) for _, piece in pieces], 90) / 2)
+    zoom = max(1, round(300 / half))
+    centroids = np.array([piece.centroid for _, piece in pieces])
+    rows = []
+    for fy in (0.05, 1.0, 1.95):
+        row = []
+        for fx in (0.05, 1.0, 1.95):
+            place = np.array(rim.middle) * (fx, fy)
+            result, piece = pieces[int(np.argmin(np.linalg.norm(centroids - place, axis=1)))]
+            piece = remove_rims(replace(result, pieces=[piece]), rim).pieces[0]
+            img = read_scan(next(s for s in puzzle.scans if s.tray == piece.tray))
+            corner = np.round(piece.centroid).astype(int) - half
+            padded = cv2.copyMakeBorder(img, half, half, half, half, cv2.BORDER_CONSTANT)
+            x, y = corner + half
+            view = padded[y : y + 2 * half, x : x + 2 * half]
+            view = cv2.resize(view, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_NEAREST)
+            offset = np.array(piece.bbox[:2]) - corner
+
+            def polygon(outline: np.ndarray, offset: np.ndarray = offset) -> np.ndarray:
+                return np.round(((outline + offset + 0.5) * zoom - 0.5) * 16).astype(np.int32)
+
+            crop = np.full_like(view, (200, 0, 200))
+            mask = np.zeros(view.shape[:2], np.uint8)
+            cv2.fillPoly(mask, [polygon(piece.motif)], 1, shift=4)
+            crop[mask > 0] = view[mask > 0]
+            lines = view.copy()
+            for outline, color in ((piece.contour, (0, 255, 0)), (piece.motif, (255, 0, 255))):
+                cv2.polylines(lines, [polygon(outline)], True, color, 1, cv2.LINE_AA, 4)
+            cv2.putText(lines, piece.id, (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,) * 3, 2)
+            row.append(np.hstack([lines, crop]))
+        rows.append(np.hstack(row))
+    path = puzzle.work_dir / "debug" / "rim.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), np.vstack(rows))
+    return path
 
 
 def _write_crop(path: Path, img: np.ndarray, piece: Piece) -> None:

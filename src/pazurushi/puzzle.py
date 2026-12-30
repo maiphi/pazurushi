@@ -14,7 +14,7 @@ Each scan corresponds to one physical tray; the tray id is the scan's file stem.
 """
 
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 PUZZLE_FILE = "puzzle.toml"
@@ -35,6 +35,18 @@ class Scan:
 
 
 @dataclass(frozen=True)
+class RimSettings:
+    """Table ``[rim]``: removal of the visible cut edges (``rim``). None: measured."""
+
+    remove: bool = True
+    taper_mm: float | None = None
+    # x and y
+    shift_mm: tuple[float, float] | None = None
+    parallax: tuple[float, float] | None = None
+    margin_mm: float | None = None
+
+
+@dataclass(frozen=True)
 class Puzzle:
     root: Path
     name: str
@@ -49,6 +61,7 @@ class Puzzle:
     # Edges (directions) with a straight border. The others are open: there the puzzle goes on in
     # a neighbouring segment.
     border: frozenset[int] = frozenset(range(4))
+    rim: RimSettings = RimSettings()
 
     @property
     def pieces_dir(self) -> Path:
@@ -146,7 +159,33 @@ def load(root: Path) -> Puzzle:
         width_mm=None if width_mm is None else float(width_mm),
         height_mm=None if height_mm is None else float(height_mm),
         border=border,
+        rim=_rim_settings(get("rim", dict, required=False) or {}, toml_path),
     )
+
+
+def _rim_settings(table: dict, toml_path: Path) -> RimSettings:
+    def is_number(value: object) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    known = {f.name for f in fields(RimSettings)}
+    values: dict = {}
+    for key, value in table.items():
+        if key not in known:
+            raise PuzzleError(
+                f"{toml_path}: [rim] has unknown key '{key}' (known: {', '.join(sorted(known))})"
+            )
+        if key == "remove":
+            valid = isinstance(value, bool)
+        elif key in ("shift_mm", "parallax"):
+            valid = isinstance(value, list) and len(value) == 2 and all(map(is_number, value))
+            value = tuple(map(float, value)) if valid else value
+        else:
+            valid = is_number(value) and (value >= 0 or key == "margin_mm")
+            value = float(value) if valid else value
+        if not valid:
+            raise PuzzleError(f"{toml_path}: [rim] '{key}' has invalid value {value!r}")
+        values[key] = value
+    return RimSettings(**values)
 
 
 def _resolve_scans(
@@ -205,6 +244,12 @@ scans = [{scan_list}]
 # border = ["top", "left"]
 # width_mm = 0.0
 # height_mm = 0.0
+
+# The visible cut edges of the pieces are measured and removed by 'segment'. To adjust this, look at
+# the preview of 'pazurushi rim' and set only the values that need it (it prints the measured ones).
+# [rim]
+# margin_mm = 0.1  # cut this much more off the motif in the piece images
+# remove = false   # keep the cut edges
 """
     toml_path.write_text(text)
     return toml_path

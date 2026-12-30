@@ -84,7 +84,7 @@ def cmd_segment(args: argparse.Namespace) -> int:
 
     pz = puzzle.load(args.puzzle_dir)
     params = segment.SegmentParams(threshold=args.threshold)
-    results, rim = segment.segment_scans(pz.scans, params, remove_rim=not args.keep_rim)
+    results, rim = segment.segment_scans(pz, params)
     images = {scan.tray: segment.read_scan(scan) for scan in pz.scans}
     segment.save(pz, results, images, rim)
 
@@ -101,21 +101,63 @@ def cmd_segment(args: argparse.Namespace) -> int:
             segment.write_debug(pz, result, images[result.tray])
         for warning in result.warnings:
             print(f"warning   {warning}")
-    if rim is not None:
-        widest = rim.taper + rim.parallax * max(
-            rim.center, max(i.shape[1] for i in images.values()) - rim.center
-        )
-        print(
-            f"cut edge  {rim.taper:.1f} px, up to {widest:.1f} px at the sides of the scan "
-            f"(parallax {rim.parallax:.2%} from x = {rim.center:.0f}, "
-            f"median deviation {rim.residual:.2f} px, {rim.samples} edges)"
-        )
-    elif not args.keep_rim:
-        print("warning   too few bright edges to measure the cut edges, they were not removed")
+    print_rim(rim)
     print(f"total     {total} of {pz.piece_count} pieces -> {pz.pieces_dir}")
     if total != pz.piece_count:
         print(f"warning   expected {pz.piece_count} pieces, found {total}")
     return 0
+
+
+def print_rim(rim) -> None:
+    if rim is None:
+        print("cut edge  kept (remove = false in puzzle.toml)")
+        return
+    source = (
+        f"{rim.samples} edges, median deviation {rim.residual:.2f} px"
+        if rim.samples
+        else "set in puzzle.toml"
+    )
+    print(f"cut edge  removed, {rim.taper:.1f} px, at most {rim.widest():.1f} px wide ({source})")
+
+
+def cmd_rim(args: argparse.Namespace) -> int:
+    from pazurushi import segment
+
+    pz = puzzle.load(args.puzzle_dir)
+    results, rim = segment.measure_rim(pz, segment.SegmentParams())
+    print_rim(rim)
+    if rim is None:
+        return 0
+    path = segment.write_rim_preview(pz, results, rim)
+    print("values in use; to change one, copy it to puzzle.toml, then run 'segment':")
+    print("[rim]")
+    print(f"taper_mm = {pz.px_to_mm(rim.taper):.3f}")
+    print(f"shift_mm = [{pz.px_to_mm(rim.shift[0]):.3f}, {pz.px_to_mm(rim.shift[1]):.3f}]")
+    print(f"parallax = [{rim.parallax[0]:.5f}, {rim.parallax[1]:.5f}]")
+    print(f"margin_mm = {pz.px_to_mm(rim.margin):.3f}")
+    print(f"preview   {path}")
+    return 0
+
+
+def warn_if_outdated(root: Path, with_sides: bool) -> None:
+    """Results of the later steps depend on the contours, so do not let old ones go unnoticed."""
+    from pazurushi import segment, sides
+
+    pz = puzzle.load(root)
+    reason = segment.outdated(pz)
+    if reason:
+        print(
+            f"warning: {reason}; run 'pazurushi segment' and the later steps again", file=sys.stderr
+        )
+    pieces, found = pz.pieces_dir / segment.PIECES_FILE, pz.pieces_dir / sides.SIDES_FILE
+    if not (with_sides and found.exists() and pieces.exists()):
+        return
+    if found.stat().st_mtime < pieces.stat().st_mtime:
+        print(
+            "warning: the sides are older than the pieces; run 'pazurushi sides' and the later "
+            "steps again",
+            file=sys.stderr,
+        )
 
 
 def cmd_sides(args: argparse.Namespace) -> int:
@@ -810,16 +852,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help="absolute foreground threshold (default: local background + 10)",
     )
-    p.add_argument(
-        "--keep-rim", action="store_true", help="do not remove the visible cut edges of the pieces"
-    )
     p.add_argument("--debug", action="store_true", help="write overlay images to pieces/debug/")
     p.set_defaults(func=cmd_segment)
+
+    p = sub.add_parser("rim", help="measure the visible cut edges and preview their removal")
+    p.add_argument("puzzle_dir", type=Path)
+    p.set_defaults(func=cmd_rim)
 
     p = sub.add_parser("sides", help="find corners and classify piece sides (phase 2)")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument("--debug", action="store_true", help="write pieces/debug/sides.png")
-    p.set_defaults(func=cmd_sides)
+    p.set_defaults(func=cmd_sides, uses_pieces=True)
 
     p = sub.add_parser("groundtruth", help="locate pieces in the assembled puzzle (phase 3)")
     p.add_argument("puzzle_dir", type=Path)
@@ -837,7 +880,7 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: from image metadata)",
     )
     p.add_argument("--debug", action="store_true", help="write ground_truth/debug/solution.png")
-    p.set_defaults(func=cmd_groundtruth)
+    p.set_defaults(func=cmd_groundtruth, uses_pieces=True)
 
     p = sub.add_parser("match", help="geometric side matching, evaluated if ground truth exists")
     p.add_argument("puzzle_dir", type=Path)
@@ -847,7 +890,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--show", action="append", metavar="SIDE", help="write candidates of a side, e.g. 1-04/0"
     )
-    p.set_defaults(func=cmd_match)
+    p.set_defaults(func=cmd_match, uses_pieces=True)
 
     p = sub.add_parser("score", help="colour features and calibrated pair scores (phase 5)")
     p.add_argument("puzzle_dir", type=Path)
@@ -875,12 +918,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--show", action="append", metavar="SIDE", help="write seam strips of a side, e.g. 1-04/0"
     )
-    p.set_defaults(func=cmd_score)
+    p.set_defaults(func=cmd_score, uses_pieces=True)
 
     p = sub.add_parser("locate", help="locate pieces in the reference image (phase 6)")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument("--debug", action="store_true", help="write work/debug/reference.png")
-    p.set_defaults(func=cmd_locate)
+    p.set_defaults(func=cmd_locate, uses_pieces=True)
 
     p = sub.add_parser("solve", help="assemble the puzzle from the pair scores (phase 7)")
     p.add_argument("puzzle_dir", type=Path)
@@ -906,7 +949,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="ignore work/reference.json (the placement prior from the reference image)",
     )
     p.add_argument("--debug", action="store_true", help="write work/debug/solution.png")
-    p.set_defaults(func=cmd_solve)
+    p.set_defaults(func=cmd_solve, uses_pieces=True)
 
     p = sub.add_parser("gui", help="build the puzzle with the solution as a guide (phase 8)")
     p.add_argument("puzzle_dir", type=Path)
@@ -915,7 +958,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="ignore work/reference.json, as for a solution made with solve --no-reference",
     )
-    p.set_defaults(func=cmd_gui)
+    p.set_defaults(func=cmd_gui, uses_pieces=True)
 
     return parser
 
@@ -923,6 +966,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if getattr(args, "uses_pieces", False):
+            warn_if_outdated(args.puzzle_dir, with_sides=args.func is not cmd_sides)
         return args.func(args)
     except puzzle.PuzzleError as e:
         print(f"error: {e}", file=sys.stderr)
