@@ -30,7 +30,7 @@ from scipy import ndimage
 from skimage import measure
 from skimage.segmentation import watershed
 
-from pazurushi.puzzle import Puzzle, Scan
+from pazurushi.puzzle import Puzzle, PuzzleError, Scan
 
 PIECES_FILE = "pieces.json"
 CONTOURS_FILE = "contours.npz"
@@ -373,12 +373,22 @@ def _perimeter(xy: np.ndarray) -> float:
 def save(puzzle: Puzzle, results: list[ScanResult], images: dict[str, np.ndarray]) -> None:
     """Write piece crops, contours and metadata to the puzzle's pieces directory.
 
-    Files of an earlier run are removed first so that no stale pieces remain.
+    Files of an earlier run are removed first so that no stale pieces remain. Only crops listed in
+    its metadata are deleted: the directory may also contain the scans themselves.
     """
     out = puzzle.pieces_dir
-    if out.exists():
-        for p in out.glob("*.png"):
-            p.unlink()
+    originals = {scan.path.resolve() for scan in puzzle.scans}
+    crops = [out / f"{piece.id}.png" for result in results for piece in result.pieces]
+    debug = (out / DEBUG_DIR).resolve()
+    for path in originals:
+        if debug in path.parents or path in {crop.resolve() for crop in crops}:
+            raise PuzzleError(f"scan {path} is in the way of the output, move or rename it")
+
+    if (out / PIECES_FILE).exists():
+        for entry in json.loads((out / PIECES_FILE).read_text())["pieces"]:
+            stale = out / f"{entry['id']}.png"
+            if stale.resolve() not in originals:
+                stale.unlink(missing_ok=True)
         for name in (PIECES_FILE, CONTOURS_FILE):
             (out / name).unlink(missing_ok=True)
         shutil.rmtree(out / DEBUG_DIR, ignore_errors=True)

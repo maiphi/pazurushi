@@ -112,6 +112,41 @@ def test_save_and_load_round_trip(tmp_path: Path) -> None:
     assert sorted(p.name for p in pz.pieces_dir.glob("*.png")) == ["A-01.png"]
 
 
+def test_save_keeps_scans_in_the_pieces_directory(tmp_path: Path) -> None:
+    pieces_dir = tmp_path / "pieces"
+    pieces_dir.mkdir()
+    img = blank_scan()
+    draw_disc(img, (120, 120), 50, (90, 160, 200))
+    for name in ("01.png", "unrelated.png"):
+        cv2.imwrite(str(pieces_dir / name), img)
+    before = {p: p.read_bytes() for p in pieces_dir.iterdir()}
+    toml = tmp_path / puzzle.PUZZLE_FILE
+    toml.write_text('name = "t"\npiece_count = 1\ndpi = 100\nscans = ["pieces/01.png"]\n')
+    pz = puzzle.load(tmp_path)
+    results = [segment.segment_scan(img, "01", PARAMS)]
+    for _ in range(2):
+        segment.save(pz, results, {"01": img})
+        segment.write_debug(pz, results[0], img)
+    assert {p: p.read_bytes() for p in before} == before
+    assert (pieces_dir / "01-01.png").is_file()
+
+
+def test_save_refuses_to_overwrite_a_scan(tmp_path: Path) -> None:
+    pieces_dir = tmp_path / "pieces"
+    pieces_dir.mkdir()
+    img = blank_scan()
+    draw_disc(img, (120, 120), 50, (90, 160, 200))
+    scan = pieces_dir / "01-01.png"
+    cv2.imwrite(str(scan), img)
+    before = scan.read_bytes()
+    toml = tmp_path / puzzle.PUZZLE_FILE
+    toml.write_text('name = "t"\npiece_count = 1\ndpi = 100\nscans = ["pieces/01-01.png"]\n')
+    results = [segment.segment_scan(img, "01", PARAMS)]
+    with pytest.raises(puzzle.PuzzleError, match="in the way"):
+        segment.save(puzzle.load(tmp_path), results, {"01": img})
+    assert scan.read_bytes() == before
+
+
 def test_touching_pieces_are_separated() -> None:
     outlines = [
         synth.piece_outline(["flat", "flat", "tab", "flat"], 150, 150, 0, (150, 120))[0],
