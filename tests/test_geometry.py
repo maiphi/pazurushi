@@ -45,7 +45,37 @@ def test_mirrored_offset_does_not_match() -> None:
     blank = curve("blank", synth.TabShape(offset=-0.05), piece="B")
     m = geometry.match_pair(tab, blank, cKDTree(tab.points), PARAMS)
     assert m.corner_rms > 10.0
-    assert m.score > 5.0
+    assert m.score > 1.0
+
+
+def grown(c: geometry.SideCurve, by: float) -> geometry.SideCurve:
+    """The curve of a piece whose outline is too large by ``by`` px all around."""
+    return replace(c, points=c.points + by * geometry._normals(c.points))
+
+
+def test_constant_gap_is_told_from_a_wrong_shape() -> None:
+    shape = synth.TabShape(offset=0.02)
+    tab = grown(curve("tab", shape, piece="A"), 0.7)
+    blank = grown(curve("blank", shape, piece="B"), 0.7)
+    m = geometry.match_pair(tab, blank, cKDTree(tab.points), PARAMS, typical_gap=-1.4)
+    assert m.gap == pytest.approx(-1.4, abs=0.1)
+    assert m.rms < 0.1
+    assert m.score < 0.2
+    # The same gap counts as a deviation where the outlines are exact.
+    assert geometry.rate(m.rms, m.gap, m.corner_rms, 0.0, PARAMS) > m.score + 0.2
+
+
+def test_fibre_does_not_spoil_a_seam() -> None:
+    shape = synth.TabShape(offset=0.02)
+    tab = curve("tab", shape, piece="A")
+    blank = curve("blank", shape, piece="B")
+    points = blank.points.copy()
+    start = len(points) // 3
+    points[start : start + 15] += 5.0 * geometry._normals(points)[start : start + 15]
+    m = geometry.match_pair(tab, replace(blank, points=points), cKDTree(tab.points), PARAMS)
+    assert m.rms < 0.1
+    assert abs(m.angle_deg) < 0.1
+    assert m.max_dist > 3.0
 
 
 def test_icp_recovers_small_misalignment() -> None:

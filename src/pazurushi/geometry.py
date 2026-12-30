@@ -5,14 +5,19 @@ midpoint; y outwards). Two sides can only be neighbours if one is a tab and the 
 When they join, the blank's corners coincide with the tab's in reverse order, so the blank is
 mapped into the tab's frame by ``(x, y) -> (-x, -y)`` (and its point order reversed).
 
-The pair is then aligned with point-to-line ICP (rotation + translation). Two residuals are
-combined:
+The outlines of all pieces are slightly too large or too small (threshold, blur, frayed cardboard),
+by about the same width all around. Between true neighbours this leaves a gap (negative: an
+overlap) of constant width, much larger than the irregularities that tell right from wrong. The
+pair is therefore aligned with robust point-to-line ICP for rotation, translation and gap. The
+score combines:
 
-* curve RMS: symmetric RMS distance between the two curves; true neighbours reach about the seam
-  width (~0.5-1 px);
+* RMS distance between the curves apart from the gap, without the worst points (``trim``): fibres
+  and dents spoil a few points of a true seam, a wrong shape is off along much of it;
+* deviation of the gap from the typical one of the puzzle, which is measured on the pairs that
+  are each other's best;
 * corner RMS: distance between the tab's corners and the blank's corners after alignment. ICP
   can slide a wrong blank along the chord until the curves fit fairly well; the corners then no
-  longer coincide. On 3x24_1 this is the stronger criterion of the two.
+  longer coincide. The corners themselves are only known to a few px, hence the small weight.
 
 Additional filters:
 
@@ -31,7 +36,7 @@ import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -42,13 +47,15 @@ from pazurushi.segment import Piece
 from pazurushi.sides import PieceSides
 
 MATCHES_FILE = "matches.json"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 # Border position of a side: flat neighbour before it, after it, or none.
 BORDER_NONE, BORDER_PREV, BORDER_NEXT = 0, -1, 1
 # Below this number of pairs, starting worker processes does not pay off.
 PARALLEL_MIN_PAIRS = 5000
 FEATURE_LEVELS = (0.2, 0.4, 0.6, 0.8)
+# Coarse score of pairs that cannot be aligned: worse than any other, but finite.
+FAILED = 1e6
 
 
 @dataclass(frozen=True)
@@ -56,8 +63,9 @@ class MatchParams:
     # Resampling step of side curves (px).
     step_px: float = 0.5
     icp_iterations: int = 30
-    # Stop ICP when the update is smaller than this (px / rad).
-    icp_tolerance: float = 1e-3
+    # Stop ICP when the update is smaller than this (rotation in rad, translation in px).
+    icp_tolerance: float = 2e-4
+    icp_tolerance_px: float = 1e-2
     # Candidates kept per side.
     keep: int = 20
     # Pre-selection by feature distance (0 = disabled; evaluate all compatible pairs).
@@ -76,8 +84,13 @@ class MatchParams:
     preselect: int = 240
     first_points: int = 20
     first_iterations: int = 3
-    # score = curve RMS + corner_weight * corner RMS
-    corner_weight: float = 0.5
+    # score = hypot(curve RMS, gap_weight * (gap - typical gap)) + corner_weight * corner RMS
+    corner_weight: float = 0.1
+    gap_weight: float = 0.3
+    # Share of the points that counts for the curve RMS, the closest first.
+    trim: float = 0.9
+    # Tabs from which the typical gap is estimated before the coarse passes.
+    gap_samples: int = 200
 
 
 @dataclass
@@ -102,12 +115,13 @@ class Match:
     tab: str  # side key of the tab
     blank: str  # side key of the blank
     score: float  # lower is better, see MatchParams.corner_weight
-    rms: float  # symmetric RMS distance between the curves after alignment (px)
+    rms: float  # trimmed RMS distance between the curves after alignment, apart from the gap (px)
     corner_rms: float  # RMS distance between corresponding corners after alignment (px)
-    max_dist: float  # maximum distance after alignment (px)
+    max_dist: float  # maximum distance after alignment, apart from the gap (px)
     length_diff: float  # chord length difference (px)
     angle_deg: float  # rotation applied by ICP
     shift: tuple[float, float]  # translation applied by ICP (px)
+    gap: float = 0.0  # width of the gap between the curves, negative if they overlap (px)
 
 
 # --- side curves -----------------------------------------------------------------------------
@@ -206,10 +220,10 @@ def _normals(points: np.ndarray) -> np.ndarray:
 
 
 def _point_to_line_step(
-    src: np.ndarray, dst: np.ndarray, normals: np.ndarray
+    src: np.ndarray, dst: np.ndarray, normals: np.ndarray, weights: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """One Gauss-Newton step of point-to-line ICP: rigid (R, t) minimizing the distances of
-    R @ src + t to the tangent lines of the target at dst.
+    """One Gauss-Newton step of point-to-line ICP: rigid (R, t) and gap minimizing the distances
+    of R @ src + t to the tangent lines of the target at dst, shifted by the gap.
 
     Point-to-point ICP stalls on curves with long straight parts (the shoulders): points can
     slide along them without changing their nearest-neighbour distance.
@@ -217,41 +231,76 @@ def _point_to_line_step(
     # Linearized rotation about the centroid for numerical conditioning.
     c = src.mean(axis=0)
     p = src - c
-    a = np.column_stack([p[:, 0] * normals[:, 1] - p[:, 1] * normals[:, 0], normals])
+    a = np.column_stack(
+        [p[:, 0] * normals[:, 1] - p[:, 1] * normals[:, 0], normals, -np.ones(len(p))]
+    )
     b = np.einsum("ij,ij->i", dst - src, normals)
-    x, *_ = np.linalg.lstsq(a, b, rcond=None)
+    aw = a * weights[:, None]
+    # The small diagonal keeps degenerate cases solvable.
+    x = np.linalg.solve(aw.T @ a + 1e-6 * np.eye(4), aw.T @ b)
     theta = float(x[0])
     r = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
-    t = c + x[1:] - r @ c
+    t = c + x[1:3] - r @ c
     return r, t
 
 
-def match_pair(tab: SideCurve, blank: SideCurve, tab_tree: cKDTree, params: MatchParams) -> Match:
+def _robust_weights(residuals: np.ndarray) -> np.ndarray:
+    """Huber weights: fibres and dents must not pull the alignment."""
+    off = np.abs(residuals - np.median(residuals))
+    limit = 1.5 * (1.4826 * np.median(off) + 0.05)
+    return limit / np.maximum(off, limit)
+
+
+def rate(rms, gap, corner_rms, typical_gap: float, params: MatchParams):
+    """Score from the residuals (numbers or arrays), lower is better."""
+    return (
+        np.hypot(rms, params.gap_weight * (gap - typical_gap)) + params.corner_weight * corner_rms
+    )
+
+
+def match_pair(
+    tab: SideCurve,
+    blank: SideCurve,
+    tab_tree: cKDTree,
+    params: MatchParams,
+    typical_gap: float = 0.0,
+) -> Match:
     target = tab.points
-    src = -blank.points[::-1]  # blank in the tab's frame
+    # Blank in the tab's frame. Every other point suffices; the tab keeps all of them.
+    moved = -blank.points[::-1][::2]
     rot = np.eye(2)
     trans = np.zeros(2)
-    moved = src
     normals = _normals(target)
-    # Correspondences on the ends of the target are ignored during the fit: where one curve
-    # extends beyond the other, they would pull the alignment back along the chord.
+    # Correspondences on the ends of the target are ignored: where one curve extends beyond the
+    # other, they would pull the alignment back along the chord.
     end = max(1, int(round(params.end_trim_px / params.step_px)))
-    for _ in range(params.icp_iterations):
+
+    def distances() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         _, idx = tab_tree.query(moved)
         inner = (idx >= end) & (idx < len(target) - end)
-        if inner.sum() < 3:
+        if inner.sum() < 4:
             inner[:] = True
-        r, t = _point_to_line_step(moved[inner], target[idx[inner]], normals[idx[inner]])
+        idx = idx[inner]
+        return inner, idx, np.einsum("ij,ij->i", moved[inner] - target[idx], normals[idx])
+
+    for n in range(params.icp_iterations):
+        inner, idx, off = distances()
+        # Outliers can only be told once the curves lie roughly on each other.
+        weights = np.ones(len(off)) if n < 3 else _robust_weights(off)
+        r, t = _point_to_line_step(moved[inner], target[idx], normals[idx], weights)
         moved = moved @ r.T + t
         rot = r @ rot
         trans = r @ trans + t
-        if np.linalg.norm(t) < params.icp_tolerance and abs(math.atan2(r[1, 0], r[0, 0])) < (
-            params.icp_tolerance
+        if (
+            n > 3
+            and np.linalg.norm(t) < params.icp_tolerance_px
+            and (abs(math.atan2(r[1, 0], r[0, 0])) < params.icp_tolerance)
         ):
             break
-    d_bt, _ = tab_tree.query(moved)
-    d_tb, _ = cKDTree(moved).query(target)
-    rms = math.sqrt((np.mean(d_bt**2) + np.mean(d_tb**2)) / 2)
+    _, _, off = distances()
+    gap = float(np.median(off))
+    rest = np.sort(np.abs(off - gap))
+    rms = math.sqrt(np.mean(rest[: max(1, int(params.trim * len(rest)))] ** 2))
     # Corners in the same order as the tab's: the blank's frame is negated, which swaps its ends.
     tab_corners = np.array([[-tab.length / 2, 0.0], [tab.length / 2, 0.0]])
     blank_corners = np.array([[-blank.length / 2, 0.0], [blank.length / 2, 0.0]]) @ rot.T + trans
@@ -259,13 +308,14 @@ def match_pair(tab: SideCurve, blank: SideCurve, tab_tree: cKDTree, params: Matc
     return Match(
         tab=tab.key,
         blank=blank.key,
-        score=rms + params.corner_weight * corner_rms,
+        score=float(rate(rms, gap, corner_rms, typical_gap, params)),
         rms=rms,
         corner_rms=corner_rms,
-        max_dist=float(max(d_bt.max(), d_tb.max())),
+        max_dist=float(rest[-1]),
         length_diff=abs(tab.length - blank.length),
         angle_deg=math.degrees(math.atan2(rot[1, 0], rot[0, 0])),
         shift=(float(trans[0]), float(trans[1])),
+        gap=gap,
     )
 
 
@@ -317,43 +367,48 @@ class CoarseTab:
         self.normals = _normals(tab.points).astype(np.float32)
         self.nearest = NearestPoints(tab.points)
 
-    def scores(self, blanks: CoarseBlanks, chosen: np.ndarray, iterations: int) -> np.ndarray:
+    def scores(
+        self, blanks: CoarseBlanks, chosen: np.ndarray, iterations: int, typical_gap: float
+    ) -> np.ndarray:
         target, normals = self.target, self.normals
         end = max(1, int(round(self.params.end_trim_px / self.params.step_px)))
         moved = blanks.points[chosen]
         corners = np.zeros((len(moved), 2, 2), np.float32)
         corners[:, 1, 0] = blanks.half[chosen]
         corners[:, 0, 0] = -corners[:, 1, 0]
-        for _ in range(iterations):
+
+        def distances() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             idx = self.nearest(moved)
             inner = ((idx >= end) & (idx < len(target) - end)).astype(np.float32)
             nx, ny = normals[idx, 0], normals[idx, 1]
+            step = target[idx] - moved
+            return inner, nx, ny, step[..., 0] * nx + step[..., 1] * ny
+
+        for _ in range(iterations):
+            inner, nx, ny, b = distances()
             c = moved.mean(axis=1, keepdims=True)
             p = moved - c
-            gap = target[idx] - moved
-            a = np.stack([p[..., 0] * ny - p[..., 1] * nx, nx, ny], -1)
-            b = gap[..., 0] * nx + gap[..., 1] * ny
+            a = np.stack([p[..., 0] * ny - p[..., 1] * nx, nx, ny, -np.ones_like(nx)], -1)
             aw = a * inner[..., None]
             # The small diagonal keeps degenerate cases solvable.
-            lhs = (aw.transpose(0, 2, 1) @ a).astype(float) + 1e-6 * np.eye(3)
+            lhs = (aw.transpose(0, 2, 1) @ a).astype(float) + 1e-6 * np.eye(4)
             rhs = (aw * b[..., None]).sum(axis=1).astype(float)
             x = np.linalg.solve(lhs, rhs[..., None])[..., 0].astype(np.float32)
             cos, sin = np.cos(x[:, 0]), np.sin(x[:, 0])
             # Transposed rotation, for points as rows.
             rot_t = np.stack([np.stack([cos, sin], -1), np.stack([-sin, cos], -1)], 1)
-            shift = c + x[:, None, 1:]
+            shift = c + x[:, None, 1:3]
             moved = p @ rot_t + shift
             corners = (corners - c) @ rot_t + shift
-        idx = self.nearest(moved)
-        gap = target[idx] - moved
-        nx, ny = normals[idx, 0], normals[idx, 1]
-        across = gap[..., 0] * nx + gap[..., 1] * ny
-        # Along the curve the looked-up point is only exact to about a raster cell.
-        along = np.maximum(np.abs(gap[..., 0] * ny - gap[..., 1] * nx) - 0.75, 0)
+        inner, _, _, b = distances()
+        count = np.maximum(inner.sum(axis=1), 1e-6)
+        gap = -(b * inner).sum(axis=1) / count
+        rms = np.sqrt(((b + gap[:, None]) ** 2 * inner).sum(axis=1) / count)
         tab_corners = np.array([[-self.half, 0.0], [self.half, 0.0]], np.float32)
         corner_rms = np.sqrt(np.mean(np.sum((corners - tab_corners) ** 2, axis=2), axis=1))
-        rms = np.sqrt(np.mean(across**2 + along**2, axis=1))
-        return rms + self.params.corner_weight * corner_rms
+        score = rate(rms, gap, corner_rms, typical_gap, self.params)
+        # Hardly any point next to the tab: no fit.
+        return np.where(count < inner.shape[1] / 2, FAILED, score)
 
 
 def _best_pairs(scores: np.ndarray, keep: int) -> np.ndarray:
@@ -387,21 +442,44 @@ def _share(tabs: list[SideCurve], blanks: list[SideCurve], params: MatchParams) 
     _shared = _Shared(tabs, blanks, params)
 
 
-def _coarse_row(job: tuple[int, np.ndarray, bool]) -> np.ndarray:
+def _coarse_row(job: tuple[int, np.ndarray, bool, float]) -> np.ndarray:
     """Scores of a tab with the chosen blanks, from the first or the second coarse pass."""
-    t, chosen, first = job
+    t, chosen, first, gap = job
     p = _shared.params
     tab = CoarseTab(_shared.tabs[t], p)
     if first:
-        return tab.scores(_shared.first, chosen, p.first_iterations)
-    return tab.scores(_shared.coarse, chosen, p.coarse_iterations)
+        return tab.scores(_shared.first, chosen, p.first_iterations, gap)
+    return tab.scores(_shared.coarse, chosen, p.coarse_iterations, gap)
 
 
-def _match_tab(job: tuple[int, np.ndarray]) -> list[Match]:
-    t, chosen = job
+def _match_tab(job: tuple[int, np.ndarray, float]) -> list[Match]:
+    t, chosen, gap = job
     tab = _shared.tabs[t]
     tree = cKDTree(tab.points)
-    return [match_pair(tab, _shared.blanks[b], tree, _shared.params) for b in chosen]
+    return [match_pair(tab, _shared.blanks[b], tree, _shared.params, gap) for b in chosen]
+
+
+def _estimate_gap(job: tuple[int, np.ndarray]) -> float | None:
+    """Gap of the blank that fits a tab best whatever its gap."""
+    t, chosen = job
+    if len(chosen) == 0:
+        return None
+    params = replace(_shared.params, gap_weight=0.0)
+    tab = _shared.tabs[t]
+    scores = CoarseTab(tab, params).scores(_shared.coarse, chosen, params.coarse_iterations, 0.0)
+    best = chosen[np.argsort(scores)[:5]]
+    tree = cKDTree(tab.points)
+    matches = [match_pair(tab, _shared.blanks[b], tree, params) for b in best]
+    return min(matches, key=lambda m: m.score).gap
+
+
+def typical_gap(matches: list[Match]) -> float:
+    """Median gap of the pairs that are each other's best; sorted input, best first."""
+    best: dict[str, Match] = {}
+    for m in matches:
+        best.setdefault(m.tab, m)
+        best.setdefault(m.blank, m)
+    return float(np.median([m.gap for m in matches if best[m.tab] is m and best[m.blank] is m]))
 
 
 def _compatible_blanks(tabs: list[SideCurve], blanks: list[SideCurve]) -> list[np.ndarray]:
@@ -453,18 +531,32 @@ def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
             return map(function, jobs) if pool is None else pool.map(function, jobs, chunksize=8)
 
         def best(chosen: list[np.ndarray], first: bool, keep: int) -> list[np.ndarray]:
-            jobs = [(t, c, first) for t, c in enumerate(chosen) if len(c)]
+            jobs = [(t, c, first, gap) for t, c in enumerate(chosen) if len(c)]
             scores = np.full((len(tabs), len(blanks)), np.inf, np.float32)
-            for (t, c, _), row in zip(jobs, run(_coarse_row, jobs), strict=True):
+            for (t, c, _, _), row in zip(jobs, run(_coarse_row, jobs), strict=True):
                 scores[t, c] = row
             return [np.flatnonzero(row) for row in _best_pairs(scores, keep)]
 
+        # Spread over all tabs: pieces of a tray may have the same defects.
+        sample = np.unique(np.linspace(0, len(tabs) - 1, min(len(tabs), params.gap_samples)))
+        gaps = run(_estimate_gap, [(int(t), candidates[int(t)]) for t in sample])
+        gaps = [g for g in gaps if g is not None]
+        gap = float(np.median(gaps)) if gaps else 0.0
         if params.prefilter <= 0 and 0 < params.refine < size:
             if params.preselect < size:
                 candidates = best(candidates, True, params.preselect)
             candidates = best(candidates, False, params.refine)
-        matches = [m for part in run(_match_tab, list(enumerate(candidates))) for m in part]
+        matches = [
+            m
+            for part in run(_match_tab, [(t, c, gap) for t, c in enumerate(candidates)])
+            for m in part
+        ]
     matches.sort(key=lambda m: m.score)
+    if matches:
+        gap = typical_gap(matches)
+        for m in matches:
+            m.score = float(rate(m.rms, m.gap, m.corner_rms, gap, params))
+        matches.sort(key=lambda m: m.score)
     return matches
 
 
