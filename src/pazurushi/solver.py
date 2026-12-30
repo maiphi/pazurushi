@@ -50,12 +50,12 @@ from pazurushi import sides as sides_mod
 from pazurushi.board import (
     DOUBT_UNIT,
     STEP,
+    WEIGHT_UNIT,
     Board,
     Cell,
     Frame,
     PairTable,
     Placement,
-    Prior,
     neighbour,
     piece_class,
 )
@@ -198,7 +198,8 @@ class Candidates:
 
 class FreePieces:
     """Totals over the free pieces per class (number of flat sides), kept up to date by a
-    ``Search``: how many are not located by the prior, and the summed doubt of the others."""
+    ``Search``: how many are not located by the prior, the summed doubt of the others, and by cell
+    the summed weight of those the prior has a fit for at every cell."""
 
     def __init__(self, board: Board):
         self.classes = board.classes
@@ -206,12 +207,22 @@ class FreePieces:
         self.unlocated = dict.fromkeys(board.free, 0)
         self.doubts = dict.fromkeys(board.free, 0)
         self.located = dict.fromkeys(board.free, 0)
+        self.fits = None if board.prior is None else board.prior.fits
+        self.fitted = dict.fromkeys(board.free, 0)
+        self.weights = {}
+        if self.fits is not None:
+            shape = self.fits.llr.shape[1:3]
+            self.weights = {n: np.zeros(shape, np.int64) for n in board.free}
         for pieces in board.free.values():
             for pid in pieces:
                 self.add(pid)
 
     def add(self, pid: str, sign: int = 1) -> None:
         n = self.classes[pid]
+        if self.fits is not None and pid in self.fits.row:
+            self.fitted[n] += sign
+            self.weights[n] += sign * self.fits.weight(pid, n == 0)
+            return
         doubt = self.doubt.get(pid)
         if doubt is None:
             self.unlocated[n] += sign
@@ -222,12 +233,20 @@ class FreePieces:
     def remove(self, pid: str) -> None:
         self.add(pid, -1)
 
-    def without(self, n: int, pieces: Iterable[str]) -> tuple[int, int, float]:
-        """(unlocated pieces, located pieces, summed doubt) of a class without ``pieces``, which
-        must be free."""
+    def without(
+        self, n: int, pieces: Iterable[str], cell: Cell
+    ) -> tuple[int, int, float, int, float]:
+        """(unlocated pieces, located pieces, their summed doubt, fitted pieces, their summed
+        weight on ``cell``) of a class without ``pieces``, which must be free."""
+        fitted = self.fitted[n]
+        weight = int(self.weights[n][cell]) if fitted else 0
         unlocated, located, doubts = self.unlocated[n], self.located[n], self.doubts[n]
         for pid in pieces:
             if self.classes[pid] != n:
+                continue
+            if self.fits is not None and pid in self.fits.row:
+                fitted -= 1
+                weight -= int(self.fits.weight(pid, n == 0)[cell])
                 continue
             doubt = self.doubt.get(pid)
             if doubt is None:
@@ -235,7 +254,7 @@ class FreePieces:
             else:
                 located -= 1
                 doubts -= doubt
-        return unlocated, located, doubts / DOUBT_UNIT
+        return unlocated, located, doubts / DOUBT_UNIT, fitted, weight / WEIGHT_UNIT
 
 
 def placement_scores(
@@ -277,6 +296,7 @@ def placement_scores(
         lowest, margin = table.lowest, table.floor_margin
         unlocated_llr = 0.0 if prior is None else prior.unlocated_llr(cell)
         levels = {} if prior is None else prior.levels
+        fits_at = None if prior is None else prior.fits
         for pid in explicit:
             fits = turns[pid]
             if not fits:
@@ -284,13 +304,16 @@ def placement_scores(
             keys = candidates.keys[pid]
             here = elsewhere = unlocated_llr
             turn = -1
-            if pid in levels:
+            by_turn = None
+            if fits_at is not None and pid in fits_at.row:
+                by_turn = fits_at.llr[(fits_at.row[pid], *cell)].tolist()
+            elif pid in levels:
                 here, elsewhere = levels[pid]
                 where_located = prior.located[pid]
                 if where_located.cell == cell:
                     turn = where_located.rotation
             for r in fits:
-                llr = here if r == turn else elsewhere
+                llr = by_turn[r] if by_turn else here if r == turn else elsewhere
                 for d, partners, low in seams:
                     own = keys[(d - r) % 4]
                     value = partners.get(own)
@@ -308,16 +331,17 @@ def placement_scores(
                 llr = board.placement_llr(cell, Placement(pid, r))
                 if llr > -math.inf:
                     out.append((pid, r, llr))
-    unlocated, located, doubt = free.without(board.frame.flat_sides(cell), explicit)
-    if unlocated + located == 0:
+    n = board.frame.flat_sides(cell)
+    unlocated, located, doubt, fitted, fit_weight = free.without(n, explicit, cell)
+    if unlocated + located + fitted == 0:
         return out, -math.inf
     if prior is None:
         return out, math.log(unlocated) + floor
     # None of these pieces is located here: the same for every rotation, and for all of them
-    # that are not located anywhere.
+    # that are not located anywhere. Those with a fit for every cell count with the one here.
     weight = unlocated * math.exp(prior.unlocated_llr(cell))
     places = 4 * prior.cells
-    weight += doubt * places / (places - 1)
+    weight += doubt * places / (places - 1) + fit_weight
     return out, math.log(weight) + floor if weight > 0 else -math.inf
 
 
@@ -730,6 +754,9 @@ class _ExchangeTable:
         levels = {} if board.prior is None else board.prior.levels
         located = np.array([p.piece in levels for p in placed])
         elsewhere = np.array([levels.get(p.piece, (0.0, 0.0))[1] for p in placed])
+        fits = None if board.prior is None else board.prior.fits
+        fitted = [m for m, p in enumerate(placed) if fits is not None and p.piece in fits.row]
+        fit_rows = [fits.row[placed[m].piece] for m in fitted]
 
         self.total = np.zeros((n, n, 4))
         self.base = np.zeros((n, n))
@@ -766,6 +793,8 @@ class _ExchangeTable:
                     m = column_of.get(pid)
                     if m is not None:
                         prior_llr[m, board.prior.located[pid].rotation] = board.prior.levels[pid][0]
+                if fitted:
+                    prior_llr[fitted] = fits.llr[fit_rows, cell[0], cell[1]]
             self.total[t] += prior_llr
             self.base[t] = np.where(bad[rows, rotation], board.params.violation_llr, 0.0)
             self.base[t] += prior_llr[rows, rotation]
@@ -1107,7 +1136,7 @@ def solve_core(board: Board, margin: frozenset[str], params: SolverParams) -> Re
     table.set_llr(
         {k: v for k, v in board.table.llr.items() if all(s.split("/")[0] in kinds for s in k)}
     )
-    canvas = Board(grid, kinds, table, board.params, prior=Prior(prior.cells, located))
+    canvas = Board(grid, kinds, table, board.params, prior=replace(prior, located=located))
     params = replace(params, min_confidence=CORE_CONFIDENCE)
     result = improve(greedy_from(canvas, None, params), params)
     return replace(result, steps=_moved(result.steps, -pad, -pad), margin=margin)

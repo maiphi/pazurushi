@@ -79,7 +79,7 @@ All of them are called as `uv run pazurushi <command> data/<puzzle>`. `--help` l
 | `sides` | Finds the corners and tells tabs, blanks and straight edges apart. | `--debug` |
 | `match` | Finds the best partners for every side by shape. | `--show SIDE` |
 | `score` | Adds colours and turns both into probabilities. | `--features geo` for shape only, `--show SIDE` |
-| `locate` | Finds the pieces in the reference image. | `--debug` |
+| `locate` | Finds the pieces in the reference image. Pieces without clear features are compared with every cell, and `solve` uses that to check whether a piece that fits by shape also fits the picture there. | `--debug` |
 | `solve` | Assembles the puzzle. | `--no-reference`, `--threshold`, `--debug` |
 | `gui` | Opens the graphical interface. | `--no-reference` if `solve` was run with it |
 | `groundtruth` | For tests: finds the pieces in scans of the finished puzzle, so that the other commands can report how often they are right. | `--image`, `--image-dpi`, `--debug` |

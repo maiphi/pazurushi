@@ -1,3 +1,4 @@
+import math
 from collections import Counter
 from pathlib import Path
 
@@ -103,30 +104,31 @@ def test_first_index_without_border_pieces() -> None:
     assert reference._first_index(np.arange(5, 9), 6, Counter({5: 3, 4: 1})) == (5, True)
 
 
-def test_cell_model_probabilities_match_the_hit_rate() -> None:
-    """Pieces whose correlations are drawn from a known model: the fit finds its weight, and the
-    best cells are right as often as their probability says."""
+def test_cell_model_says_nothing_about_plain_pieces() -> None:
     rng = np.random.default_rng(5)
-    true = reference.CellModel(weight=15.0, masked=0.3)
-    shape = (600, 8, 9, 4)
+    model = reference.CellModel()
+    shape = (8, 9, 4)
     ncc = rng.normal(0.3, 0.15, shape)
-    visible = np.ones(shape)
-    visible[:, :2, :3] = 0.0
+    ncc[4, 4, 1] = 0.95
+    ncc[6, 6, 2] = 0.9
     allowed = np.ones(shape, bool)
-    allowed[:, 0] = False
-    p = true.probabilities(ncc, visible, allowed)
-    assert p.sum(axis=(1, 2, 3)) == pytest.approx(1.0)
-    assert not p[:, 0].any()
-    flat = p.reshape(len(p), -1)
-    cells = np.array([rng.choice(flat.shape[1], p=q) for q in flat])
-    truth = np.column_stack(np.unravel_index(cells, shape[1:]))
-    model = reference.fit_cell_model(ncc[:400], visible[:400], allowed[:400], truth[:400])
-    assert model.weight == pytest.approx(15.0, rel=0.15)
-    assert model.masked == pytest.approx(0.3, abs=0.05)
-    q = model.probabilities(ncc[400:], visible[400:], allowed[400:]).reshape(200, -1)
-    assert q.max(axis=1).mean() == pytest.approx((q.argmax(axis=1) == cells[400:]).mean(), abs=0.1)
-    few = reference.fit_cell_model(ncc[:5], visible[:5], allowed[:5], truth[:5])
-    assert few == reference.CellModel()
+    allowed[0] = False
+    free = np.ones(shape[:2])
+    seen = np.ones(shape)
+    p = model.probabilities(ncc, seen, allowed, 40.0, free)
+    assert p[allowed].sum() == pytest.approx(1.0)
+    assert p[4, 4, 1] == p.max() and p[4, 4, 1] > 0.6
+    # The second place stays a candidate, and nothing is ruled out.
+    assert p[6, 6, 2] > 0.1
+    assert p.min() == pytest.approx(model.doubt / allowed.sum())
+    # The same correlations from a piece without texture: all places about equal.
+    p = model.probabilities(ncc, seen, allowed, 0.5, free)
+    assert p[allowed].max() < 1.3 / allowed.sum()
+    # A taken cell is unlikely, whatever the correlation.
+    free[4, 4] = 0.01
+    p = model.probabilities(ncc, seen, allowed, 40.0, free)
+    assert p[allowed].sum() == pytest.approx(1.0)
+    assert np.unravel_index(p.argmax(), shape) == (6, 6, 2) and p[4, 4, 1] < 0.1
 
 
 def test_correlation_in_cells_finds_every_piece(tmp_path: Path) -> None:
@@ -134,23 +136,64 @@ def test_correlation_in_cells_finds_every_piece(tmp_path: Path) -> None:
     pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
     loc = reference.locate(pz, all_sides, assembled)
     first = all_sides[0]
-    found, model = reference.locate_in_cells(
+    found, fits = reference.locate_in_cells(
         pz,
         all_sides[1:],
-        [(first, loc.placements[first.id])],
+        [loc.placements[first.id]],
         assembled,
         None,
         loc.scale,
         loc.grid,
         reference.ReferenceParams(),
     )
-    assert model == reference.CellModel()
     assert len(found) == len(all_sides) - 1
+    assert list(fits.row) == [ps.id for ps in all_sides[1:]]
     for pid, p in found.items():
         by_features = loc.placements[pid]
         assert (p.cell, p.rotation) == (by_features.cell, by_features.rotation)
         assert 0.1 <= p.reliability <= 1.0
+        llr = fits.llr[fits.row[pid]]
+        assert llr[(*p.cell, p.rotation)] == llr.max()
+        assert llr.max() == pytest.approx(math.log(p.reliability * llr.size), abs=0.01)
         assert np.abs(p.corners - by_features.corners).max() < 0.15 * loc.grid.width
+
+
+def test_fits_are_stored_with_the_locations(tmp_path: Path) -> None:
+    from pazurushi import board as bd
+
+    pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
+    loc = reference.locate(pz, all_sides, assembled)
+    frame = bd.Frame(pz.rows, pz.cols)
+    reference.save(pz, loc)
+    assert reference.load_prior(pz, frame).fits is None
+    # As if the first piece had no features.
+    first = all_sides[0]
+    known = [p for p in loc.placements.values() if p.id != first.id]
+    params = reference.ReferenceParams()
+    found, loc.fits = reference.locate_in_cells(
+        pz, [first], known, assembled, None, loc.scale, loc.grid, params
+    )
+    loc.placements |= found
+    reference.save(pz, loc)
+    prior = reference.load_prior(pz, frame)
+    p = found[first.id]
+    here = bd.Placement(first.id, p.rotation)
+    assert prior.llr(p.cell, here) == loc.fits.llr[(0, *p.cell, p.rotation)]
+    if pz.rows != pz.cols:
+        turned = reference.load_prior(pz, bd.Frame(pz.cols, pz.rows))
+        cell = (p.cell[1], pz.rows - 1 - p.cell[0])
+        assert turned.llr(cell, bd.Placement(first.id, (p.rotation + 1) % 4)) == prior.llr(
+            p.cell, here
+        )
+    # Fits of another run are refused, and removed with the next one.
+    loc.placements[first.id].method = "sift"
+    path = pz.work_dir / reference.REFERENCE_FILE
+    path.write_text(path.read_text().replace('"ncc"', '"sift"'))
+    with pytest.raises(ValueError, match="run locate again"):
+        reference.load_prior(pz, frame)
+    loc.fits = None
+    reference.save(pz, loc)
+    assert reference.load_prior(pz, frame).fits is None
 
 
 def test_plain_pieces_are_not_searched(tmp_path: Path) -> None:

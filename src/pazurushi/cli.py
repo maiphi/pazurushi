@@ -612,9 +612,8 @@ def cmd_locate(args: argparse.Namespace) -> int:
         print(f"masked    {(visible == 0).mean():.1%} of the reference")
     if loc.unlocated:
         print(f"unlocated {len(loc.unlocated)} without a clear cell: {', '.join(loc.unlocated)}")
-    if loc.cell_model:
-        m = loc.cell_model
-        print(f"cells     correlation weight {m.weight:.1f}, masked cells count as {m.masked:.2f}")
+    if loc.fits:
+        print(f"cells     {len(loc.fits.row)} pieces compared with every cell")
     print(f"scale     {loc.scale:.4f} (reference px per scan px)")
     if loc.grid:
         g = loc.grid
@@ -685,7 +684,11 @@ def cmd_solve(args: argparse.Namespace) -> int:
         others = ", ".join(f"{r} x {c}" for r, c in shapes[1:4])
         print(f"grid      {rows} x {cols} from {border_pieces} border pieces (other: {others})")
     frame = board.Frame(rows, cols, pz.border)
-    prior = None if args.no_reference else reference.load_prior(pz, frame)
+    try:
+        prior = None if args.no_reference else reference.load_prior(pz, frame)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     if prior is not None:
         print(
             f"reference {len(prior.located)}/{len(all_sides)} pieces located "

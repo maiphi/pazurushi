@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 from test_board import logical_puzzle
@@ -207,13 +209,60 @@ def test_wrong_located_piece_is_overruled_by_seams() -> None:
     assert result.board.cells == truth
 
 
-@pytest.mark.parametrize("lookahead", [False, True])
-def test_search_bookkeeping_matches_a_full_scan(lookahead: bool) -> None:
+def test_other_pieces_count_with_their_fit() -> None:
+    """The weight of the pieces without a stored candidate, against adding them up one by one."""
+    from test_board import truth_prior, with_fits
+
+    frame, kinds, scores, truth = logical_puzzle(4, 5, seed=3)
+    board = bd.Board(frame, kinds, bd.PairTable([]))  # no pair is stored
+    prior = truth_prior(frame, truth, 0.9, keep=lambda c: c[1] < 2)
+    fitted = [p.piece for c, p in truth.items() if c[1] >= 1 and c != (1, 3)]
+    board.prior = with_fits(prior, frame, fitted)
+    board.place((1, 1), truth[(1, 1)])
+    candidates = solver.Candidates(board)
+    for cell in [(0, 3), (0, 4), (2, 3)]:
+        scores_, lump = solver.placement_scores(board, cell, candidates, solver.FreePieces(board))
+        assert not scores_
+        weight = 0.0
+        for pid in board.free[frame.flat_sides(cell)]:
+            ratios = [math.exp(board.prior.llr(cell, bd.Placement(pid, r))) for r in range(4)]
+            weight += max(ratios) if frame.flat_sides(cell) else sum(ratios) / 4
+        assert lump == pytest.approx(math.log(weight))
+
+
+def test_motif_decides_between_pieces_of_equal_shape() -> None:
+    """Two pieces fit the same cells equally well by contour. The reference finds both best
+    elsewhere in the same sea, but at the cells in question it tells them apart."""
     from test_board import truth_prior
+
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=2)
+    a, b = truth[(2, 2)], truth[(2, 3)]
+    prior = truth_prior(frame, truth, keep=lambda c: c not in ((2, 2), (2, 3)))
+    llr = np.full((2, 5, 6, 4), -2.0, np.float16)
+    llr[:, 3, 1, :] = 2.0  # the best cell of both, taken by another piece
+    llr[0, 2, 2, a.rotation] = llr[1, 2, 3, b.rotation] = 1.5
+    fits = bd.CellFits({a.piece: 0, b.piece: 1}, llr)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    board.prior = bd.Prior(prior.cells, prior.located, fits)
+    for cell, p in truth.items():
+        if p not in (a, b):
+            board.place(cell, p)
+    swapped = board.prior.llr((2, 3), bd.Placement(a.piece, b.rotation))
+    assert board.prior.llr((2, 2), a) - swapped == pytest.approx(3.5)
+    assert solver.solve(board).board.cells == truth
+
+
+@pytest.mark.parametrize("fits", [False, True])
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_search_bookkeeping_matches_a_full_scan(lookahead: bool, fits: bool) -> None:
+    from test_board import truth_prior, with_fits
 
     frame, kinds, scores, truth = noisy_puzzle(5, 6, seed=8, sigma=2.0)
     board = bd.Board(frame, kinds, bd.PairTable(scores))
     board.prior = truth_prior(frame, truth, keep=lambda c: (c[0] + c[1]) % 3 == 0)
+    if fits:
+        fitted = [p.piece for c, p in truth.items() if c[0] % 2]
+        board.prior = with_fits(board.prior, frame, fitted)
     search = solver.Search(board, solver.SolverParams(lookahead=lookahead))
     rng = np.random.default_rng(1)
     placed = 0
@@ -246,6 +295,9 @@ def test_search_bookkeeping_matches_a_full_scan(lookahead: bool) -> None:
         fresh = solver.FreePieces(board)
         assert search.free.unlocated == fresh.unlocated
         assert search.free.located == fresh.located and search.free.doubts == fresh.doubts
+        assert search.free.fitted == fresh.fitted
+        for n, weights in fresh.weights.items():
+            assert np.array_equal(search.free.weights[n], weights)
     assert placed > 15
 
 
@@ -363,9 +415,16 @@ def test_exchange_moves_pairs_of_neighbours() -> None:
     assert cells | new == truth
 
 
-def test_exchange_gains_match_the_total_llr() -> None:
+@pytest.mark.parametrize("fits", [False, True])
+def test_exchange_gains_match_the_total_llr(fits: bool) -> None:
     """The gains from the table equal the difference of the total LLR, turns included."""
+    from test_board import truth_prior, with_fits
+
     frame, kinds, scores, truth = logical_puzzle(6, 7, seed=4)
+    prior = None
+    if fits:
+        prior = truth_prior(frame, truth, 0.9, keep=lambda c: c[0] < 4)
+        prior = with_fits(prior, frame, [p.piece for c, p in truth.items() if c[1] % 2])
     rng = np.random.default_rng(1)
     changed = 0
     for _ in range(10):
@@ -382,6 +441,7 @@ def test_exchange_gains_match_the_total_llr() -> None:
                     cells = trial
                     break
         board = truth_board(frame, kinds, scores, cells)
+        board.prior = prior
         before = board.total_llr()
         found = solver.exchanges(board, set(cells))
         # Reference: every exchange of two pieces, tried out one by one.
@@ -396,13 +456,16 @@ def test_exchange_gains_match_the_total_llr() -> None:
         fast = [gain for gain, new in found if len(new) == 2]
         assert sorted(fast) == pytest.approx(sorted(slow))
         for gain, new in found:
-            after = truth_board(frame, kinds, scores, cells | new).total_llr()
+            changed_board = truth_board(frame, kinds, scores, cells | new)
+            changed_board.prior = prior
+            after = changed_board.total_llr()
             assert after - before == pytest.approx(gain)
         new = solver.best_exchanges(board, set(cells))
         if new:
             changed += 1
-            after = truth_board(frame, kinds, scores, cells | new).total_llr()
-            assert after > before
+            changed_board = truth_board(frame, kinds, scores, cells | new)
+            changed_board.prior = prior
+            assert changed_board.total_llr() > before
     assert changed
 
 

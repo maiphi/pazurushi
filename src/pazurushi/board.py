@@ -29,6 +29,8 @@ import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from pazurushi import sides as sides_mod
 from pazurushi.calibrate import PairScore
 from pazurushi.sides import PieceSides
@@ -100,6 +102,7 @@ def grid_shapes(pieces: int, border_pieces: int) -> list[tuple[int, int]]:
 
 
 DOUBT_UNIT = 1 << 50
+WEIGHT_UNIT = 1 << 32
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,47 @@ class PiecePrior:
     reliability: float  # probability that cell and rotation are right
 
 
+# LLR of a piece at cells the reference was not compared with (beyond the grid it was fitted to).
+UNKNOWN_CELL_LLR = math.log(0.03)
+
+
+@dataclass
+class CellFits:
+    """How well pieces fit the reference at every cell and rotation, for pieces that could not be
+    located by features: LLR relative to a uniform prior over all cells and rotations. A piece
+    that fits many places about equally gets about the same LLR at all of them, one without
+    texture an LLR near 0 wherever its flat sides allow it."""
+
+    row: dict[str, int]  # piece -> index into llr
+    llr: np.ndarray  # piece, row, column, rotation
+    _weights: dict[str, np.ndarray] = field(init=False, default_factory=dict, repr=False)
+
+    def weight(self, pid: str, inner: bool) -> np.ndarray:
+        """Likelihood ratio by cell for one rotation of the piece, in 1 / WEIGHT_UNIT: the mean for
+        inner pieces, which may turn, and the rotation that fits the border for others."""
+        found = self._weights.get(pid)
+        if found is None:
+            ratio = np.exp(self.llr[self.row[pid]].astype(np.float64))
+            ratio = ratio.mean(axis=2) if inner else ratio.max(axis=2)
+            found = self._weights[pid] = np.round(ratio * WEIGHT_UNIT).astype(np.int64)
+        return found
+
+    def shifted(self, rows: int, cols: int, frame: Frame) -> "CellFits":
+        n, old_rows, old_cols, _ = self.llr.shape
+        # The LLR are relative to the number of cells.
+        change = math.log(frame.rows * frame.cols / (old_rows * old_cols))
+        out = np.full((n, frame.rows, frame.cols, 4), UNKNOWN_CELL_LLR + change, self.llr.dtype)
+        r0, r1 = max(rows, 0), min(old_rows + rows, frame.rows)
+        c0, c1 = max(cols, 0), min(old_cols + cols, frame.cols)
+        if r0 < r1 and c0 < c1:
+            out[:, r0:r1, c0:c1] = self.llr[:, r0 - rows : r1 - rows, c0 - cols : c1 - cols]
+            out[:, r0:r1, c0:c1] += change
+        return CellFits(self.row, out)
+
+    def rotated(self) -> "CellFits":
+        return CellFits(self.row, np.roll(np.rot90(self.llr, -1, axes=(1, 2)), 1, axis=3))
+
+
 @dataclass
 class Prior:
     """Placement prior from the reference image, as LLR relative to a uniform prior over all
@@ -120,10 +164,14 @@ class Prior:
     anywhere: LLR log(P * 4N) there and log((1 - P) * 4N / (4N - 1)) elsewhere, N cells. An
     unlocated piece is at a cell in proportion to the probability that no located piece is there,
     the product of 1 - P over the pieces that claim it: 1 for unclaimed cells. Any rotation.
+
+    Pieces with ``fits`` have an LLR of their own for every cell and rotation, which replaces both.
+    If they are located as well, that is their best cell, where islands may start.
     """
 
     cells: int
     located: dict[str, PiecePrior]
+    fits: CellFits | None = None
     at: dict[Cell, list[str]] = field(init=False)
     # 1 - reliability per located piece as integer multiples of 1 / DOUBT_UNIT: sums of them are
     # exact and do not depend on the order.
@@ -158,7 +206,12 @@ class Prior:
         self._unclaimed_llr = math.log(self.cells / free)
         self._claimed_llr = {cell: self._unclaimed_llr + math.log(v) for cell, v in left.items()}
 
+    def fitted(self, pid: str) -> bool:
+        return self.fits is not None and pid in self.fits.row
+
     def llr(self, cell: Cell, placement: Placement) -> float:
+        if self.fitted(placement.piece):
+            return float(self.fits.llr[self.fits.row[placement.piece], *cell, placement.rotation])
         p = self.located.get(placement.piece)
         if p is None:
             return self.unlocated_llr(cell)
@@ -176,7 +229,8 @@ class Prior:
             for pid, p in self.located.items()
         }
         inside = {pid: p for pid, p in moved.items() if frame.contains(p.cell)}
-        return Prior(frame.rows * frame.cols, inside)
+        fits = None if self.fits is None else self.fits.shifted(rows, cols, frame)
+        return Prior(frame.rows * frame.cols, inside, fits)
 
     def rotated(self, rows: int) -> "Prior":
         """The prior for the board turned by 90 degrees clockwise (``rows`` before turning)."""
@@ -188,6 +242,7 @@ class Prior:
                 )
                 for pid, p in self.located.items()
             },
+            None if self.fits is None else self.fits.rotated(),
         )
 
 

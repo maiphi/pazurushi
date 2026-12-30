@@ -138,6 +138,55 @@ def truth_prior(frame, truth, reliability=0.99, keep=None):
     return bd.Prior(frame.rows * frame.cols, located)
 
 
+def with_fits(prior, frame, pieces, seed=0):
+    """The prior with random LLR for every cell and rotation of ``pieces``."""
+    rng = np.random.default_rng(seed)
+    llr = rng.normal(-1.0, 1.5, (len(pieces), frame.rows, frame.cols, 4)).astype(np.float16)
+    fits = bd.CellFits({pid: i for i, pid in enumerate(pieces)}, llr)
+    return bd.Prior(prior.cells, prior.located, fits)
+
+
+def test_fits_replace_the_single_cell() -> None:
+    frame, kinds, scores, truth = logical_puzzle(3, 4)
+    a, b = truth[(0, 0)], truth[(1, 1)]
+    plain = truth_prior(frame, truth, 0.9, keep=lambda c: c != (0, 0))
+    prior = with_fits(plain, frame, [a.piece, b.piece])
+    for cell in frame.cells():
+        for r in range(4):
+            # Located or not: the value of exactly this cell and rotation.
+            assert prior.llr(cell, bd.Placement(a.piece, r)) == prior.fits.llr[(0, *cell, r)]
+            assert prior.llr(cell, bd.Placement(b.piece, r)) == prior.fits.llr[(1, *cell, r)]
+        other = truth[(2, 2)]
+        assert prior.llr(cell, other) == plain.llr(cell, other)
+    # Islands may still start at the best cell.
+    assert prior.at[(1, 1)] == [b.piece]
+
+
+def test_fits_move_with_the_board() -> None:
+    frame, kinds, scores, truth = logical_puzzle(3, 4)
+    pieces = [p.piece for p in truth.values()][:5]
+    prior = with_fits(truth_prior(frame, truth), frame, pieces)
+    turned = prior.rotated(frame.rows)
+    larger = bd.Frame(7, 9, frozenset())
+    moved = prior.shifted(2, 3, larger)
+    change = math.log(63 / 12)
+    for r, c in frame.cells():
+        for pid in pieces:
+            for k in range(4):
+                here = prior.llr((r, c), bd.Placement(pid, k))
+                assert turned.llr((c, 2 - r), bd.Placement(pid, (k + 1) % 4)) == here
+                assert moved.llr((r + 2, c + 3), bd.Placement(pid, k)) == pytest.approx(
+                    here + change, abs=0.01
+                )
+    # Cells the reference was not compared with are unlikely, but not impossible.
+    assert -5 < moved.llr((0, 0), bd.Placement(pieces[0], 0)) - change < -3
+    # Back again, and partly beyond the edge.
+    back = moved.shifted(-2, -3, frame)
+    assert back.fits.llr == pytest.approx(prior.fits.llr, abs=0.02)
+    cut = prior.shifted(-1, 0, frame)
+    assert cut.fits.llr[:, :2] == pytest.approx(prior.fits.llr[:, 1:])
+
+
 def test_prior_llr_values() -> None:
     frame, kinds, scores, truth = logical_puzzle(3, 4)
     inner = truth_prior(frame, truth, 0.99, keep=lambda c: c != (0, 0) and c != (1, 1))

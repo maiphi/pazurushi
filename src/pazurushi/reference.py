@@ -11,10 +11,10 @@ come from the confidently located pieces, its origin from their flat (border) si
 flat side facing left lies in column 0, and so on.
 
 Pieces with too few inliers (homogeneous areas, small pieces) are compared with the reference at
-every cell and rotation their flat sides allow, by masked normalized cross-correlation. How far
-the best cell stands out from all others gives the probability that it is right: a softmax over
-the cells, whose weight is fitted on the pieces located by features (``CellModel``). A piece from an
-empty sea fits many cells about equally and gets a low probability, unlike a fixed one per method.
+every cell and rotation their flat sides allow, by masked normalized cross-correlation. That gives
+a probability for all of them (``CellModel``): a piece from an empty sea fits many cells about
+equally. The solver uses the whole distribution, so that a piece whose contour fits next to placed
+ones is rated by how well its motif fits that very cell, and not by where else it might lie.
 Without rows/cols there are no cells; the best correlation anywhere is taken then.
 
 Transparent pixels (alpha 0) of the reference mark areas that do not show the motif, such as
@@ -33,7 +33,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy.optimize import minimize
 
 from pazurushi import board as board_mod
 from pazurushi import groundtruth, workers
@@ -48,6 +47,8 @@ LATTICE_START = 6
 LATTICE_TOLERANCE = 0.35
 
 REFERENCE_FILE = "reference.json"
+# LLR of every cell and rotation for the pieces not located by features.
+CELLS_FILE = "reference_cells.npz"
 FORMAT_VERSION = 1
 
 
@@ -77,9 +78,6 @@ class ReferenceParams:
     # expected position (px of the downscaled image).
     cell_factor: int = 4
     cell_margin: int = 4
-    # The cell model is fitted on this many pieces located by features, those with the fewest: they
-    # resemble the pieces without. An even choice made the model overconfident on 300-dino.
-    cell_model_pieces: int = 100
     # Pieces whose best cell is less likely than this stay unlocated.
     min_reliability: float = 0.1
 
@@ -146,8 +144,8 @@ class Localization:
     warnings: list[str]
     # Pieces without a placement: no cell clearly fits best, or it is masked in the reference.
     unlocated: list[str] = field(default_factory=list)
-    # Fitted for the correlation per cell, if any piece needed it.
-    cell_model: "CellModel | None" = None
+    # Correlation with every cell, for the pieces not located by features.
+    fits: board_mod.CellFits | None = None
 
 
 # --- reference image -------------------------------------------------------------------------
@@ -427,44 +425,50 @@ def assign_cells(placements: dict[str, Placement], grid: Grid) -> None:
 
 @dataclass(frozen=True)
 class CellModel:
-    """Probability of every cell and rotation for a piece: softmax of
-    ``weight * (visible * ncc + (1 - visible) * masked)``. ``masked`` is the correlation a masked
-    cell counts as. The defaults are typical fits (150, 300-dino, 1000)."""
+    """Probability of every cell and rotation for a piece from its correlation there: softmax of
+    ``weight * g * (visible * ncc + (1 - visible) * masked)``, where ``masked`` is the correlation
+    a masked cell counts as and g = c^2 / (c^2 + contrast^2) for a piece of contrast c, since the
+    correlation of plain pieces is mostly noise. Cells taken by pieces located by features are
+    unlikely (``free``), and with probability ``doubt`` the correlation says nothing at all.
 
-    weight: float = 25.0
-    masked: float = 0.4
+    The values suit 300-dino and 1000 alike. Fitting them on the pieces located by features made
+    the model overconfident: those have more texture than the pieces it is used for.
+    """
 
-    def probabilities(self, ncc: np.ndarray, visible: np.ndarray, allowed: np.ndarray):
-        s = np.where(
-            allowed, self.weight * (visible * ncc + (1.0 - visible) * self.masked), -np.inf
-        )
-        p = np.exp(s - s.max(axis=(-3, -2, -1), keepdims=True))
-        return p / p.sum(axis=(-3, -2, -1), keepdims=True)
+    weight: float = 30.0
+    masked: float = 0.6
+    contrast: float = 7.0  # grey levels
+    doubt: float = 0.03
+
+    def probabilities(
+        self,
+        ncc: np.ndarray,
+        visible: np.ndarray,
+        allowed: np.ndarray,
+        contrast: float,
+        free: np.ndarray,
+    ) -> np.ndarray:
+        """By (row, column, rotation), with sum 1 over the ``allowed`` ones; the others get the
+        share of ``doubt``. ``free`` by (row, column)."""
+        gate = contrast**2 / (contrast**2 + self.contrast**2)
+        s = self.weight * gate * (visible * ncc + (1.0 - visible) * self.masked)
+        s = np.where(allowed, s, -np.inf)
+        p = np.exp(s - s.max()) * free[:, :, None]
+        share = free[:, :, None] / (allowed * free[:, :, None]).sum()
+        return (1.0 - self.doubt) * p / p.sum() + self.doubt * share
 
 
-# Fewer pieces located by features than this: the default CellModel is used.
-MIN_MODEL_PIECES = 20
+# A cell claimed by a piece located by features is never taken for certain.
+MIN_FREE = 1e-6
 
 
-def fit_cell_model(
-    ncc: np.ndarray, visible: np.ndarray, allowed: np.ndarray, truth: np.ndarray
-) -> CellModel:
-    """Maximum likelihood for pieces (first axis) with known (row, col, rotation). Weakly
-    regularized towards the defaults, since few known pieces lie next to masked areas."""
-    start = CellModel()
-    if len(ncc) < MIN_MODEL_PIECES:
-        return start
-    n = np.arange(len(ncc))
-
-    def loss(x: np.ndarray) -> float:
-        model = CellModel(math.exp(x[0]), x[1])
-        p = model.probabilities(ncc, visible, allowed)[n, *truth.T]
-        reg = (x[0] - math.log(start.weight)) ** 2 + (x[1] - start.masked) ** 2
-        return float(-np.log(np.maximum(p, 1e-12)).sum() + reg)
-
-    x0 = [math.log(start.weight), start.masked]
-    found = minimize(loss, x0, method="Nelder-Mead", options={"xatol": 0.01, "fatol": 0.01})
-    return CellModel(math.exp(found.x[0]), float(found.x[1]))
+def free_cells(placements: list[Placement], frame: board_mod.Frame, min_inliers: int) -> np.ndarray:
+    """Probability by cell that none of the pieces located by features is there."""
+    free = np.ones((frame.rows, frame.cols))
+    for p in placements:
+        if p.cell is not None and frame.contains(p.cell):
+            free[p.cell] *= 1.0 - PriorParams().by_features(p.inliers, min_inliers)
+    return np.maximum(free, MIN_FREE)
 
 
 def allowed_placements(ps: PieceSides, frame: board_mod.Frame) -> np.ndarray:
@@ -476,6 +480,10 @@ def allowed_placements(ps: PieceSides, frame: board_mod.Frame) -> np.ndarray:
     return np.stack(
         [(border == flat[(np.arange(4) - k) % 4]).all(axis=2) for k in range(4)], axis=2
     )
+
+
+# Smoothing before measuring the contrast of a piece, against scanner noise.
+CONTRAST_BLUR_PX = 1.0
 
 
 class _CellFitter:
@@ -507,9 +515,9 @@ class _CellFitter:
         centers = [[grid.cell_center(r, c) for c in range(frame.cols)] for r in range(frame.rows)]
         self.centers = np.array(centers) * f + pad
 
-    def __call__(self, ps: PieceSides) -> tuple[np.ndarray, np.ndarray]:
-        """(ncc, visible share), each by row, column and rotation. Rotations that the flat sides
-        allow nowhere are left out (ncc -1)."""
+    def __call__(self, ps: PieceSides) -> tuple[np.ndarray, np.ndarray, float]:
+        """(ncc, visible share, contrast), the first two by row, column and rotation. Rotations
+        that the flat sides allow nowhere are left out (ncc -1)."""
         params = self.params
         crop = cv2.imread(str(self.pieces_dir / f"{ps.id}.png"), cv2.IMREAD_UNCHANGED)
         rows, cols = self.centers.shape[:2]
@@ -518,6 +526,7 @@ class _CellFitter:
         erode = groundtruth.GroundTruthParams.mask_erode_px
         kernel = np.ones((2 * params.cell_margin + 1,) * 2, np.uint8)
         possible = allowed_placements(ps, self.frame).any(axis=(0, 1))
+        contrast = 0.0
         for k in range(4):
             # A counter-clockwise quarter turn makes side 0 face left.
             rot = -k % 4
@@ -525,6 +534,9 @@ class _CellFitter:
                 continue
             angle = ps.angle_deg + 90.0 * k + self.grid.angle_deg
             templ, mask, center = groundtruth._template(crop, ps.corners.mean(axis=0), angle, erode)
+            if contrast == 0.0:
+                smooth = cv2.GaussianBlur(templ, (0, 0), CONTRAST_BLUR_PX)[mask > 0]
+                contrast = float(np.sqrt(smooth.var(axis=0).mean()))
             f = 1.0 / params.cell_factor
             templ = cv2.resize(templ, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
             mask = cv2.resize(mask, templ.shape[1::-1], interpolation=cv2.INTER_AREA)
@@ -542,47 +554,45 @@ class _CellFitter:
             x, y = x.clip(0, w - 1), y.clip(0, h - 1)
             ncc[:, :, rot] = np.where(inside, res[y, x], -1.0)
             share[:, :, rot] = np.where(inside, seen[y, x].clip(0.0, 1.0), 0.0)
-        return ncc, share
+        return ncc, share, contrast
 
 
-def _fit_cells(fitter: _CellFitter, ps: PieceSides) -> tuple[np.ndarray, np.ndarray]:
+def _fit_cells(fitter: _CellFitter, ps: PieceSides) -> tuple[np.ndarray, np.ndarray, float]:
     return fitter(ps)
 
 
 def locate_in_cells(
     puzzle: Puzzle,
     weak: list[PieceSides],
-    known: list[tuple[PieceSides, Placement]],
+    known: list[Placement],
     reference: np.ndarray,
     visible: np.ndarray | None,
     scale: float,
     grid: Grid,
     params: ReferenceParams,
-) -> tuple[dict[str, Placement], CellModel]:
-    """Best cell of each ``weak`` piece with its probability; pieces without a clear one are left
-    out. ``known``: pieces located by features, for the cell model."""
+) -> tuple[dict[str, Placement], board_mod.CellFits]:
+    """Best cell of each ``weak`` piece with its probability, without those that have no clear one,
+    and the LLR of all cells. ``known``: the pieces located by features, whose cells are taken."""
     frame = board_mod.Frame(puzzle.rows, puzzle.cols, puzzle.border)
-    known = [(ps, p) for ps, p in known if allowed_placements(ps, frame)[*p.cell, p.rotation]]
-    known.sort(key=lambda item: item[1].inliers)
-    known = known[: params.cell_model_pieces]
-    pieces = [ps for ps, _ in known] + weak
+    free = free_cells(known, frame, params.min_inliers)
     args = (puzzle.pieces_dir, reference, visible, scale, grid, frame, params)
-    fits = workers.in_workers(
-        _fit_cells, pieces, _CellFitter, args, groundtruth.PARALLEL_MIN_PIECES
-    )
-    ncc, share = (np.array(a) for a in zip(*fits, strict=True))
-    allowed = np.array([allowed_placements(ps, frame) for ps in pieces])
-    n = len(known)
-    truth = np.array([(*p.cell, p.rotation) for _, p in known], int).reshape(-1, 3)
-    model = fit_cell_model(ncc[:n], share[:n], allowed[:n], truth)
+    fits = workers.in_workers(_fit_cells, weak, _CellFitter, args, groundtruth.PARALLEL_MIN_PIECES)
+    model = CellModel()
     out = {}
-    for i, ps in enumerate(weak, n):
-        if not allowed[i].any():
+    row_of: dict[str, int] = {}
+    llr = []
+    for ps, (ncc, share, contrast) in zip(weak, fits, strict=True):
+        allowed = allowed_placements(ps, frame)
+        if not allowed.any():
             continue
-        p = model.probabilities(ncc[i], share[i], allowed[i])
-        row, col, rot = (int(v) for v in np.unravel_index(p.argmax(), p.shape))
+        p = model.probabilities(ncc, share, allowed, contrast, free)
+        row_of[ps.id] = len(llr)
+        llr.append(np.log(p * p.size).astype(np.float16))
+        row, col, rot = (
+            int(v) for v in np.unravel_index(np.where(allowed, p, 0.0).argmax(), p.shape)
+        )
         reliability = float(p[row, col, rot])
-        if reliability < params.min_reliability or share[i, row, col, rot] < 1 - params.max_masked:
+        if reliability < params.min_reliability or share[row, col, rot] < 1 - params.max_masked:
             continue
         angle = ps.angle_deg + 90.0 * (-rot % 4) + grid.angle_deg
         position = grid.cell_center(row, col)
@@ -593,13 +603,14 @@ def locate_in_cells(
             angle_deg=angle,
             method="ncc",
             inliers=0,
-            score=float(ncc[i, row, col, rot]),
+            score=float(ncc[row, col, rot]),
             corners=(ps.corners - center) @ (scale * groundtruth.rotation(angle)).T + position,
             cell=(row, col),
             rotation=rot,
             reliability=reliability,
         )
-    return out, model
+    table = np.array(llr, np.float16).reshape(-1, frame.rows, frame.cols, 4)
+    return out, board_mod.CellFits(row_of, table)
 
 
 # --- localization ----------------------------------------------------------------------------
@@ -674,17 +685,12 @@ def locate(
         warnings.append("rows/cols not set in puzzle.toml: no grid cells")
 
     unlocated = sorted(plain)
-    model = None
+    cell_fits = None
     if weak and grid is not None:
-        inside = [
-            (sides_by_id[pid], p)
-            for pid, p in placements.items()
-            if 0 <= p.cell[0] < puzzle.rows and 0 <= p.cell[1] < puzzle.cols
-        ]
-        found, model = locate_in_cells(
+        found, cell_fits = locate_in_cells(
             puzzle,
             [sides_by_id[pid] for pid in weak],
-            inside,
+            list(placements.values()),
             reference,
             visible,
             scale,
@@ -734,7 +740,7 @@ def locate(
         placements=placements,
         warnings=warnings,
         unlocated=sorted(unlocated),
-        cell_model=model,
+        fits=cell_fits,
     )
 
 
@@ -831,7 +837,24 @@ def save(puzzle: Puzzle, loc: Localization) -> Path:
     puzzle.work_dir.mkdir(parents=True, exist_ok=True)
     path = puzzle.work_dir / REFERENCE_FILE
     path.write_text(json.dumps(doc, indent=1))
+    cells = puzzle.work_dir / CELLS_FILE
+    if loc.fits is None:
+        cells.unlink(missing_ok=True)  # of an earlier run
+    else:
+        np.savez_compressed(cells, ids=np.array(list(loc.fits.row), str), llr=loc.fits.llr)
     return path
+
+
+def _load_fits(puzzle: Puzzle, pieces: dict) -> board_mod.CellFits | None:
+    """LLR per cell written with reference.json; None for files from before there were any."""
+    path = puzzle.work_dir / CELLS_FILE
+    if not path.exists():
+        return None
+    with np.load(path) as f:
+        ids, llr = f["ids"].tolist(), f["llr"]
+    if any(pieces.get(pid, {}).get("method") == "sift" for pid in ids):
+        raise ValueError(f"{path} does not belong to {REFERENCE_FILE}: run locate again")
+    return board_mod.CellFits({pid: i for i, pid in enumerate(ids)}, llr)
 
 
 @dataclass(frozen=True)
@@ -845,6 +868,9 @@ class PriorParams:
     sift_weak: float = 0.95  # fewer than ReferenceParams.min_inliers
     # Correlation fits in files written before they had a probability.
     ncc: float = 0.6
+
+    def by_features(self, inliers: int, min_inliers: int) -> float:
+        return self.sift if inliers >= min_inliers else self.sift_weak
 
 
 def load_prior(
@@ -866,21 +892,20 @@ def load_prior(
         if p.get("cell") is None or p.get("rotation") is None:
             continue
         if p["method"] == "sift":
-            reliability = params.sift if p["inliers"] >= min_inliers else params.sift_weak
+            reliability = params.by_features(p["inliers"], min_inliers)
         else:
             stored = p.get("reliability")
-            # Never certain: the cell model is fitted on pieces with more texture.
             reliability = params.ncc if stored is None else min(stored, params.sift)
         located[pid] = board_mod.PiecePrior(tuple(p["cell"]), int(p["rotation"]), reliability)
     rows = 1 + max((p.cell[0] for p in located.values()), default=0)
     cols = 1 + max((p.cell[1] for p in located.values()), default=0)
-    prior = board_mod.Prior(frame.rows * frame.cols, located)
+    fits = _load_fits(puzzle, doc["pieces"])
+    if fits is not None:
+        rows, cols = (max(a, b) for a, b in zip((rows, cols), fits.llr.shape[1:3], strict=True))
+    prior = board_mod.Prior(frame.rows * frame.cols, located, fits)
     if (rows > frame.rows or cols > frame.cols) and rows <= frame.cols and cols <= frame.rows:
         prior = prior.rotated(frame.cols)
-    prior = board_mod.Prior(
-        prior.cells, {pid: p for pid, p in prior.located.items() if frame.contains(p.cell)}
-    )
-    return prior
+    return prior.shifted(0, 0, frame)
 
 
 def write_debug(
