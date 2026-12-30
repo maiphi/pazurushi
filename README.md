@@ -264,6 +264,9 @@ uv run pytest
 uv run ruff check && uv run ruff format --check
 ```
 
+pazurushi is designed and directed by Philipp Maierhöfer. The code was largely written with
+[Claude Code](https://claude.com/claude-code), Anthropic's AI coding agent, and tested on real puzzles.
+
 ## License
 
 Copyright (C) 2026 Philipp Maierhöfer
