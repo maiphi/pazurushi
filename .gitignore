@@ -12,5 +12,5 @@ __pycache__/
 # Local Claude settings
 .claude/settings.local.json
 
-# Private notes, never published
-/scratch/
+# Private notes (a symlink to a place outside the repository)
+/scratch
