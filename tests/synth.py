@@ -223,8 +223,9 @@ def puzzle_dir(root: Path, grain: int = 8) -> dict[tuple[int, int], float]:
     cv2.imwrite(str(root / "T1.png"), np.round(scan).astype(np.uint8))
     (root / "ground_truth").mkdir()
     cv2.imwrite(str(root / "ground_truth" / "assembled.png"), np.round(assembled).astype(np.uint8))
+    # The rendered pieces have no visible cut edges.
     (root / "puzzle.toml").write_text(
         f'name = "synthetic"\npiece_count = {ROWS * COLS}\ndpi = 100\nscans = ["T1.png"]\n'
-        f"rows = {ROWS}\ncols = {COLS}\n"
+        f"rows = {ROWS}\ncols = {COLS}\n[rim]\nremove = false\n"
     )
     return angles
