@@ -15,13 +15,18 @@ Pieces lie on a dark background. Per scan:
    The search is restricted to a narrow band around the binary outline so that motif features
    inside the piece and neighbouring pieces cannot affect it.
 
+4. The visible cut edges are removed (``rim``, ``remove_rims``). They are measured on all scans
+   together. The stored contour is then the cut contour, and the alpha channel of the crops covers
+   the motif only.
+
 Contours are stored in pixel coordinates of the piece's crop (x right, y down), closed implicitly
 (first point not repeated), oriented so that the shoelace area in these coordinates is positive.
 """
 
 import json
 import shutil
-from dataclasses import asdict, dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -30,6 +35,8 @@ from scipy import ndimage
 from skimage import measure
 from skimage.segmentation import watershed
 
+from pazurushi import rim as rim_mod
+from pazurushi import workers
 from pazurushi.puzzle import Puzzle, PuzzleError, Scan
 
 PIECES_FILE = "pieces.json"
@@ -81,6 +88,8 @@ class Piece:
     area_px: float
     perimeter_px: float
     contour: np.ndarray = field(repr=False)  # (N, 2) float64, crop coordinates (x, y)
+    # Outline of the motif if the cut edges were removed, crop coordinates. Not stored.
+    motif: np.ndarray | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -90,6 +99,63 @@ class ScanResult:
     threshold: float
     pieces: list[Piece]
     warnings: list[str]
+
+
+def segment_scans(
+    scans: tuple[Scan, ...], params: SegmentParams, remove_rim: bool = True
+) -> tuple[list[ScanResult], rim_mod.Rim | None]:
+    """Segment all scans and remove the visible cut edges, if they can be measured."""
+    rim_params = rim_mod.RimParams()
+    parts = workers.in_workers(_segment_job, list(scans), _job_state, (params, rim_params), 4)
+    results = [result for result, _ in parts]
+    if not remove_rim:
+        return results, None
+    width = max(w for _, (_, w) in parts)
+    rim = rim_mod.fit([e for _, (edges, _) in parts for e in edges], width, rim_params)
+    if rim is None:
+        return results, None
+    return workers.in_workers(_rim_job, results, _job_state, (rim, rim_params), 4), rim
+
+
+def _job_state(*args) -> tuple:
+    return args
+
+
+def _segment_job(state: tuple, scan: Scan) -> tuple[ScanResult, tuple[list[tuple], int]]:
+    params, rim_params = state
+    img = read_scan(scan)
+    result = segment_scan(img, scan.tray, params)
+    v = max_channel(img).astype(np.float32)
+    edges = [
+        edge
+        for piece in result.pieces
+        for edge in rim_mod.measure_edges(v, piece.contour + piece.bbox[:2], rim_params)
+    ]
+    return result, (edges, v.shape[1])
+
+
+def _rim_job(state: tuple, result: ScanResult) -> ScanResult:
+    return remove_rims(result, *state)
+
+
+def remove_rims(result: ScanResult, rim: rim_mod.Rim, rim_params: rim_mod.RimParams) -> ScanResult:
+    """Replace the outlines by the cut contours and add the outlines of the motif."""
+    pieces = []
+    for piece in result.pieces:
+        origin = np.array(piece.bbox[:2])
+        cut, motif = rim_mod.correct(piece.contour + origin, rim, rim_params)
+        centroid = _centroid(cut)
+        pieces.append(
+            replace(
+                piece,
+                contour=cut - origin,
+                motif=motif - origin,
+                centroid=(float(centroid[0]), float(centroid[1])),
+                area_px=_signed_area(cut),
+                perimeter_px=_perimeter(cut),
+            )
+        )
+    return replace(result, pieces=pieces)
 
 
 def max_channel(img: np.ndarray) -> np.ndarray:
@@ -370,7 +436,12 @@ def _perimeter(xy: np.ndarray) -> float:
 # --- persistence -----------------------------------------------------------------------------
 
 
-def save(puzzle: Puzzle, results: list[ScanResult], images: dict[str, np.ndarray]) -> None:
+def save(
+    puzzle: Puzzle,
+    results: list[ScanResult],
+    images: dict[str, np.ndarray],
+    rim: rim_mod.Rim | None = None,
+) -> None:
     """Write piece crops, contours and metadata to the puzzle's pieces directory.
 
     Files of an earlier run are removed first so that no stale pieces remain. Only crops listed in
@@ -397,31 +468,34 @@ def save(puzzle: Puzzle, results: list[ScanResult], images: dict[str, np.ndarray
     meta = []
     contours = {}
     for result in results:
-        img = images[result.tray]
         for piece in result.pieces:
-            _write_crop(out / f"{piece.id}.png", img, piece)
             contours[piece.id] = piece.contour
             entry = asdict(piece)
-            del entry["contour"]
+            del entry["contour"], entry["motif"]
             meta.append(entry)
+    with ThreadPoolExecutor() as pool:
+        jobs = [(images[result.tray], piece) for result in results for piece in result.pieces]
+        list(pool.map(lambda job: _write_crop(out / f"{job[1].id}.png", *job), jobs))
 
     np.savez_compressed(out / CONTOURS_FILE, **contours)
     doc = {
         "version": FORMAT_VERSION,
         "dpi": puzzle.dpi,
         "scans": {r.tray: {"background": r.background, "threshold": r.threshold} for r in results},
+        "rim": asdict(rim) if rim else None,
         "pieces": meta,
     }
     (out / PIECES_FILE).write_text(json.dumps(doc, indent=1))
 
 
 def _write_crop(path: Path, img: np.ndarray, piece: Piece) -> None:
-    """RGBA crop; alpha is the piece polygon rasterized with anti-aliasing."""
+    """RGBA crop; alpha is the motif polygon rasterized with anti-aliasing."""
     x, y, w, h = piece.bbox
     crop = img[y : y + h, x : x + w]
     alpha = np.zeros((h, w), np.uint8)
     shift = 4
-    pts = np.round(piece.contour * (1 << shift)).astype(np.int32)
+    outline = piece.contour if piece.motif is None else piece.motif
+    pts = np.round(outline * (1 << shift)).astype(np.int32)
     cv2.fillPoly(alpha, [pts], 255, lineType=cv2.LINE_AA, shift=shift)
     bgra = cv2.cvtColor(crop, cv2.COLOR_BGR2BGRA) if crop.ndim == 3 else cv2.merge([crop] * 4)
     bgra[:, :, 3] = alpha
@@ -448,15 +522,18 @@ def load(puzzle: Puzzle) -> list[Piece]:
 
 
 def write_debug(puzzle: Puzzle, result: ScanResult, img: np.ndarray) -> Path:
-    """Scan with contours and piece ids drawn on top, upscaled for readability."""
+    """Scan with contours (green), motif outlines (magenta) and piece ids, upscaled."""
     scale = max(1, round(2000 / max(img.shape[:2])))
     canvas = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     shift = 4
     for piece in result.pieces:
         x, y, _, _ = piece.bbox
-        pts = (piece.contour + (x, y) + 0.5) * scale - 0.5
-        pts = np.round(pts * (1 << shift)).astype(np.int32)
-        cv2.polylines(canvas, [pts], True, (0, 255, 0), 1, cv2.LINE_AA, shift)
+        for outline, color in ((piece.contour, (0, 255, 0)), (piece.motif, (255, 0, 255))):
+            if outline is None:
+                continue
+            pts = (outline + (x, y) + 0.5) * scale - 0.5
+            pts = np.round(pts * (1 << shift)).astype(np.int32)
+            cv2.polylines(canvas, [pts], True, color, 1, cv2.LINE_AA, shift)
         cx, cy = (np.array(piece.centroid) * scale).astype(int)
         for color, thickness in (((0, 0, 0), 5), ((255, 255, 255), 2)):
             cv2.putText(

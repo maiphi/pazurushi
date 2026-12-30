@@ -84,13 +84,9 @@ def cmd_segment(args: argparse.Namespace) -> int:
 
     pz = puzzle.load(args.puzzle_dir)
     params = segment.SegmentParams(threshold=args.threshold)
-    images = {}
-    results = []
-    for scan in pz.scans:
-        img = segment.read_scan(scan)
-        images[scan.tray] = img
-        results.append(segment.segment_scan(img, scan.tray, params))
-    segment.save(pz, results, images)
+    results, rim = segment.segment_scans(pz.scans, params, remove_rim=not args.keep_rim)
+    images = {scan.tray: segment.read_scan(scan) for scan in pz.scans}
+    segment.save(pz, results, images, rim)
 
     total = 0
     for result in results:
@@ -105,6 +101,17 @@ def cmd_segment(args: argparse.Namespace) -> int:
             segment.write_debug(pz, result, images[result.tray])
         for warning in result.warnings:
             print(f"warning   {warning}")
+    if rim is not None:
+        widest = rim.taper + rim.parallax * max(
+            rim.center, max(i.shape[1] for i in images.values()) - rim.center
+        )
+        print(
+            f"cut edge  {rim.taper:.1f} px, up to {widest:.1f} px at the sides of the scan "
+            f"(parallax {rim.parallax:.2%} from x = {rim.center:.0f}, "
+            f"median deviation {rim.residual:.2f} px, {rim.samples} edges)"
+        )
+    elif not args.keep_rim:
+        print("warning   too few bright edges to measure the cut edges, they were not removed")
     print(f"total     {total} of {pz.piece_count} pieces -> {pz.pieces_dir}")
     if total != pz.piece_count:
         print(f"warning   expected {pz.piece_count} pieces, found {total}")
@@ -802,6 +809,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--threshold",
         type=float,
         help="absolute foreground threshold (default: local background + 10)",
+    )
+    p.add_argument(
+        "--keep-rim", action="store_true", help="do not remove the visible cut edges of the pieces"
     )
     p.add_argument("--debug", action="store_true", help="write overlay images to pieces/debug/")
     p.set_defaults(func=cmd_segment)
