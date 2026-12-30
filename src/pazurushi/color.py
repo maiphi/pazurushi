@@ -53,7 +53,8 @@ class ColorParams:
     # A sample is valid at a depth only if its distance to the contour is at least this
     # fraction of the depth (strips cross the fringe in narrow parts such as tab necks).
     min_clearance: float = 0.8
-    # Correspondences farther apart than this after alignment are ignored (px).
+    # Correspondences are ignored if their distance after alignment exceeds the gap between the
+    # outlines by more than this (px).
     max_gap_px: float = 2.0
     # Regularization added to the gradient covariance (Lab units squared).
     cov_reg: float = 4.0
@@ -170,7 +171,7 @@ def correspondences(
     """Index pairs (tab sample, blank sample) along the seam."""
     moved = blank_to_tab_frame(blank.points, m)
     dist, j = cKDTree(moved).query(tab.points)
-    i = np.flatnonzero(dist <= params.max_gap_px)
+    i = np.flatnonzero(dist <= params.max_gap_px + abs(m.gap))
     return i, j[i]
 
 
