@@ -70,16 +70,17 @@ class MatchParams:
     # Stop ICP when the update is smaller than this (rotation in rad, translation in px).
     icp_tolerance: float = 2e-4
     icp_tolerance_px: float = 1e-2
-    # Candidates kept per side.
-    keep: int = 20
+    # Candidates kept per side. Long, because ragged cuts hide the true neighbour among many similar
+    # ones: of the seams of an 18000 piece puzzle, 20 list two thirds, 60 about 85 %.
+    keep: int = 60
     # Pre-selection by feature distance (0 = disabled; evaluate all compatible pairs).
     prefilter: int = 0
     # Correspondences within this distance of the target curve's ends are ignored by ICP (px).
     end_trim_px: float = 3.0
     # Coarse pass: every compatible pair is aligned with ``coarse_points`` points of the blank;
     # only pairs among the ``refine`` best of their tab or blank are aligned with all points
-    # (0: all pairs). On the 1000 piece map 60 loses none of the 20 best per side, 40 a few.
-    refine: int = 60
+    # (0: all pairs). Should exceed ``keep``, as the coarse order differs from the final one.
+    refine: int = 100
     coarse_points: int = 40
     coarse_iterations: int = 8
     # First pass over all pairs: only pairs among the ``preselect`` best of their tab or blank get
