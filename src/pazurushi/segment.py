@@ -35,9 +35,9 @@ from scipy import ndimage
 from skimage import measure
 from skimage.segmentation import watershed
 
+from pazurushi import print_edge, workers
 from pazurushi import rim as rim_mod
-from pazurushi import workers
-from pazurushi.puzzle import Puzzle, PuzzleError, Scan
+from pazurushi.puzzle import Puzzle, PuzzleError, RimSettings, Scan
 
 PIECES_FILE = "pieces.json"
 CONTOURS_FILE = "contours.npz"
@@ -108,7 +108,56 @@ def segment_scans(
     results, rim = measure_rim(puzzle, params)
     if rim is None:
         return results, None
+    if puzzle.rim.edge == "print":
+        return find_print_edges(puzzle, results, rim), rim
     return workers.in_workers(_rim_job, results, _job_state, (rim,), 4), rim
+
+
+def find_print_edges(
+    puzzle: Puzzle, results: list[ScanResult], rim: rim_mod.Rim
+) -> list[ScanResult]:
+    """Replace the outlines by the edges of the printed surface."""
+    params = print_edge.PrintEdgeParams()
+    scans = {scan.tray: scan for scan in puzzle.scans}
+    jobs = [(scans[result.tray], result) for result in results]
+    counted = workers.in_workers(_count_job, jobs, _job_state, (rim, puzzle.dpi, params), 2)
+    colours = print_edge.ColourModel(sum(counts for counts, _ in counted))
+    jobs = [(scan, r, edges) for (scan, r), (_, edges) in zip(jobs, counted, strict=True)]
+
+    # The usual depth from every tenth piece, then all pieces.
+    state = (rim, puzzle.dpi, params, colours, 0.0)
+    sample = [(scan, replace(r, pieces=r.pieces[::10]), edges[::10]) for scan, r, edges in jobs]
+    found = workers.in_workers(_print_edge_job, sample, _job_state, state, 2)
+    depths = np.concatenate([depth for _, depth in found])
+    state = (*state[:-1], float(np.median(depths)) if len(depths) else 0.0)
+    return [r for r, _ in workers.in_workers(_print_edge_job, jobs, _job_state, state, 2)]
+
+
+def _count_job(state: tuple, job: tuple[Scan, ScanResult]) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Colours around the pieces of a scan, and where the rim model expects their print to end."""
+    rim, dpi, params = state
+    scan, result = job
+    img = read_scan(scan)
+    outlines = [piece.contour + piece.bbox[:2] for piece in result.pieces]
+    edges = [rim_mod.correct(outline, replace(rim, margin=0.0))[1] for outline in outlines]
+    counts = np.zeros((3, np.prod(print_edge.BINS)))
+    for outline, edge in zip(outlines, edges, strict=True):
+        counts += print_edge.count_colours(img, outline, edge, dpi, params)
+    return counts, edges
+
+
+def _print_edge_job(
+    state: tuple, job: tuple[Scan, ScanResult, list[np.ndarray]]
+) -> tuple[ScanResult, np.ndarray]:
+    rim, dpi, params, colours, usual_depth = state
+    scan, result, edges = job
+    img = read_scan(scan)
+    pieces, depths = [], [np.zeros(0)]
+    for piece, edge in zip(result.pieces, edges, strict=True):
+        contour, depth = print_edge.find(img, edge, colours, dpi, params, usual_depth)
+        pieces.append(_with_contour(piece, contour, print_edge.inset(contour, rim.margin)))
+        depths.append(depth)
+    return replace(result, pieces=pieces), np.concatenate(depths)
 
 
 def measure_rim(
@@ -160,19 +209,22 @@ def remove_rims(result: ScanResult, rim: rim_mod.Rim) -> ScanResult:
     pieces = []
     for piece in result.pieces:
         origin = np.array(piece.bbox[:2])
-        cut, motif = rim_mod.correct(piece.contour + origin, rim)
-        centroid = _centroid(cut)
-        pieces.append(
-            replace(
-                piece,
-                contour=cut - origin,
-                motif=motif - origin,
-                centroid=(float(centroid[0]), float(centroid[1])),
-                area_px=_signed_area(cut),
-                perimeter_px=_perimeter(cut),
-            )
-        )
+        pieces.append(_with_contour(piece, *rim_mod.correct(piece.contour + origin, rim)))
     return replace(result, pieces=pieces)
+
+
+def _with_contour(piece: Piece, contour: np.ndarray, motif: np.ndarray) -> Piece:
+    """The piece with another contour and motif outline, both in scan coordinates."""
+    origin = np.array(piece.bbox[:2])
+    centroid = _centroid(contour)
+    return replace(
+        piece,
+        contour=contour - origin,
+        motif=motif - origin,
+        centroid=(float(centroid[0]), float(centroid[1])),
+        area_px=_signed_area(contour),
+        perimeter_px=_perimeter(contour),
+    )
 
 
 def max_channel(img: np.ndarray) -> np.ndarray:
@@ -519,7 +571,8 @@ def outdated(puzzle: Puzzle) -> str | None:
     doc = json.loads(path.read_text())
     if "rim_settings" not in doc:
         return "the pieces were cut out before cut edges were removed"
-    if doc["rim_settings"] != _settings_doc(puzzle):
+    # Settings added since then had no effect.
+    if {**asdict(RimSettings()), **doc["rim_settings"]} != _settings_doc(puzzle):
         return "[rim] in puzzle.toml has changed since the pieces were cut out"
     return None
 

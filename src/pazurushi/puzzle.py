@@ -44,6 +44,9 @@ class RimSettings:
     shift_mm: tuple[float, float] | None = None
     parallax: tuple[float, float] | None = None
     margin_mm: float | None = None
+    # Contours for matching: "cut" (outline minus the regular rim) or "print" (edge of the printed
+    # surface, found by colour; for frayed cuts, see ``print_edge``).
+    edge: str = "cut"
 
 
 @dataclass(frozen=True)
@@ -176,6 +179,8 @@ def _rim_settings(table: dict, toml_path: Path) -> RimSettings:
             )
         if key == "remove":
             valid = isinstance(value, bool)
+        elif key == "edge":
+            valid = value in ("cut", "print")
         elif key in ("shift_mm", "parallax"):
             valid = isinstance(value, list) and len(value) == 2 and all(map(is_number, value))
             value = tuple(map(float, value)) if valid else value

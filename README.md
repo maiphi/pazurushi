@@ -156,6 +156,11 @@ comparing shapes, magenta the edge of the picture.
 
 - **Grey is left at the edge of the pieces:** increase `margin_mm`.
 - **Too much of the picture is missing:** decrease `margin_mm`. Negative values are allowed.
+- **Grey flakes or fibres are left in some places only:** the cut is frayed. Set `edge = "print"`: the
+  edge of the picture is then found by its colour instead of removing a strip of regular width. This
+  needs a picture that differs in colour from the bare cardboard. With grey or dark pictures the
+  shapes become less accurate, so compare the results of `match` if you know the solution. The preview
+  does not show this edge; look at the pieces in `pieces/` after `segment`.
 
 Put only the values you want to change into `puzzle.toml`. The others are measured to go with them.
 Look at the preview again, then run `segment` and all later steps.
@@ -167,6 +172,7 @@ margin_mm = 0.15
 
 | Key | Meaning |
 |---|---|
+| `edge` | `"cut"` (default) or `"print"`, see above. |
 | `margin_mm` | How much of the picture is cut off in addition, because the edge is blurred. Default: 1 px. |
 | `taper_mm` | How far the bottom of the cardboard sticks out all around. |
 | `shift_mm` | `[x, y]`: apparent shift of the bottom in the middle of the scan. |
