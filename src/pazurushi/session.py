@@ -1,4 +1,4 @@
-"""Phase 8: a building session, without any GUI.
+"""A building session, without any GUI.
 
 The solver's full solution is shown as a proposal, and the user builds it region by region. Every
 decision is a hard constraint for the solver:

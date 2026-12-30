@@ -1,4 +1,4 @@
-"""Phase 5: colour compatibility of side pairs.
+"""Colour compatibility of side pairs.
 
 For every non-flat side, colour strips are sampled along the contour at several depths inside
 the piece (CIE Lab, bilinear). The cut edge leaves a light/grey fringe that does not belong to
@@ -6,7 +6,7 @@ the motif (about 0.6 mm, wider on thicker cardboard and on edges facing across t
 direction), so the shallowest strip lies just beyond it. Depths are physical (mm) and converted
 with the puzzle's dpi.
 
-Two sides are compared in the pose found by geometric matching (phase 4): the blank's samples
+Two sides are compared in the pose found by geometric matching (``geometry``): the blank's samples
 are mapped into the tab's side frame with the ICP transform, and every tab sample is paired with
 the nearest blank sample. Correspondences therefore follow the real seam, not sample indices.
 

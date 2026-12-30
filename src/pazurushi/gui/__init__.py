@@ -1,4 +1,4 @@
-"""Phase 8: desktop interface for a building session (PySide6, optional dependency ``gui``).
+"""Desktop interface for a building session (PySide6, optional dependency ``gui``).
 
 Only presentation and input; everything that decides something is in ``pazurushi.session``.
 """

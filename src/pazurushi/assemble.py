@@ -1,11 +1,11 @@
-"""Phase 7: assemble a solution without a grid.
+"""Assemble a solution without a grid.
 
 The solver only decides which pieces are neighbours. Here every piece gets a rigid pose (in the
 coordinates of its crop: rotation and translation into a common plane) such that all seams of
 the solution fit as well as possible, however wavy or slanted the cut lines are.
 
 Each seam contributes the relative pose of its two pieces from the point-to-line ICP of
-phase 4: the blank's side frame is mapped into the tab's by ``(x, y) -> (-x, -y)`` and then by
+``geometry``: the blank's side frame is mapped into the tab's by ``(x, y) -> (-x, -y)`` and then by
 the ICP rotation and translation (``geometry.match_pair``). Chained with the two side frames
 (``sides.to_side_frame``, centred on the chord) this is a rigid transform from the blank piece's
 crop into the tab piece's crop.
@@ -67,7 +67,7 @@ class Assembly:
 
 
 def side_frame(ps: PieceSides, index: int) -> np.ndarray:
-    """Homogeneous transform from crop coordinates into the side frame used by phase 4."""
+    """Homogeneous transform from crop coordinates into the side frame used by ``geometry``."""
     side = ps.sides[index]
     a, b = ps.corners[index], ps.corners[(index + 1) % 4]
     u = (b - a) / np.linalg.norm(b - a)

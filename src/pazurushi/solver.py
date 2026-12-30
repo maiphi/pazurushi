@@ -1,4 +1,4 @@
-"""Phase 7: solver.
+"""Solver.
 
 Start with a corner piece in its cell (the top left one, unless the puzzle is a segment with
 open edges), then repeatedly fill the frontier cell whose best hypothesis is most certain. A

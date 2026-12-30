@@ -1,4 +1,4 @@
-"""Phase 3: ground truth from a scan of the assembled puzzle.
+"""Ground truth from a scan of the assembled puzzle.
 
 Puzzles larger than the scanner are scanned in overlapping tiles, which are stitched into one
 mosaic first (see mosaic.py); everything below works on that mosaic. Images scanned at another

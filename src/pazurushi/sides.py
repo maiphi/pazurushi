@@ -1,4 +1,4 @@
-"""Phase 2: split piece contours into four sides and classify them.
+"""Split piece contours into four sides and classify them.
 
 1. Resample the contour at uniform arc length and smooth it lightly.
 2. Corner candidates: points where two straight arms meet at a convex angle of about 90 degrees.
@@ -11,7 +11,7 @@
 5. Classify each side by its maximum deviation from the chord between its corners: flat, tab
    (outwards) or blank (inwards).
 
-Contours from phase 1 have positive shoelace area in image coordinates (x right, y down), i.e.
+Contours from ``segment`` have positive shoelace area in image coordinates (x right, y down), i.e.
 they run clockwise on screen. Sides are therefore numbered clockwise; side 0 is chosen as the one
 whose chord is closest to horizontal left-to-right, so that after rotating by ``angle_deg`` the
 sides are top, right, bottom, left.

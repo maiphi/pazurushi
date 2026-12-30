@@ -848,7 +848,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--debug", action="store_true", help="write work/debug/reference_scans.jpg")
     p.set_defaults(func=cmd_reference)
 
-    p = sub.add_parser("segment", help="find pieces in the scans (phase 1)")
+    p = sub.add_parser("segment", help="find pieces in the scans")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
         "--threshold",
@@ -862,12 +862,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("puzzle_dir", type=Path)
     p.set_defaults(func=cmd_rim)
 
-    p = sub.add_parser("sides", help="find corners and classify piece sides (phase 2)")
+    p = sub.add_parser("sides", help="find corners and classify piece sides")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument("--debug", action="store_true", help="write pieces/debug/sides.png")
     p.set_defaults(func=cmd_sides, uses_pieces=True)
 
-    p = sub.add_parser("groundtruth", help="locate pieces in the assembled puzzle (phase 3)")
+    p = sub.add_parser("groundtruth", help="locate pieces in the assembled puzzle")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
         "--image",
@@ -895,7 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_match, uses_pieces=True)
 
-    p = sub.add_parser("score", help="colour features and calibrated pair scores (phase 5)")
+    p = sub.add_parser("score", help="colour features and calibrated pair scores")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
         "--model", type=Path, help="calibration model (default: self-calibrate on this puzzle)"
@@ -923,12 +923,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_score, uses_pieces=True)
 
-    p = sub.add_parser("locate", help="locate pieces in the reference image (phase 6)")
+    p = sub.add_parser("locate", help="locate pieces in the reference image")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument("--debug", action="store_true", help="write work/debug/reference.png")
     p.set_defaults(func=cmd_locate, uses_pieces=True)
 
-    p = sub.add_parser("solve", help="assemble the puzzle from the pair scores (phase 7)")
+    p = sub.add_parser("solve", help="assemble the puzzle from the pair scores")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
         "--threshold", type=float, default=0.99, help="confidence of a 'confident' placement"
@@ -954,7 +954,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--debug", action="store_true", help="write work/debug/solution.png")
     p.set_defaults(func=cmd_solve, uses_pieces=True)
 
-    p = sub.add_parser("gui", help="build the puzzle with the solution as a guide (phase 8)")
+    p = sub.add_parser("gui", help="build the puzzle with the solution as a guide")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
         "--no-reference",

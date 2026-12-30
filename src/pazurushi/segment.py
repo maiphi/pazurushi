@@ -1,4 +1,4 @@
-"""Phase 1: segment scans into individual pieces.
+"""Segment scans into individual pieces.
 
 Pieces lie on a dark background. Per scan:
 

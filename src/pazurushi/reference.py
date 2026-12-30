@@ -1,4 +1,4 @@
-"""Phase 6: locate pieces in the reference image (box lid or poster).
+"""Locate pieces in the reference image (box lid or poster).
 
 The reference shows the motif at an unknown scale and usually with a different crop than the
 puzzle, so pieces are located by SIFT features first: every piece's features are matched against
@@ -859,7 +859,7 @@ def _load_fits(puzzle: Puzzle, pieces: dict) -> board_mod.CellFits | None:
 
 @dataclass(frozen=True)
 class PriorParams:
-    """Reliability (probability that cell and rotation are right) per kind of fit. Phase 6 had
+    """Reliability (probability that cell and rotation are right) per kind of fit. There was
     no wrong SIFT fit on 3x24_1 and 150 (174 pieces), so the values are cautious guesses;
     the 1000 piece map had none either (709 pieces). Correlation fits bring their own probability
     (``Placement.reliability``)."""

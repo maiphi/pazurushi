@@ -1,4 +1,4 @@
-"""Phase 7: the puzzle board, a fixed grid of cells holding placed pieces.
+"""The puzzle board, a fixed grid of cells holding placed pieces.
 
 Directions are numbered clockwise: 0 = top, 1 = right, 2 = bottom, 3 = left. A placement is a
 piece and its rotation, the direction its side 0 faces (as ``rotation`` in reference.json).
@@ -9,14 +9,14 @@ The grid size is fixed (rows x cols). Each of its four outer edges is either the
 (sides facing out must be flat) or open: a segment of a larger puzzle that is assembled from
 several segments, whose sides facing out have neighbours in another segment.
 
-Seams between occupied neighbours are scored with the calibrated pair LLR of phase 5. Pairs that
-are not among the stored candidates get a floor value below every stored candidate of the two
+Seams between occupied neighbours are scored with the calibrated pair LLR (``calibrate``). Pairs
+that are not among the stored candidates get a floor value below every stored candidate of the two
 sides. Placements that violate the side kinds (a flat side inside the puzzle, tab against tab,
 a non-flat side on the border) get ``BoardParams.violation_llr``, by default -inf. Puzzles with
 wavy cuts (instead of tabs and blanks) or interior sides that look flat will need a finite value
 and further side kinds; all such rules are in ``seam_llr`` and ``edge_llr``.
 
-An optional ``Prior`` from the reference image (phase 6) adds an LLR per placement: high for a
+An optional ``Prior`` from the reference image (``reference``) adds an LLR per placement: high for a
 located piece at its located cell and rotation, low for it anywhere else. Pieces the reference
 could not locate (e.g. on a gold foil border) more likely belong to cells no located piece
 claims.

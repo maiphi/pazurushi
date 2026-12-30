@@ -1,4 +1,4 @@
-"""Phase 5: calibrated pair scores.
+"""Calibrated pair scores.
 
 Raw scores of different origin (geometry residuals in px, colour distances in Lab units) are
 turned into log-likelihood ratios
@@ -57,7 +57,7 @@ def parse_features(text: str) -> tuple[str, ...]:
 class PairScore:
     tab: str
     blank: str
-    geo: float  # geometry score of phase 4 in mm (lower is better)
+    geo: float  # score of the geometric match in mm (lower is better)
     diff: float  # colour difference across the seam (Delta E)
     mgc: float  # Mahalanobis gradient compatibility (lower is better)
     overlap: int  # number of colour correspondences
@@ -65,7 +65,7 @@ class PairScore:
 
     @property
     def score(self) -> float:
-        """Cost for ranking helpers shared with phase 4 (lower is better)."""
+        """Cost for ranking helpers shared with ``geometry`` (lower is better)."""
         return -self.llr
 
     def values(self, features: tuple[str, ...]) -> list[float]:

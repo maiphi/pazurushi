@@ -1,4 +1,4 @@
-"""Phase 4: geometric side matching.
+"""Geometric side matching.
 
 Every non-flat side becomes a curve in its side frame (x along the chord, centred on the chord's
 midpoint; y outwards). Two sides can only be neighbours if one is a tab and the other a blank.

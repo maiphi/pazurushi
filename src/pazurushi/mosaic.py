@@ -22,7 +22,7 @@ says otherwise. That is too stiff where cardboard curls up at its edges, and the
 rejected as outliers. ``refine_rounds`` times, the offset between overlapping tiles is therefore
 measured block by block, and a smooth displacement grid per tile is fitted to all blocks.
 
-The mosaic has the orientation of tile 0; positions in it are what phase 3 reports.
+The mosaic has the orientation of tile 0; positions in it are what ``groundtruth`` reports.
 """
 
 import math

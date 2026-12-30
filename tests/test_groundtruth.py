@@ -40,7 +40,7 @@ def test_ground_truth_end_to_end(tmp_path: Path) -> None:
 
     seams = groundtruth.seam_residuals(pieces, all_sides, solution)
     # The contour lies slightly outside on synthetic edges; variants without this bias match
-    # real pieces worse (see docs/plan.md, phase 1).
+    # real pieces worse.
     assert max(seams.values()) < 0.55
 
     groundtruth.save(pz, solution, [pz.ground_truth_dir / "assembled.png"], [np.eye(2, 3)])
