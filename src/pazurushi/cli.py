@@ -328,15 +328,19 @@ def cmd_reference(args: argparse.Namespace) -> int:
 def cmd_match(args: argparse.Namespace) -> int:
     import time
 
-    from pazurushi import geometry, groundtruth, segment, sides
+    from pazurushi import geometry, groundtruth, segment, sides, twins
 
     pz = puzzle.load(args.puzzle_dir)
     pieces = segment.load(pz)
     all_sides = sides.load(pz)
     params = geometry.MatchParams(prefilter=args.prefilter)
+    found = twins.find(pieces, all_sides)
+    twins.save(pz, found)
+    if found.of:
+        print(f"twins     {len(found.of)} of {len(pieces)} pieces are cut by a repeated pattern")
     start = time.perf_counter()
     curves = geometry.side_curves(pieces, all_sides, params)
-    matches = geometry.match_all(curves, params)
+    matches = geometry.match_all(curves, params, found.classes())
     elapsed = time.perf_counter() - start
     geometry.save(pz, matches, params.keep)
     tabs = sum(c.kind == sides.TAB for c in curves)

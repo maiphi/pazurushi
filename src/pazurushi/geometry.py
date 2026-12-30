@@ -19,6 +19,9 @@ score combines:
   can slide a wrong blank along the chord until the curves fit fairly well; the corners then no
   longer coincide. The corners themselves are only known to a few px, hence the small weight.
 
+If the die pattern repeats (twins.py), every seam was cut and scanned several times. The residuals
+are then averaged over all pairs of corresponding sides, which get the same score.
+
 Additional filters:
 
 * Topology: a side next to a flat side lies on the puzzle border; its neighbour must also lie on
@@ -39,6 +42,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 
 import numpy as np
+from scipy.sparse import csr_array
 from scipy.spatial import cKDTree
 
 from pazurushi import sides as sides_mod
@@ -492,9 +496,52 @@ def _compatible_blanks(tabs: list[SideCurve], blanks: list[SideCurve]) -> list[n
     return [np.setdiff1d(by_border[-t.border], pieces.get(t.piece, [])) for t in tabs]
 
 
-def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
+def _class_labels(curves: list[SideCurve], classes: dict[str, str]) -> np.ndarray:
+    return np.unique([classes.get(c.key, c.key) for c in curves], return_inverse=True)[1]
+
+
+def _average_over_classes(scores: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+    """Finite scores replaced by the mean over the finite ones with the same two labels."""
+    known = np.isfinite(scores)
+    by_row, by_col = (
+        csr_array((np.ones(len(v), np.float32), (v, np.arange(len(v))))) for v in (rows, cols)
+    )
+
+    def summed(values: np.ndarray) -> np.ndarray:
+        return (by_col @ (by_row @ values).T).T
+
+    mean = summed(np.where(known, scores, 0)) / np.maximum(summed(known.astype(np.float32)), 1)
+    return np.where(known, mean[rows][:, cols], np.inf).astype(np.float32)
+
+
+def _rate_by_classes(matches: list[Match], classes: dict[str, str], params: MatchParams) -> None:
+    """Final scores: residuals averaged over corresponding pairs, and the measured typical gap."""
+    matches.sort(key=lambda m: m.score)
+    if not matches:
+        return
+    keys = [(classes.get(m.tab, m.tab), classes.get(m.blank, m.blank)) for m in matches]
+    number: dict[tuple[str, str], int] = {}
+    label = np.array([number.setdefault(k, len(number)) for k in keys])
+    count = np.bincount(label)
+
+    def mean(values: list[float]) -> np.ndarray:
+        return (np.bincount(label, values) / count)[label]
+
+    rms = np.sqrt(mean([m.rms**2 for m in matches]))
+    corner = mean([m.corner_rms for m in matches])
+    scores = rate(rms, mean([m.gap for m in matches]), corner, typical_gap(matches), params)
+    for m, score in zip(matches, scores, strict=True):
+        m.score = float(score)
+    matches.sort(key=lambda m: m.score)
+
+
+def match_all(
+    curves: list[SideCurve], params: MatchParams, classes: dict[str, str] | None = None
+) -> list[Match]:
     """Compatible tab/blank pairs, best first: those preselected by the coarse passes, or by the
-    features (``params.prefilter``), or all of them (``params.refine`` = 0)."""
+    features (``params.prefilter``), or all of them (``params.refine`` = 0). ``classes``: a common
+    name for the corresponding sides of twins, by side key (Twins.classes)."""
+    classes = classes or {}
     tabs = [c for c in curves if c.kind == sides_mod.TAB]
     blanks = [c for c in curves if c.kind == sides_mod.BLANK]
     if not tabs or not blanks:
@@ -505,6 +552,7 @@ def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
         raise ValueError(
             f"preselect ({params.preselect}) must not be less than refine ({params.refine})"
         )
+    tab_labels, blank_labels = _class_labels(tabs, classes), _class_labels(blanks, classes)
     candidates = _compatible_blanks(tabs, blanks)
     if params.prefilter > 0:
         tree = cKDTree(np.array([b.features for b in blanks]))
@@ -535,6 +583,8 @@ def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
             scores = np.full((len(tabs), len(blanks)), np.inf, np.float32)
             for (t, c, _, _), row in zip(jobs, run(_coarse_row, jobs), strict=True):
                 scores[t, c] = row
+            if classes:
+                scores = _average_over_classes(scores, tab_labels, blank_labels)
             return [np.flatnonzero(row) for row in _best_pairs(scores, keep)]
 
         # Spread over all tabs: pieces of a tray may have the same defects.
@@ -551,12 +601,7 @@ def match_all(curves: list[SideCurve], params: MatchParams) -> list[Match]:
             for part in run(_match_tab, [(t, c, gap) for t, c in enumerate(candidates)])
             for m in part
         ]
-    matches.sort(key=lambda m: m.score)
-    if matches:
-        gap = typical_gap(matches)
-        for m in matches:
-            m.score = float(rate(m.rms, m.gap, m.corner_rms, gap, params))
-        matches.sort(key=lambda m: m.score)
+    _rate_by_classes(matches, classes, params)
     return matches
 
 
