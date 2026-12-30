@@ -38,6 +38,7 @@ The rest of this page is the user guide:
 - [Graphical interface](#graphical-interface)
 - [Files](#files)
 - [Development](#development)
+- [License](#license)
 
 ## Quick start
 
@@ -262,3 +263,25 @@ Your scans are never changed or deleted. They may be anywhere in the puzzle dire
 uv run pytest
 uv run ruff check && uv run ruff format --check
 ```
+
+## License
+
+Copyright (C) 2026 Philipp Maierhöfer
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU
+General Public License as published by the Free Software Foundation, either version 3 of the License,
+or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+[GNU General Public License](LICENSE) for more details.
+
+The libraries it uses are not part of this repository; `uv sync` downloads them from PyPI. They have their
+own licenses:
+
+| Library | License |
+|---|---|
+| [NumPy](https://numpy.org), [SciPy](https://scipy.org), [scikit-image](https://scikit-image.org) | BSD-3-Clause |
+| [Pillow](https://python-pillow.github.io) | MIT-CMU |
+| [OpenCV](https://opencv.org) | Apache-2.0 |
+| [PySide6](https://doc.qt.io/qtforpython-6/) (only for the graphical interface) | LGPL-3.0, GPL-2.0 or GPL-3.0 |
