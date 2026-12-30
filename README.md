@@ -3,7 +3,8 @@
 **pazurushi** (パズル師, "puzzle master"), with a hint of ズルし (*zuru shi*, "cheating").
 
 Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
-See [docs/plan.md](docs/plan.md).
+**How to use it: [docs/usage.md](docs/usage.md)** (commands, settings, graphical interface).
+Design and measurements are in [docs/plan.md](docs/plan.md) (German).
 
 ## Setup
 
@@ -25,4 +26,4 @@ After `segment`, `sides`, `match`, `score` and `solve` (and `locate` with a refe
 uv run pazurushi gui data/<puzzle>
 ```
 
-Decisions are kept in `data/<puzzle>/session.jsonl`.
+See [Graphical interface](docs/usage.md#graphical-interface).
