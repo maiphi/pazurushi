@@ -94,6 +94,8 @@ class MainWindow(QMainWindow):
         self._running: Future | None = None
         self._resolver = workspace.start_resolver()
         self._resolved.connect(self._take_result)
+        # Whether the user picked the previewed piece from the alternatives.
+        self._chosen = False
         self._first_result = True
         self._changed()
         self.board.setFocus()
@@ -265,12 +267,14 @@ class MainWindow(QMainWindow):
             for placement, confidence in hyps:
                 self._add_candidate(cell, placement, confidence, placement == proposed)
             choices = [p for p, _ in hyps]
-            kept = keep_preview and previous is not None and previous[0] == cell
+            # Without a proposal the best alternative is shown until the solver has a new one.
+            kept = keep_preview and self._chosen and previous is not None and previous[0] == cell
             current = previous[1] if kept else proposed
             if choices:
                 row = choices.index(current) if current in choices else 0
                 self.candidates.setCurrentRow(row)
                 self.board.preview = (cell, choices[row])
+            self._chosen = bool(kept and current in choices)
         self.candidates.blockSignals(False)
 
     def _add_candidate(
@@ -291,6 +295,7 @@ class MainWindow(QMainWindow):
         cell = self._only_cell()
         if item is not None and cell is not None:
             self.board.preview = (cell, item.data(Qt.ItemDataRole.UserRole))
+            self._chosen = True
             self._show()
 
     def _wanted(self) -> dict[Cell, Placement]:

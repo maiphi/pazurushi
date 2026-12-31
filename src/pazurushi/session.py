@@ -42,6 +42,9 @@ from pazurushi.solver import Hypothesis, Step
 
 SESSION_FILE = "session.jsonl"
 
+# Proposals kept for undo; for further steps back the solver starts from its solution.
+KEPT_PROPOSALS = 20
+
 # Largest move of a piece in its scan, relative to the distance from its middle to a corner.
 SAME_PLACE = 0.25
 FORMAT_VERSION = 1
@@ -451,6 +454,11 @@ class Session:
                 f"{log.path}: the confirmed pieces contradict each other, probably because the "
                 f"pieces are numbered differently now: {e}"
             ) from None
+        self._solution = list(steps)
+        # Results of the resolver with the decisions they are for, each with more than the one
+        # before.
+        self._proposals: list[tuple[list[Event], list[Step]]] = []
+        self._requested: list[Event] = []
         self.steps: dict[Cell, Step] = {s.cell: s for s in steps}
         self.layout = assemble.layout(self.base, [], all_sides)
         self._llr = board.table.values
@@ -655,14 +663,20 @@ class Session:
         next decision."""
         self._outdated = False
         self._confirmed_at_request = len(self.confirmed)
-        # Kept in the order in which the pieces were placed.
-        return Request(
-            list(self.steps.values()), dict(self.confirmed), frozenset(self.decisions.rejected)
-        )
+        events = effective(self.log.events)
+        # Not from the current proposal, which may still contain the consequences of a decision
+        # that was undone, but from the last one whose decisions all count. The solver's solution
+        # alone would do as well, but with every decision there is more to repair.
+        while self._proposals and self._proposals[-1][0] != events[: len(self._proposals[-1][0])]:
+            self._proposals.pop()
+        steps = self._proposals[-1][1] if self._proposals else self._solution
+        self._requested = events
+        return Request(steps, dict(self.confirmed), frozenset(self.decisions.rejected))
 
     def accept(self, update: Update) -> bool:
         """Take over a result. Decisions made in the meantime win: a result that contradicts them
         is dropped, and the session stays outdated."""
+        self._proposals = [*self._proposals, (self._requested, update.steps)][-KEPT_PROPOSALS:]
         self._use_llr(update.llr)
         cells = {s.cell: s.placement for s in update.steps}
         if any(cells.get(c) != p for c, p in self.confirmed.items()) or any(

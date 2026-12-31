@@ -114,6 +114,7 @@ def test_reject_and_undo_return_to_the_proposal(open_window) -> None:
     window = open_window()
     window.session.confirm([(0, 0)])
     click(window, (0, 1))
+    before = window.session.placements()
     proposed = window.session.placement((0, 1))
     assert window.board.preview == ((0, 1), proposed)
     window.reject_action.trigger()
@@ -122,6 +123,7 @@ def test_reject_and_undo_return_to_the_proposal(open_window) -> None:
     settle(window)
     window.undo_action.trigger()
     settle(window)
+    assert window.session.placements() == before
     # Confirming now must take the proposal, not the alternative shown after the rejection.
     assert window.board.preview == ((0, 1), window.session.placement((0, 1)))
     shown = window.board.preview[1]

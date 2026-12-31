@@ -187,6 +187,20 @@ def test_resolver_repairs_the_proposal(tmp_path) -> None:
     assert set(s.layout.centres) == set(truth)
 
 
+def test_undo_brings_the_whole_proposal_back(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.accept(resolve(s, setup))
+    before = s.placements()
+    for cell in ((2, 2), (0, 0), (3, 4)):
+        s.reject(cell)
+        s.accept(resolve(s, setup))
+        assert s.placements() != before
+        s.undo()
+        s.accept(resolve(s, setup))
+        assert s.placements() == before
+
+
 def test_results_that_contradict_newer_decisions_are_dropped(tmp_path) -> None:
     setup = Setup(tmp_path)
     s = setup.open()
