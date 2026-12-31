@@ -21,6 +21,7 @@ from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from pazurushi.gui.board_view import confidence_color  # noqa: E402
 from pazurushi.gui.main_window import MainWindow, turn_text  # noqa: E402
 from pazurushi.gui.tray_view import load_scan  # noqa: E402
 
@@ -153,6 +154,65 @@ def test_result_of_the_solver_keeps_the_previewed_alternative(open_window) -> No
     assert window.board.preview == preview
     window.confirm_action.trigger()
     assert window.session.confirmed[cell] == preview[1]
+
+
+def test_colours_are_those_of_the_readme() -> None:
+    green, yellow, red = "#00c800", "#dcdc00", "#ff3c3c"
+    found = [confidence_color(c).name() for c in (1.0, 0.991, 0.989, 0.901, 0.899, 0.0)]
+    assert found == [green, green, yellow, yellow, red, red]
+    assert confidence_color(float("nan")).name() == "#c8c8c8"
+
+
+def test_keys_do_what_the_readme_says(open_window, monkeypatch) -> None:
+    window = open_window()
+    window.activateWindow()
+    assert QTest.qWaitForWindowActive(window)
+    board, session_ = window.board, window.session
+
+    def press(key, modifier=Qt.KeyboardModifier.NoModifier) -> None:
+        board.setFocus()
+        QTest.keyClick(board, key, modifier)
+
+    board.select({(0, 0)})
+    for key, cell in (
+        (Qt.Key.Key_Right, (0, 1)),
+        (Qt.Key.Key_Down, (1, 1)),
+        (Qt.Key.Key_Left, (1, 0)),
+        (Qt.Key.Key_Up, (0, 0)),
+        (Qt.Key.Key_Up, (0, 0)),  # the edge of the puzzle
+    ):
+        press(key)
+        assert board.selection == {cell}
+    press(Qt.Key.Key_P)
+    assert not board.show_proposals
+    press(Qt.Key.Key_P)
+    assert board.show_proposals
+
+    press(Qt.Key.Key_Return)
+    assert session_.confirmed.keys() == {(0, 0)}
+    assert board.selection != {(0, 0)}  # went on
+    board.select({(0, 0)})
+    press(Qt.Key.Key_Delete)
+    assert not session_.confirmed and not session_.decisions.rejected
+    press(Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert session_.confirmed.keys() == {(0, 0)}
+    before = session_.confirmed[0, 0]
+    turned = (before.rotation + 1) % 4
+    monkeypatch.setattr(session_, "rotations", lambda *_: [before.rotation, turned])
+    monkeypatch.setattr(session_, "_check", lambda *_: None)
+    board.select({(0, 0)})
+    press(Qt.Key.Key_R)
+    assert session_.confirmed[0, 0].rotation == turned
+    board.select({(1, 1)})
+    shown = board.preview
+    press(Qt.Key.Key_X)
+    assert shown in session_.decisions.rejected
+    press(Qt.Key.Key_N)
+    assert len(board.selection) == 1
+    board.scale(3, 3)
+    zoomed = board.transform().m11()
+    press(Qt.Key.Key_F)
+    assert board.transform().m11() < zoomed
 
 
 def test_large_and_turned_scans_are_shown_as_segment_reads_them(tmp_path) -> None:

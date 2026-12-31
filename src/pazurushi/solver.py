@@ -1727,6 +1727,13 @@ def _confidence_color(conf: float) -> tuple[int, int, int]:
     return (0, 0, 255)
 
 
+def seam_color(residual_mm: float) -> tuple[int, int, int]:
+    """BGR colour for how well two outlines fit."""
+    if residual_mm < 0.2:
+        return (0, 200, 0)
+    return (0, 220, 220) if residual_mm < 0.5 else (0, 0, 255)
+
+
 def render(
     puzzle: Puzzle,
     result: Result,
@@ -1796,7 +1803,7 @@ def render(
             cv2.putText(img, str(n), (cx - 8, cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, th)
     for seam in assembly.seams:
         res_mm = puzzle.px_to_mm(assembly.residuals[(seam.tab, seam.blank)])
-        color = (0, 200, 0) if res_mm < 0.2 else (0, 220, 220) if res_mm < 0.5 else (0, 0, 255)
+        color = seam_color(res_mm)
         pid = seam.blank.rsplit("/", 1)[0]
         mid = to_plane(pid, seam.ends).mean(axis=0) + offset
         cv2.circle(img, tuple(mid.round().astype(int)), 4, color, -1, cv2.LINE_AA)

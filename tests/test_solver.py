@@ -684,3 +684,9 @@ def test_free_piece_takes_the_cell_of_one_that_moves_to_the_gap() -> None:
     # A piece the user has confirmed stays.
     locked = solver.Constraints(locked=frozenset({a}))
     assert a not in solver.best_relocation(board, locked)
+
+
+def test_seam_colours_are_those_of_the_readme() -> None:
+    green, yellow, red = (0, 200, 0), (0, 220, 220), (0, 0, 255)
+    found = [solver.seam_color(mm) for mm in (0.0, 0.19, 0.21, 0.49, 0.51, 3.0)]
+    assert found == [green, green, yellow, yellow, red, red]

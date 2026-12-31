@@ -65,6 +65,16 @@ def test_border_corrects_a_reference_that_is_off_by_many_rows(shift) -> None:
     assert not wrong_cells(built, truth)
 
 
+def test_positions_near_the_reference_are_tried_without_a_border(monkeypatch) -> None:
+    frame, kinds, scores, truth = scored_puzzle(14, 18, seed=2)
+    # As in a section of a larger puzzle, whose straight sides fix nothing.
+    monkeypatch.setattr(islands.Islands, "_position_by_border", lambda *_: None)
+    prior = truth_prior(frame, truth).shifted(2, -2, frame)
+    built = islands.build(bd.Board(frame, kinds, bd.PairTable(scores), prior=prior), scores)
+    assert built.shift == (-2, 2)
+    assert not wrong_cells(built, truth)
+
+
 def test_without_reference_the_straight_sides_fix_the_position() -> None:
     frame, kinds, scores, truth = scored_puzzle(12, 16, seed=3)
     built = islands.build(bd.Board(frame, kinds, bd.PairTable(scores)), scores)
