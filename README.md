@@ -103,7 +103,7 @@ them out of `scans`. Paths are relative to the puzzle directory.
 | `border` | Optional. Sides with a straight edge, for a section of a larger puzzle, such as `["top", "right"]`. Needs `rows` and `cols`. |
 | `width_mm`, `height_mm` | Optional. Finished size, only shown by `info`. |
 | `[rim]` | Optional. See [Cut edges](#cut-edges). |
-| `[matching]` | Optional. See below. |
+| `[matching]`, `[solve]` | Optional. See below. |
 
 `match` and `score` adapt to the puzzle on their own. The parts can be switched off or tuned:
 
@@ -112,6 +112,16 @@ them out of `scans`. Paths are relative to the puzzle directory.
 | `twins` | `false`: do not look for pieces cut by a repeated die pattern. |
 | `learn` | `false`: do not learn from certain seams how the outlines differ. |
 | `loops` | Rounds in which closed loops of four pieces confirm their seams. Default: 8, `0` is off. |
+
+`solve` first builds islands, groups of pieces that certainly belong together, joins them and lays them
+on the grid. Straight sides have to end up on the border, so it also notices if the reference image is
+cut off and its rows or columns are counted wrong. The remaining pieces are filled in around them:
+
+| Key in `[solve]` | Meaning |
+|---|---|
+| `islands` | `false`: start from the reference image or from a corner instead. |
+| `min_share` | Share of the pieces the islands must bring to their place. With less, `solve` starts over from the reference image or a corner. Default: 0.5. |
+| `twins` | `false`: do not compare pieces of the same shape directly at the end. |
 
 ## Commands
 
@@ -128,7 +138,7 @@ All of them are called as `uv run pazurushi <command> data/<puzzle>`. `--help` l
 | `match` | Finds the best partners for every side by shape. Pieces cut by the same part of a repeated die pattern share their results. | `--show SIDE` |
 | `score` | Adds colours, learns from the certain seams and turns everything into probabilities. | `--features geo` for shape only, `--show SIDE` |
 | `locate` | Finds the pieces in the reference image. Pieces without clear features are compared with every cell, and `solve` uses that to check whether a piece that fits by shape also fits the picture there. | `--debug` |
-| `solve` | Assembles the puzzle. | `--no-reference`, `--threshold`, `--debug` |
+| `solve` | Assembles the puzzle. | `--no-reference`, `--no-islands`, `--threshold`, `--debug` |
 | `gui` | Opens the graphical interface. | `--no-reference` if `solve` was run with it |
 | `groundtruth` | For tests: finds the pieces in scans of the finished puzzle, so that the other commands can report how often they are right. A solution of `solve` that you have checked by eye serves as well, if the puzzle is too large to be scanned in one piece. | `--image`, `--image-dpi`, `--solution FILE`, `--debug` |
 

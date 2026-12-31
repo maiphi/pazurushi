@@ -62,6 +62,19 @@ class MatchingSettings:
 
 
 @dataclass(frozen=True)
+class SolveSettings:
+    """Table ``[solve]``."""
+
+    # Start from groups of pieces that certainly belong together (``islands``).
+    islands: bool = True
+    # Share of the pieces the islands must bring to their place; otherwise the solver starts over
+    # from the reference or a corner.
+    min_share: float = 0.5
+    # Compare twins directly at the end (``twin_choice``).
+    twins: bool = True
+
+
+@dataclass(frozen=True)
 class Puzzle:
     root: Path
     name: str
@@ -78,6 +91,7 @@ class Puzzle:
     border: frozenset[int] = frozenset(range(4))
     rim: RimSettings = RimSettings()
     matching: MatchingSettings = MatchingSettings()
+    solve: SolveSettings = SolveSettings()
 
     @property
     def pieces_dir(self) -> Path:
@@ -178,6 +192,9 @@ def load(root: Path) -> Puzzle:
         rim=_rim_settings(get("rim", dict, required=False) or {}, toml_path),
         matching=_settings(
             get("matching", dict, required=False) or {}, "matching", MatchingSettings, toml_path
+        ),
+        solve=_settings(
+            get("solve", dict, required=False) or {}, "solve", SolveSettings, toml_path
         ),
     )
 
@@ -295,6 +312,10 @@ scans = [{scan_list}]
 # twins = true  # average pieces cut by a repeated die pattern
 # learn = true  # learn from certain seams how the outlines differ
 # loops = 8     # rounds in which closed loops of four pieces confirm their seams, 0: off
+# [solve]
+# islands = true   # start from groups of pieces that certainly belong together
+# min_share = 0.5  # share of the pieces these must place, otherwise start over from a corner
+# twins = true     # compare pieces of the same shape directly at the end
 """
     toml_path.write_text(text)
     return toml_path

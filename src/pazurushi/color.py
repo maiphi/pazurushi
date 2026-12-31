@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from scipy.ndimage import uniform_filter1d
 from scipy.spatial import cKDTree
 
 from pazurushi import sides as sides_mod
@@ -58,6 +59,11 @@ class ColorParams:
     max_gap_px: float = 2.0
     # Regularization added to the gradient covariance (Lab units squared).
     cov_reg: float = 4.0
+    # ``step_cost``: length over which the colours are averaged (mm), the step that counts as 1 (Lab
+    # units; scans of adjoining pieces differ by about this much), and the most a place counts.
+    step_window_mm: float = 1.0
+    step_scale: float = 7.75
+    step_limit: float = 4.0
 
 
 @dataclass
@@ -209,6 +215,24 @@ def compare(
         + np.mean(_mahalanobis_sq(-cross, g_blank, params.cov_reg))
     )
     return {"diff": diff, "mgc": mgc, "overlap": int(ok.sum())}
+
+
+def step_cost(
+    tab: SideStrip, blank: SideStrip, m: Match, window: int, params: ColorParams
+) -> float | None:
+    """How much the colours jump along the seam: squared steps, averaged over ``window`` samples
+    each so that noise cancels out and lines that end at the seam remain. About 1 per window of the
+    seam is normal. Unlike the features of ``compare`` this stresses small places with a large step,
+    such as a bit of motif on one tab of a plain piece."""
+    i, j = correspondences(tab, blank, m, params)
+    d = tab.lab[0, i] - blank.lab[0, j]
+    d = d[~np.isnan(d).any(axis=1)]
+    if len(d) < 2 * window:
+        return None
+    # Lightness varies more between scans than the colour itself.
+    d = uniform_filter1d(d, window, axis=0) * np.array([0.6, 1.0, 1.0])
+    steps = np.minimum((d**2).sum(axis=1) / params.step_scale**2, params.step_limit)
+    return float(steps.mean() * len(d) / window)
 
 
 # Matches per job of ``compare_all``, and the number from which worker processes pay off.

@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from pazurushi import puzzle
@@ -752,6 +753,24 @@ def cmd_locate(args: argparse.Namespace) -> int:
     return 0
 
 
+def settle_twins(pz, all_sides, result, params):
+    """The solution with twins exchanged where that is clearly better."""
+    from pazurushi import margin, segment, solver, twin_choice, twins
+
+    if not (pz.work_dir / twins.TWINS_FILE).exists():
+        return result
+    found = twins.load(pz)
+    if not found.of:
+        return result
+    blank = margin.find(pz, all_sides, margin.BLANK_SHARE)
+    possible = twin_choice.possible(result.board, found, blank)
+    seams = twin_choice.seams_needed(result.board, possible)
+    costs = twin_choice.step_costs(pz, segment.load(pz), all_sides, seams)
+    new = twin_choice.choose(result.board, possible, costs.get)
+    print(f"twins     {len(possible)} pairs compared, {len(new)} pieces exchanged")
+    return solver.exchanged(result, new, params)
+
+
 def cmd_solve(args: argparse.Namespace) -> int:
     import time
 
@@ -762,6 +781,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
         board,
         calibrate,
         groundtruth,
+        islands,
         margin,
         reference,
         segment,
@@ -806,7 +826,20 @@ def cmd_solve(args: argparse.Namespace) -> int:
     params = solver.SolverParams(lookahead=args.method == "lookahead")
     start = time.perf_counter()
     plain = frozenset() if prior is None else margin.find(pz, all_sides)
-    if plain:
+    built = islands.build(b, scores) if pz.solve.islands and not args.no_islands else None
+    if built is not None:
+        print(
+            f"islands   {len(built.cores)} from closed loops ({sum(built.cores)} pieces), "
+            f"{len(built.joined)} after joining, largest {max(built.joined, default=0)}; "
+            f"{len(built.placements)}/{len(all_sides)} pieces on the grid "
+            f"({time.perf_counter() - start:.1f} s)"
+        )
+        if built.shift != (0, 0):
+            print(f"shift     {built.shift} (rows, columns) from the reference, by the border")
+    if built is not None and len(built.placements) >= pz.solve.min_share * len(all_sides):
+        result = solver.solve_from(b, built.placements, built.shift, params)
+        result = replace(result, margin=plain)
+    elif plain:
         model = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE)
 
         def report(core, ranked) -> None:
@@ -827,6 +860,8 @@ def cmd_solve(args: argparse.Namespace) -> int:
             )
     else:
         result = solver.solve(b, params)
+    if pz.solve.twins:
+        result = settle_twins(pz, all_sides, result, params)
     elapsed = time.perf_counter() - start
     solver.save(pz, result, labels)
     conf = np.array([s.confidence for s in result.steps if not np.isnan(s.confidence)])
@@ -1060,6 +1095,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-reference",
         action="store_true",
         help="ignore work/reference.json (the placement prior from the reference image)",
+    )
+    p.add_argument(
+        "--no-islands", action="store_true", help="start from the reference or a corner instead"
     )
     p.add_argument("--debug", action="store_true", help="write work/debug/solution.png")
     p.set_defaults(func=cmd_solve, uses_pieces=True)

@@ -639,3 +639,40 @@ def test_core_stays_inside_the_borders() -> None:
     steps = [solver.Step((r, c), bd.Placement("x", 0), 0, 1, []) for r, c in ((2, 1), (8, 8))]
     # Row 1 is the first without flat sides; the last column is open.
     assert solver.possible_shifts(frame, steps) == [(-1, 0), (-1, 1), (0, 0), (0, 1)]
+
+
+def test_solve_from_fills_around_given_pieces_and_corrects_them() -> None:
+    from test_board import truth_prior
+
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=2)
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    board.prior = truth_prior(frame, truth).shifted(1, 0, bd.Frame(6, 6))
+    given = {c: p for c, p in truth.items() if c[1] < 3}
+    result = solver.solve_from(board, given, (-1, 0))
+    assert result.board.cells == truth
+    assert result.shift == (-1, 0)
+    assert {s.cell for s in result.steps} == set(truth)
+    assert not board.cells
+
+
+def test_free_piece_takes_the_cell_of_one_that_moves_to_the_gap() -> None:
+    frame, kinds, scores, truth = logical_puzzle(5, 6, seed=2)
+    pairs = [
+        (a, b)
+        for a in truth
+        for b in truth
+        if a < b
+        and abs(a[0] - b[0]) + abs(a[1] - b[1]) > 1
+        and all(
+            kinds[truth[a].piece][truth[a].side(d)] == kinds[truth[b].piece][truth[b].side(d)]
+            for d in range(4)
+        )
+    ]
+    a, b = pairs[0]
+    # The piece of b lies at a, b is empty and the piece of a is left over.
+    cells = {c: p for c, p in truth.items() if c not in (a, b)} | {a: truth[b]}
+    board = truth_board(frame, kinds, scores, cells)
+    assert solver.best_relocation(board) == {b: truth[b], a: truth[a]}
+    # A piece the user has confirmed stays.
+    locked = solver.Constraints(locked=frozenset({a}))
+    assert a not in solver.best_relocation(board, locked)

@@ -80,3 +80,30 @@ def test_gradient_continuing_across_the_seam_is_compatible() -> None:
     assert good["diff"] > 5
     assert good["mgc"] < 3
     assert bad["mgc"] > 5 * good["mgc"]
+
+
+def test_step_cost_stresses_a_small_place_with_a_large_step() -> None:
+    from pazurushi.geometry import Match
+
+    x = np.linspace(-50, 50, 101)
+    points = np.column_stack([x, np.zeros_like(x)])
+    plain = np.full((2, 101, 3), 50.0)
+    trace = plain.copy()
+    trace[:, 60:80] += 30.0
+    rng = np.random.default_rng(0)
+    noisy = plain + rng.normal(0, 3.0, plain.shape)
+    m = Match("a/0", "b/0", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, (0.0, 0.0))
+
+    def cost(other):
+        return color.step_cost(
+            strip(plain, "a", points),
+            strip(other, "b", points[::-1] * -1),
+            m,
+            10,
+            color.ColorParams(),
+        )
+
+    # The blank runs the other way: turned by half around, its samples lie on those of the tab.
+    assert cost(plain) == 0.0
+    assert cost(noisy) < 1.0
+    assert cost(trace) > 4.0

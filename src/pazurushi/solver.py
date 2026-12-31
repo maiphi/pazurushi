@@ -639,6 +639,16 @@ def doubtful_cells(board: Board, below: float, gaps: bool = True) -> set[Cell]:
     return out
 
 
+def disputed_cells(board: Board) -> set[Cell]:
+    """Where a piece lies that the reference locates in another occupied cell, and that cell."""
+    out = set()
+    for pid, p in board.prior.located.items() if board.prior is not None else ():
+        cell = board.where.get(pid)
+        if cell is not None and cell != p.cell and p.cell in board.cells:
+            out |= {cell, p.cell}
+    return out
+
+
 def grown(board: Board, cells: set[Cell], reach: int) -> set[Cell]:
     """Occupied cells at most ``reach`` rows and columns away from ``cells``."""
     around = range(-reach, reach + 1)
@@ -907,8 +917,8 @@ def _apply_exchange(
     result: Result, new: dict[Cell, Placement], params: SolverParams, constraints: Constraints
 ) -> Result:
     board = result.board.empty_copy()
-    for cell, placement in result.board.cells.items():
-        board.place(cell, new.get(cell, placement))
+    for cell, placement in (result.board.cells | new).items():
+        board.place(cell, placement)
     search = Search(board, params, constraints.excluded)
     steps = [s for s in result.steps if s.cell not in new]
     for cell, placement in new.items():
@@ -920,7 +930,8 @@ def _apply_exchange(
         llr = board.placement_llr(cell, placement)
         steps.append(Step(cell, placement, llr, chosen.confidence if chosen else 0.0, others))
         search.place(cell, placement)
-    return Result(board, steps, result.method, result.unfilled)
+    unfilled = [c for c in result.unfilled if c not in board.cells]
+    return replace(result, board=board, steps=steps, unfilled=unfilled)
 
 
 def improve(
@@ -968,17 +979,78 @@ def improve(
 
     def exchange() -> Result | None:
         doubtful = doubtful_cells(result.board, params.improve_below[0], gaps)
+        doubtful |= disputed_cells(result.board)
         new = best_exchanges(result.board, doubtful, constraints)
+        return _apply_exchange(result, new, params, constraints) if new else None
+
+    def relocate() -> Result | None:
+        new = best_relocation(result.board, constraints) if gaps else {}
         return _apply_exchange(result, new, params, constraints) if new else None
 
     if not params.improve_below:
         return result
-    steps = [lambda: refill(0), exchange]
+    steps = [lambda: refill(0), exchange, relocate]
     steps += [lambda reach=reach: refill(reach) for reach in params.improve_reach]
     while (new := next((n for step in steps if (n := step()) is not None), None)) is not None:
         result = new
         tried.clear()
     return result
+
+
+# Pieces tried for an empty cell in ``best_relocation``, and the most empty cells it is used for.
+RELOCATION_TRIES = 200
+RELOCATION_MAX_GAPS = 50
+
+
+def best_relocation(
+    board: Board, constraints: Constraints = NO_CONSTRAINTS
+) -> dict[Cell, Placement]:
+    """Fill an empty cell although no free piece was found for it: with a free piece that is not
+    among the stored candidates of the neighbours, or with a placed piece whose cell a free one
+    takes. The placements with the best total LLR, or nothing."""
+    empty = [c for c in board.frame.cells() if c not in board.cells]
+    free = board.free_pieces()
+    if not free or not 0 < len(empty) <= RELOCATION_MAX_GAPS:
+        return {}
+
+    def options(cell: Cell, pieces: Iterable[str]) -> list[tuple[float, Placement]]:
+        out = []
+        for pid in pieces:
+            for r in range(4):
+                p = Placement(pid, r)
+                if (cell, p) in constraints.excluded:
+                    continue
+                llr = board.placement_llr(cell, p)
+                if llr > -math.inf:
+                    out.append((llr, p))
+        return out
+
+    best, chosen = -math.inf, {}
+    for cell in empty:
+        flats = board.frame.flat_sides(cell)
+        same = [p for p in free if board.classes[p] == flats]
+        if not same:
+            continue
+        for llr, p in options(cell, same):
+            if llr > best:
+                best, chosen = llr, {cell: p}
+        placed = [
+            pid
+            for pid, c in board.where.items()
+            if board.classes[pid] == flats and c not in constraints.locked
+        ]
+        tried = sorted(options(cell, placed), key=lambda o: -o[0])[:RELOCATION_TRIES]
+        for llr, p in tried:
+            source = board.where[p.piece]
+            if abs(source[0] - cell[0]) + abs(source[1] - cell[1]) <= 1:
+                continue
+            old = board.remove(source)
+            gain = llr - board.placement_llr(source, old)
+            for new_llr, new in options(source, same):
+                if gain + new_llr > best:
+                    best, chosen = gain + new_llr, {cell: p, source: new}
+            board.place(source, old)
+    return chosen
 
 
 def _better(a: Board, b: Board) -> bool:
@@ -1001,7 +1073,7 @@ def _refilled(
     kept = [s for s in result.steps if s.cell not in cells]
     steps = kept + fill(Search(board, params, constraints.excluded), params)
     unfilled = [c for c in board.frame.cells() if c not in board.cells]
-    return Result(board, steps, result.method, unfilled)
+    return replace(result, board=board, steps=steps, unfilled=unfilled)
 
 
 def resolve(
@@ -1101,6 +1173,28 @@ def solve(board: Board, params: SolverParams | None = None) -> Result:
 def _process_pool(workers: int) -> ProcessPoolExecutor:
     # Not forked: OpenCV's threads may be running already.
     return ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"))
+
+
+def solve_from(
+    board: Board,
+    placements: dict[Cell, Placement],
+    shift: tuple[int, int] = (0, 0),
+    params: SolverParams | None = None,
+) -> Result:
+    """Solve the rest around pieces that are already in place (``islands.build``), which may still
+    be moved if that is better. ``shift``: how far the grid of the reference is off."""
+    params = params or SolverParams()
+    base = board.empty_copy()
+    if base.prior is not None and shift != (0, 0):
+        base.prior = base.prior.shifted(*shift, board.frame)
+    start = Result(base, [], f"islands, {method_name(params)}", shift=shift)
+    start = _apply_exchange(start, placements, replace(params, lookahead=False), NO_CONSTRAINTS)
+    return improve(_refilled(start, set(), params), params)
+
+
+def exchanged(result: Result, new: dict[Cell, Placement], params: SolverParams) -> Result:
+    """The result with other pieces on some cells, e.g. from ``twin_choice.choose``."""
+    return _apply_exchange(result, new, params, NO_CONSTRAINTS) if new else result
 
 
 # --- motif first, margin second --------------------------------------------------------------
