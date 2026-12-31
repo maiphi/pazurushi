@@ -1,7 +1,8 @@
+import numpy as np
 from test_board import logical_puzzle
 
 from pazurushi import board as bd
-from pazurushi import twin_choice
+from pazurushi import geometry, twin_choice
 from pazurushi.twins import Twins
 
 
@@ -124,3 +125,33 @@ def test_run_along_the_border_is_exchanged_as_a_whole() -> None:
         board.place((0, c), bd.Placement(f"0-{(c + 6) % 12 if c % 6 in (2, 3, 4) else c}", 0))
     new = twin_choice.choose(board, twin_choice.possible(board, Twins(twins)), cost)
     assert len(new) == 6 and solved(board, new)
+
+
+def test_supposed_twins_at_an_unusual_distance_are_found() -> None:
+    def pair(offset, n):
+        return twin_choice.Exchange(
+            (0, n), (offset[0], n + offset[1]), bd.Placement("a", 0), bd.Placement("b", 0)
+        )
+
+    usual = [pair((0, 38), n) for n in range(9)]
+    odd = pair((8, 0), 3)
+    assert twin_choice.unusual([*usual, odd]) == [odd]
+    assert twin_choice.unusual(usual) == []
+
+
+def test_shape_costs_tell_a_slightly_smaller_tab_from_the_right_one(monkeypatch) -> None:
+    def curve(piece, kind, height):
+        x = np.arange(-50.0, 50.5, 1.0)
+        points = np.column_stack([x, height * np.exp(-((x / 12) ** 2))])
+        if kind == "blank":
+            points = -points[::-1]
+        return geometry.SideCurve(piece, 0, kind, 100.0, 0, points, np.zeros(1))
+
+    curves = [curve("hole", "blank", 30.0), curve("right", "tab", 30.0), curve("small", "tab", 24)]
+    # Cuts are never perfect.
+    curves[1].points[:, 1] += 0.2 * np.sin(np.arange(101))
+    monkeypatch.setattr(geometry, "side_curves", lambda *_: curves)
+    right, small = ("right/0", "hole/0"), ("small/0", "hole/0")
+    costs = twin_choice.shape_costs([], [], [right, small], [right])
+    assert abs(costs[right] - 0.5) < 1e-6
+    assert costs[small] > costs[right] + twin_choice.CLEAR

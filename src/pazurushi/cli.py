@@ -217,7 +217,7 @@ def adopt_solution(pz: puzzle.Puzzle, path: Path) -> int:
         for pid, others in same.items()
         if pid in blank and (kept := {q: turn for q, turn in others.items() if q in blank})
     }
-    same = without_border_twins(pz, pieces, all_sides, b, same)
+    same = without_clear_twins(pz, pieces, all_sides, b, same)
     solution = groundtruth.from_layout(b, layout, all_sides, same)
     out = groundtruth.save(pz, solution, [], [])
     residuals = sorted(pz.px_to_mm(r) for r in layout.residuals.values())
@@ -233,21 +233,24 @@ def adopt_solution(pz: puzzle.Puzzle, path: Path) -> int:
     return 0
 
 
-def without_border_twins(pz, pieces, all_sides, b, same):
-    """Interchangeable pieces (``Solution.interchangeable``) without the pairs that the straight
-    border tells apart: if one of them is right, the border has a step with the other."""
+def without_clear_twins(pz, pieces, all_sides, b, same):
+    """Interchangeable pieces (``Solution.interchangeable``) without the pairs that can be told
+    apart after all: by the straight border, which has a step with the wrong one, or by their
+    outlines, if they only look like twins."""
     from pazurushi import twin_choice, twins
 
-    at_border = {p: q for p, q in same.items() if b.classes[p]}
-    possible = twin_choice.possible(b, twins.Twins(at_border))
-    straight = straightness(pz, pieces, all_sides, b, twin_choice.seams_needed(b, possible))
+    exchanges = twin_choice.possible(b, twins.Twins(same))
+    at_border = [e for e in exchanges if b.classes[e.on_first.piece]]
+    straight = straightness(pz, pieces, all_sides, b, twin_choice.seams_needed(b, at_border))
+    unusual, shape = shapes_of_unusual(pieces, all_sides, b, exchanges)
     out = {p: dict(q) for p, q in same.items()}
-    for e in possible:
-        new = {e.first: e.on_first, e.second: e.on_second}
-        if twin_choice.gain(b, b.cells, new, lambda s: -straight.get(s, 0.0)) < -twin_choice.CLEAR:
-            p, q = e.on_first.piece, e.on_second.piece
-            out[p].pop(q, None)
-            out[q].pop(p, None)
+    for group, cost in ((at_border, lambda s: -straight.get(s, 0.0)), (unusual, shape.get)):
+        for e in group:
+            new = {e.first: e.on_first, e.second: e.on_second}
+            if twin_choice.gain(b, b.cells, new, cost) < -twin_choice.CLEAR:
+                p, q = e.on_first.piece, e.on_second.piece
+                out[p].pop(q, None)
+                out[q].pop(p, None)
     return {p: q for p, q in out.items() if q}
 
 
@@ -809,6 +812,18 @@ def straightness(pz, pieces, all_sides, b, seams):
     return border.evidence(pieces, all_sides, seams, b.pairs())
 
 
+def shapes_of_unusual(pieces, all_sides, b, exchanges):
+    """The supposed twins at an unusual distance, and the costs of their seams by shape."""
+    from pazurushi import twin_choice
+
+    unusual = twin_choice.unusual(exchanges)
+    seams = twin_choice.seams_needed(b, unusual)
+    pairs = b.pairs()
+    # A sample of the board is enough for the usual residual.
+    usual = pairs[:: max(1, len(pairs) // 500)]
+    return unusual, twin_choice.shape_costs(pieces, all_sides, seams, usual)
+
+
 def settle_twins(pz, all_sides, result, params):
     """The solution with twins exchanged where that is clearly better."""
     from pazurushi import margin, segment, solver, twin_choice, twins
@@ -818,14 +833,24 @@ def settle_twins(pz, all_sides, result, params):
     found = twins.load(pz)
     if not found.of:
         return result
+    pieces = segment.load(pz)
+    # Pieces of nearly the same shape that are no twins: here the outlines have the last word.
+    pairs = twin_choice.possible(result.board, found)
+    unusual, shape = shapes_of_unusual(pieces, all_sides, result.board, pairs)
+    by_shape = twin_choice.choose(result.board, unusual, shape.get)
+    result = solver.exchanged(result, by_shape, params)
+    no_twins = {frozenset((e.on_first.piece, e.on_second.piece)) for e in unusual}
     # Without any motif only the straight border can tell them apart.
     blank = margin.find(pz, all_sides, margin.BLANK_SHARE)
     blank -= {pid for pid, flats in result.board.classes.items() if flats}
-    possible = twin_choice.possible(result.board, found, blank)
+    possible = [
+        e
+        for e in twin_choice.possible(result.board, found, blank)
+        if frozenset((e.on_first.piece, e.on_second.piece)) not in no_twins
+    ]
     count = len(possible)
     possible += twin_choice.alike(result.board, possible)
     seams = twin_choice.seams_needed(result.board, possible)
-    pieces = segment.load(pz)
     costs = twin_choice.step_costs(pz, pieces, all_sides, seams)
     straight = straightness(pz, pieces, all_sides, result.board, seams)
 
@@ -835,7 +860,10 @@ def settle_twins(pz, all_sides, result, params):
         return None if known is None and not line else (known or 0.0) - line
 
     new = twin_choice.choose(result.board, possible, cost)
-    print(f"twins     {count} pairs compared, {len(new)} pieces exchanged")
+    print(
+        f"twins     {count} pairs compared, {len(new)} pieces exchanged; {len(unusual)} pairs of "
+        f"similar shape, {len(by_shape)} pieces exchanged"
+    )
     return solver.exchanged(result, new, params)
 
 

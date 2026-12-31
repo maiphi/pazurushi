@@ -41,8 +41,9 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   it is solved from the reference image or a corner, with lookahead.
 - **Telling pieces of the same shape apart:** at the end they are compared directly, by the reference image,
   the colour step across their seams and the straightness of the border. Whole regions can change places with
-  their copies (greedy additive edge contraction). Without any picture on them, pieces inside the puzzle cannot
-  be told apart, and either way fits.
+  their copies (greedy additive edge contraction). Pieces that only look like copies of each other give
+  themselves away by lying at an unusual distance, and are compared by their exact outlines. Without any
+  picture on them, true copies inside the puzzle cannot be told apart, and either way fits.
 - **Missing pieces are allowed:** their cells stay empty instead of being filled with wrong pieces.
 - **Special cases:** plain margins without any picture, and sections of a puzzle that is built in parts.
 - **Building together:** you confirm or reject proposals in a graphical interface, and the solver takes
@@ -172,6 +173,18 @@ All of them are called as `uv run pazurushi <command> data/<puzzle>`. `--help` l
 
 `--debug` writes pictures for checking a step. A side is written as piece and number (0 to 3),
 for example `1-04/0`.
+
+`solve --debug` draws the assembled puzzle in `work/debug/solution.png`:
+
+| Mark | Meaning |
+|---|---|
+| Outline | How sure the placement is: green from 99 %, yellow from 90 %, red below, grey without a value. |
+| Dot on a seam | How well the two outlines fit: green below 0.2 mm, yellow below 0.5 mm, red above. |
+| Number | Order in which the pieces were placed, starting at 0. |
+| Red cross | The piece lies differently in the ground truth. Only drawn if there is one; pieces that it lists as interchangeable are not marked. |
+
+A red outline without a cross means unsure, not wrong. A gap or an overlap at a tab is worth a look
+even if everything there is green.
 
 Messages worth acting on:
 

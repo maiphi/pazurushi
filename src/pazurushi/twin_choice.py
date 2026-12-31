@@ -8,6 +8,10 @@ reference and by how much the colours jump along the seams (``color.step_cost``)
 
 Twins at the border are told apart by its straightness (``border``).
 
+Pieces of nearly the same shape are taken for twins now and then. On the board they stand out, as
+they do not lie as far apart as the others (``unusual``), and their own outlines, not the averaged
+ones, tell which one fits (``shape_costs``).
+
 Neighbours often are twins of neighbours, and exchanged together they still fit each other. Such
 groups are exchanged as a whole as well: pairs of neighbours, runs of any length along the border,
 and whole regions, which happen without a reference.
@@ -18,6 +22,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+import numpy as np
 from scipy.spatial import cKDTree
 
 from pazurushi import color, geometry, workers
@@ -46,6 +51,12 @@ class ChoiceParams:
     margin: float = 2.0
     # An exchange of pieces not known as twins costs this much.
     assumed: float = 4.0
+
+
+# Offsets shared by fewer of the exchanges than this are not those of the repeated pattern.
+FREQUENT = 0.2
+# Worst fit of a seam that counts, in multiples of the usual residual: beyond, it is just wrong.
+WORST_FIT = 7.0
 
 
 @dataclass(frozen=True)
@@ -81,7 +92,13 @@ def possible(board: Board, twins: Twins, skip: frozenset[str] = frozenset()) -> 
     return sorted(out, key=lambda e: (e.first, e.second))
 
 
-def alike(board: Board, exchanges: list[Exchange], share: float = 0.2) -> list[Exchange]:
+def unusual(exchanges: list[Exchange], share: float = FREQUENT) -> list[Exchange]:
+    """Exchanges of supposed twins that do not lie as far apart as twins usually do."""
+    offsets = Counter(e.offset for e in exchanges)
+    return [e for e in exchanges if offsets[e.offset] < share * len(exchanges)]
+
+
+def alike(board: Board, exchanges: list[Exchange], share: float = FREQUENT) -> list[Exchange]:
     """Further exchanges between cells that lie as far apart as many twins do, if the pieces have
     tabs and blanks on the same sides. Some twins are not recognized, as one of them is damaged;
     left where they are, they would keep the region around them from being exchanged."""
@@ -307,6 +324,25 @@ def step_costs(
         _costs, chunks, _state, (curves, strips, window, params), PARALLEL_MIN_JOBS
     )
     return dict(zip(seams, (c for part in parts for c in part), strict=True))
+
+
+def shape_costs(
+    pieces: list[Piece], all_sides: list[PieceSides], seams: list[Seam], usual: list[Seam]
+) -> dict[Seam, float]:
+    """How badly the outlines of the seams fit, in nats: half the squared residual, relative to the
+    median of the ``usual`` seams."""
+    used = {key.split("/")[0] for seam in [*seams, *usual] for key in seam}
+    some = [ps for ps in all_sides if ps.id in used]
+    curves = {c.key: c for c in geometry.side_curves(pieces, some, MatchParams())}
+
+    def residual(seam: Seam) -> float:
+        tab, blank = (curves[key] for key in seam)
+        return geometry.match_pair(tab, blank, cKDTree(tab.points), MatchParams()).rms
+
+    if not seams or not usual:
+        return {}
+    typical = max(float(np.median([residual(s) for s in usual])), 1e-6)
+    return {s: min(residual(s) / typical, WORST_FIT) ** 2 / 2 for s in seams}
 
 
 def _state(*args) -> tuple:
