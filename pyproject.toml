@@ -6,6 +6,20 @@ readme = "README.md"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.13"
+authors = [{ name = "Philipp Maierhoefer" }]
+keywords = ["jigsaw", "puzzle", "solver", "computer-vision", "image-processing", "scanner"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Games/Entertainment :: Puzzle Games",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
 dependencies = [
     "numpy>=2.5.5",
     "opencv-python-headless>=5.1.0.95",
@@ -13,6 +27,10 @@ dependencies = [
     "scikit-image>=0.26.0",
     "scipy>=1.18.1",
 ]
+
+[project.urls]
+Repository = "https://github.com/maiphi/pazurushi"
+Issues = "https://github.com/maiphi/pazurushi/issues"
 
 [project.scripts]
 pazurushi = "pazurushi.cli:main"

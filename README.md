@@ -55,6 +55,7 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
 The rest of this page is the user guide:
 
 - [Limitations](#limitations)
+- [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [Scanning](#scanning)
 - [puzzle.toml](#puzzletoml)
@@ -73,6 +74,8 @@ The rest of this page is the user guide:
 - **A flatbed scanner is needed:** the shapes are compared to within a few hundredths of a millimetre, so the
   scans have to be largely free of distortion. Photos are not: perspective and lens change the shapes
   depending on where a piece lies.
+- **Only pieces cut in a grid:** every piece needs four corners, and every side has to be a tab, a blank
+  or straight. Free cuts, wavy lines and pieces whose corners meet in other ways do not work.
 - **The graphical interface only assists you in building the puzzle by hand** for now. One for solving
   a puzzle completely, from the scans on, is planned for the future.
 - **The graphical interface is largely untested.**
@@ -80,10 +83,29 @@ The rest of this page is the user guide:
 We recommend leaving the configuration to an AI coding agent: let it read this page, run the steps, look
 at their output and the pictures of `--debug` and `rim`, and adjust `puzzle.toml`.
 
+## Requirements
+
+- [uv](https://docs.astral.sh/uv/), which installs Python 3.13 and the libraries.
+- Linux. macOS and Windows have not been tried. On Windows the graphical interface cannot work yet: it
+  locks its file with a function that only exists on Unix.
+- Memory and time grow with the number of pieces. Measured from the scans to the solution, on 16 processor
+  cores:
+
+  | Pieces | Time | Largest process |
+  |---|---|---|
+  | 24 | 10 s | 0.3 GB |
+  | 150 | 1 min | 0.9 GB |
+  | 1000 | 2 min | 1.4 GB |
+  | 4560 | about 30 min | 12 GB (`score`) |
+
+  The time for 4560 pieces is an estimate from separate runs of the steps. The steps use all cores, and
+  every process needs memory of its own. While reading A3 scans at 300 dpi, `segment` takes up to 2 GB
+  per process. `reference` took 5 GB for a lid scanned in four parts.
+
 ## Quick start
 
-You need [uv](https://docs.astral.sh/uv/). Create a directory for the puzzle, for example in `data/`, and put
-the scans there (see [Scanning](#scanning)).
+Create a directory for the puzzle, for example in `data/`, and put the scans there (see
+[Scanning](#scanning)).
 
 ```
 uv sync --extra gui
@@ -176,6 +198,12 @@ All of them are called as `uv run pazurushi <command> data/<puzzle>`. `--help` l
 | `solve` | Assembles the puzzle. | `--no-reference`, `--no-islands`, `--threshold`, `--debug` |
 | `gui` | Opens the graphical interface. | `--no-reference` if `solve` was run with it |
 | `groundtruth` | For tests: finds the pieces in scans of the finished puzzle, so that the other commands can report how often they are right. A solution of `solve` that you have checked by eye serves as well. | `--image`, `--image-dpi`, `--solution FILE`, `--debug` |
+
+For `groundtruth`, scan the picture side of the finished puzzle into `ground_truth/`. If it is larger than
+the scanner, scan it in several parts that overlap by about the width of a piece, in places where the
+picture has details. The part whose file name sorts first decides how the result is turned: it has to lie
+almost straight on the scanner, within 2°. The resolution may differ from that of the pieces: it is read
+from the image, or given with `--image-dpi`.
 
 `--debug` writes pictures for checking a step. A side is written as piece and number (0 to 3),
 for example `1-04/0`.
@@ -359,6 +387,9 @@ itself is in the way of its output, the command stops and names it.
 uv run pytest
 uv run ruff check && uv run ruff format --check
 ```
+
+The tests need no scans. Bug reports and pull requests are welcome. Please do not attach scans or box
+pictures: the pictures on puzzles are usually protected by copyright.
 
 pazurushi is designed and directed by Philipp Maierhöfer. The code was largely written with
 [Claude Code](https://claude.com/claude-code), Anthropic's AI coding agent, and tested on real puzzles.
