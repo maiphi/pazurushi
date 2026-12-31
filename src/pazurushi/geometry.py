@@ -44,6 +44,7 @@ from dataclasses import MISSING, dataclass, fields, replace
 import numpy as np
 from scipy.spatial import cKDTree
 
+from pazurushi import images
 from pazurushi import sides as sides_mod
 from pazurushi.puzzle import Puzzle
 from pazurushi.segment import Piece
@@ -809,7 +810,6 @@ def write_side_report(
     width = max(r.shape[1] for r in rows)
     rows = [cv2.copyMakeBorder(r, 0, 4, 0, width - r.shape[1], cv2.BORDER_CONSTANT) for r in rows]
     out = puzzle.work_dir / "debug"
-    out.mkdir(parents=True, exist_ok=True)
     path = out / f"side_{key.replace('/', '_')}.png"
-    cv2.imwrite(str(path), np.vstack(rows))
+    images.write(path, np.vstack(rows))
     return path

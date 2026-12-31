@@ -36,7 +36,7 @@ import cv2
 import numpy as np
 
 from pazurushi import board as board_mod
-from pazurushi import groundtruth, workers
+from pazurushi import groundtruth, images, workers
 from pazurushi import sides as sides_mod
 from pazurushi.puzzle import Puzzle
 from pazurushi.segment import DEBUG_DIR
@@ -1043,6 +1043,5 @@ def write_debug(
                 1,
             )
     out = puzzle.work_dir / DEBUG_DIR / "reference.png"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out), img)
+    images.write(out, img)
     return out

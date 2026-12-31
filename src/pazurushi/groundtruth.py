@@ -39,11 +39,11 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
+from pazurushi import images as images_mod
 from pazurushi import sides as sides_mod
 from pazurushi import workers
 from pazurushi.assemble import Layout
 from pazurushi.board import Board
-from pazurushi.images import image_info
 from pazurushi.puzzle import IMAGE_SUFFIXES, Puzzle
 from pazurushi.segment import DEBUG_DIR, Piece
 from pazurushi.sides import PieceSides
@@ -625,7 +625,7 @@ def load_image(path: Path, dpi: float, image_dpi: float | None = None) -> tuple[
     if img is None:
         raise ValueError(f"cannot read image {path}")
     if image_dpi is None:
-        embedded = image_info(path).dpi
+        embedded = images_mod.image_info(path).dpi
         # PNG stores pixels per metre, so 100 dpi reads back as 99.9998.
         image_dpi = round(embedded[0], 1) if embedded else dpi
     scale = dpi / image_dpi
@@ -733,7 +733,6 @@ def write_debug(
         pb = np.round(solution.poses[b].position).astype(int)
         cv2.line(overlay, tuple(pa), tuple(pb), (0, 200, 255), 1, cv2.LINE_AA)
     out = puzzle.ground_truth_dir / DEBUG_DIR
-    out.mkdir(parents=True, exist_ok=True)
     path = out / "solution.png"
-    cv2.imwrite(str(path), np.hstack([reconstruction, overlay]))
+    images_mod.write(path, np.hstack([reconstruction, overlay]))
     return path

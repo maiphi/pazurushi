@@ -6,7 +6,7 @@ import pytest
 import synth
 from PIL import Image
 
-from pazurushi import puzzle, segment
+from pazurushi import images, puzzle, segment
 
 PARAMS = segment.SegmentParams()
 
@@ -145,6 +145,74 @@ def test_save_refuses_to_overwrite_a_scan(tmp_path: Path) -> None:
     with pytest.raises(puzzle.PuzzleError, match="in the way"):
         segment.save(puzzle.load(tmp_path), results, {"01": img})
     assert scan.read_bytes() == before
+
+
+@pytest.fixture
+def one_piece(tmp_path: Path):
+    """A puzzle with one scan in the pieces directory, and a function that saves its piece."""
+    img = blank_scan()
+    draw_disc(img, (120, 120), 50, (90, 160, 200))
+    (tmp_path / "pieces").mkdir()
+    cv2.imwrite(str(tmp_path / "pieces" / "scan.png"), img)
+    toml = 'name = "t"\npiece_count = 1\ndpi = 100\nscans = ["pieces/scan.png"]\n'
+    (tmp_path / puzzle.PUZZLE_FILE).write_text(toml)
+    results = [segment.segment_scan(img, "scan", PARAMS)]
+    return tmp_path, lambda: segment.save(puzzle.load(tmp_path), results, {"scan": img})
+
+
+@pytest.mark.parametrize("listed_before", [False, True])
+def test_save_keeps_unlisted_scans_named_like_a_crop(one_piece, listed_before: bool) -> None:
+    root, save = one_piece
+    if listed_before:
+        save()
+    original = root / "pieces" / "scan-01.png"
+    cv2.imwrite(str(original), blank_scan())
+    before = original.read_bytes()
+    with pytest.raises(puzzle.PuzzleError, match="not made by 'segment'"):
+        save()
+    assert original.read_bytes() == before
+
+
+def test_save_does_not_write_through_links(one_piece) -> None:
+    root, save = one_piece
+    original = root / "original.png"
+    cv2.imwrite(str(original), blank_scan())
+    before = original.read_bytes()
+    (root / "pieces" / "scan-01.png").symlink_to(original)
+    with pytest.raises(puzzle.PuzzleError, match="not made by"):
+        save()
+    assert original.read_bytes() == before
+
+
+def test_save_keeps_other_files_in_the_debug_directory(one_piece) -> None:
+    root, save = one_piece
+    save()
+    debug = root / "pieces" / "debug"
+    debug.mkdir()
+    for name in ("mine.png", "scan.png", "sides.png"):
+        (debug / name).write_bytes(b"x")
+    save()
+    assert [p.name for p in debug.iterdir()] == ["mine.png"]
+
+
+def test_interrupted_save_can_be_repeated(one_piece, monkeypatch) -> None:
+    root, save = one_piece
+    save()
+    with monkeypatch.context() as m:
+        m.setattr(np, "savez_compressed", lambda *_, **__: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            save()
+    with pytest.raises(puzzle.PuzzleError, match="interrupted"):
+        segment.load(puzzle.load(root))
+    save()
+    assert len(segment.load(puzzle.load(root))) == 1
+
+
+def test_failed_crop_is_an_error(tmp_path: Path) -> None:
+    (tmp_path / "taken.png").mkdir()
+    with pytest.raises(puzzle.PuzzleError, match="cannot write image"):
+        images.write(tmp_path / "taken.png", blank_scan())
+    assert [p.name for p in tmp_path.iterdir()] == ["taken.png"]
 
 
 def test_touching_pieces_are_separated() -> None:

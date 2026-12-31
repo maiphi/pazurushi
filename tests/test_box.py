@@ -117,7 +117,10 @@ def test_command_keeps_an_existing_reference(tmp_path: Path, capsys) -> None:
     assert cli.main(command) == 0
     out = tmp_path / "reference.png"
     assert cv2.imread(str(out), cv2.IMREAD_UNCHANGED).shape[2] == 4
+    assert cli.main([*command, "--force"]) == 0  # its own result
     out.write_bytes(b"mine")
     assert cli.main(command) == 1
     assert "--force" in capsys.readouterr().err
+    assert cli.main([*command, "--force"]) == 1
+    assert "may be an original" in capsys.readouterr().err
     assert out.read_bytes() == b"mine"

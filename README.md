@@ -347,7 +347,8 @@ after scans were added or replaced, the file no longer fits the puzzle.
 | `session.jsonl` | What you have built. Cannot be recreated, so back it up. |
 
 Your scans are never changed or deleted. They may be anywhere in the puzzle directory, except in a
-`debug/` directory; only the paths in `puzzle.toml` have to match.
+`debug/` directory; only the paths in `puzzle.toml` have to match. If a picture that a command did not make
+itself is in the way of its output, the command stops and names it.
 
 ## Development
 

@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 
-from pazurushi import workers
+from pazurushi import images, workers
 from pazurushi.puzzle import Puzzle
 from pazurushi.segment import DEBUG_DIR, Piece
 
@@ -491,7 +491,6 @@ def write_contact_sheet(
         tiles.append(np.zeros_like(tiles[0]))
     rows = [np.hstack(tiles[i : i + columns]) for i in range(0, len(tiles), columns)]
     out = puzzle.pieces_dir / DEBUG_DIR
-    out.mkdir(parents=True, exist_ok=True)
     path = out / "sides.png"
-    cv2.imwrite(str(path), np.vstack(rows))
+    images.write(path, np.vstack(rows))
     return str(path)

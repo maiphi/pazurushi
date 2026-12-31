@@ -25,7 +25,6 @@ Contours are stored in pixel coordinates of the piece's crop (x right, y down), 
 """
 
 import json
-import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -38,6 +37,7 @@ from skimage import measure
 from skimage.segmentation import watershed
 
 from pazurushi import fluff, print_edge, workers
+from pazurushi import images as images_mod
 from pazurushi import rim as rim_mod
 from pazurushi.puzzle import Puzzle, PuzzleError, RimSettings, Scan
 
@@ -568,27 +568,14 @@ def save(
 ) -> None:
     """Write piece crops, contours and metadata to the puzzle's pieces directory.
 
-    Files of an earlier run are removed first so that no stale pieces remain. Only crops listed in
-    its metadata are deleted: the directory may also contain the scans themselves.
+    Files of an earlier run are removed first so that no stale pieces remain. The directory may
+    also contain the scans themselves or other pictures: only crops listed in the metadata are
+    deleted or replaced, and only if they still look like them.
     """
     out = puzzle.pieces_dir
     originals = {scan.path.resolve() for scan in puzzle.scans}
-    crops = [out / f"{piece.id}.png" for result in results for piece in result.pieces]
-    debug = (out / DEBUG_DIR).resolve()
-    for path in originals:
-        if debug in path.parents or path in {crop.resolve() for crop in crops}:
-            raise PuzzleError(f"scan {path} is in the way of the output, move or rename it")
-
-    if (out / PIECES_FILE).exists():
-        for entry in json.loads((out / PIECES_FILE).read_text())["pieces"]:
-            stale = out / f"{entry['id']}.png"
-            if stale.resolve() not in originals:
-                stale.unlink(missing_ok=True)
-        for name in (PIECES_FILE, CONTOURS_FILE):
-            (out / name).unlink(missing_ok=True)
-        shutil.rmtree(out / DEBUG_DIR, ignore_errors=True)
-    out.mkdir(parents=True, exist_ok=True)
-
+    if puzzle.reference is not None:
+        originals.add(puzzle.reference.resolve())
     meta = []
     contours = {}
     for result in results:
@@ -597,6 +584,37 @@ def save(
             entry = asdict(piece)
             del entry["contour"], entry["motif"]
             meta.append(entry)
+    crops = {out / f"{entry['id']}.png" for entry in meta}
+    debug = (out / DEBUG_DIR).resolve()
+    for path in originals:
+        if debug in path.parents or path in {crop.resolve() for crop in crops}:
+            raise PuzzleError(f"image {path} is in the way of the output, move or rename it")
+
+    old = {"pieces": [], "scans": {}}
+    if (out / PIECES_FILE).exists():
+        old = json.loads((out / PIECES_FILE).read_text())
+    own = {
+        path
+        for entry in old["pieces"]
+        if _is_crop(path := out / f"{entry['id']}.png", entry) and path.resolve() not in originals
+    }
+    foreign = sorted(path for path in crops - own if path.exists() or path.is_symlink())
+    if foreign:
+        raise PuzzleError(
+            f"{foreign[0]} was not made by 'segment', it may be an original: move or rename it "
+            f"first ({len(foreign)} such files)"
+        )
+
+    out.mkdir(parents=True, exist_ok=True)
+    # If this run is interrupted, the next one still knows which crops are its own.
+    unfinished = {"unfinished": True, "scans": old["scans"], "pieces": [*old["pieces"], *meta]}
+    (out / PIECES_FILE).write_text(json.dumps(unfinished))
+    for path in own:
+        path.unlink(missing_ok=True)
+    (out / CONTOURS_FILE).unlink(missing_ok=True)
+    for name in [*old["scans"], "sides"]:
+        (out / DEBUG_DIR / f"{name}.png").unlink(missing_ok=True)
+
     with ThreadPoolExecutor() as pool:
         jobs = [(images[result.tray], piece) for result in results for piece in result.pieces]
         list(pool.map(lambda job: _write_crop(out / f"{job[1].id}.png", *job), jobs))
@@ -614,6 +632,17 @@ def save(
     (out / PIECES_FILE).write_text(json.dumps(doc, indent=1))
 
 
+def _is_crop(path: Path, entry: dict) -> bool:
+    """Whether the file still is the crop of this piece, and not a picture with the same name."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        info = images_mod.image_info(path)
+    except OSError:
+        return False
+    return info.mode == "RGBA" and (info.width, info.height) == tuple(entry["bbox"][2:])
+
+
 def _settings_doc(puzzle: Puzzle) -> dict:
     # As it looks after reading it back.
     return json.loads(json.dumps(asdict(puzzle.rim)))
@@ -625,6 +654,8 @@ def outdated(puzzle: Puzzle) -> str | None:
     if not path.exists():
         return None
     doc = json.loads(path.read_text())
+    if "unfinished" in doc:
+        return "'segment' was interrupted"
     if "rim_settings" not in doc:
         return "the pieces were cut out before cut edges were removed"
     # Settings added since then had no effect.
@@ -673,8 +704,7 @@ def write_rim_preview(puzzle: Puzzle, results: list[ScanResult], rim: rim_mod.Ri
             row.append(np.hstack([lines, crop]))
         rows.append(np.hstack(row))
     path = puzzle.work_dir / "debug" / "rim.png"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(path), np.vstack(rows))
+    images_mod.write(path, np.vstack(rows))
     return path
 
 
@@ -689,12 +719,14 @@ def _write_crop(path: Path, img: np.ndarray, piece: Piece) -> None:
     cv2.fillPoly(alpha, [pts], 255, lineType=cv2.LINE_AA, shift=shift)
     bgra = cv2.cvtColor(crop, cv2.COLOR_BGR2BGRA) if crop.ndim == 3 else cv2.merge([crop] * 4)
     bgra[:, :, 3] = alpha
-    cv2.imwrite(str(path), bgra)
+    images_mod.write(path, bgra)
 
 
 def load(puzzle: Puzzle) -> list[Piece]:
     out = puzzle.pieces_dir
     doc = json.loads((out / PIECES_FILE).read_text())
+    if "unfinished" in doc:
+        raise PuzzleError("'segment' was interrupted, run it again")
     if doc.get("version") != FORMAT_VERSION:
         raise ValueError(f"{out / PIECES_FILE}: unsupported format version {doc.get('version')}")
     with np.load(out / CONTOURS_FILE) as contours:
@@ -730,9 +762,8 @@ def write_debug(puzzle: Puzzle, result: ScanResult, img: np.ndarray) -> Path:
                 canvas, piece.id, (cx - 30, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, thickness
             )
     out = puzzle.pieces_dir / DEBUG_DIR
-    out.mkdir(parents=True, exist_ok=True)
     path = out / f"{result.tray}.png"
-    cv2.imwrite(str(path), canvas)
+    images_mod.write(path, canvas)
     return path
 
 

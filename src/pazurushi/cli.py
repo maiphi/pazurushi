@@ -5,8 +5,8 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+from pazurushi import images as images_mod
 from pazurushi import puzzle
-from pazurushi.images import image_info
 
 REFERENCE_STEM = "reference"
 # Embedded dpi may be stored with rounding error (e.g. PNG stores pixels per metre).
@@ -37,7 +37,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     dpi = args.dpi
     if dpi is None:
-        embedded = image_info(scans[0]).dpi
+        embedded = images_mod.image_info(scans[0]).dpi
         if embedded is None:
             print("error: scans carry no resolution metadata, pass --dpi", file=sys.stderr)
             return 1
@@ -63,7 +63,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"dpi       {pz.dpi:g} ({pz.px_to_mm(1) * 1000:.1f} um/px)")
 
     for scan in pz.scans:
-        info = image_info(scan.path)
+        info = images_mod.image_info(scan.path)
         w_mm, h_mm = pz.px_to_mm(info.width), pz.px_to_mm(info.height)
         print(
             f"scan      {scan.tray:<8} {info.width} x {info.height} px "
@@ -72,7 +72,7 @@ def cmd_info(args: argparse.Namespace) -> int:
         if info.dpi and abs(info.dpi[0] - pz.dpi) > DPI_TOLERANCE:
             print(f"warning   {scan.path.name}: embedded dpi {info.dpi[0]:.1f} != {pz.dpi:g}")
     if pz.reference:
-        info = image_info(pz.reference)
+        info = images_mod.image_info(pz.reference)
         print(f"reference {info.width} x {info.height} px {info.mode}  {pz.reference.name}")
     else:
         print("reference (none)")
@@ -332,7 +332,7 @@ def cmd_groundtruth(args: argparse.Namespace) -> int:
         print(f"debug     {groundtruth.write_debug(pz, pieces, all_sides, solution, assembled)}")
         if len(tiles) > 1:
             out = pz.ground_truth_dir / "debug" / "mosaic.png"
-            cv2_imwrite(out, mosaic.draw_tiles(stitched, [t.shape[:2] for t in tiles]))
+            images_mod.write(out, mosaic.draw_tiles(stitched, [t.shape[:2] for t in tiles]))
             print(f"debug     {out}")
     print(f"saved     {path}")
     return 0
@@ -352,6 +352,10 @@ def cmd_reference(args: argparse.Namespace) -> int:
         raise puzzle.PuzzleError(f"no scan matches {args.puzzle_dir / args.scans}")
     if out.exists() and not args.force:
         raise puzzle.PuzzleError(f"{out} exists (overwrite it with --force)")
+    if out.exists() and images_mod.made_by(out) != "reference":
+        raise puzzle.PuzzleError(
+            f"{out} was not made by this command, it may be an original: move or rename it first"
+        )
     if not 0 < args.scale <= 1:
         raise puzzle.PuzzleError("--scale must be in (0, 1]")
 
@@ -388,12 +392,14 @@ def cmd_reference(args: argparse.Namespace) -> int:
         print(f"margin    {text}")
     for warning in result.warnings:
         print(f"warning: {warning}")
-    cv2_imwrite(out, result.image)
+    images_mod.write(out, result.image, made_by="reference")
     print(f"wrote {out}")
     if args.debug:
         path = args.puzzle_dir / "work" / "debug" / "reference_scans.jpg"
         outline = mosaic.draw_tiles(result.stitched, [t.shape[:2] for t in tiles])
-        cv2_imwrite(path, cv2.resize(outline, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA))
+        images_mod.write(
+            path, cv2.resize(outline, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+        )
         print(f"wrote {path}")
     return 0
 
@@ -1089,7 +1095,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
             f"assembled {len(assembly.poses)} pieces from {len(seams)} seams; residual per seam "
             f"median {np.median(res):.2f} mm, max {res.max():.2f} mm"
         )
-        cv2_imwrite(path, solver.render(pz, result, assembly, pieces, all_sides, wrong))
+        images_mod.write(path, solver.render(pz, result, assembly, pieces, all_sides, wrong))
         print(f"debug     {path}")
     return 0
 
@@ -1103,14 +1109,6 @@ def cmd_gui(args: argparse.Namespace) -> int:
     from pazurushi import gui
 
     return gui.run(puzzle.load(args.puzzle_dir), not args.no_reference)
-
-
-def cv2_imwrite(path: Path, img) -> None:
-    import cv2
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not cv2.imwrite(str(path), img):
-        raise puzzle.PuzzleError(f"cannot write image {path}")
 
 
 def feature_list(text: str) -> tuple[str, ...]:
