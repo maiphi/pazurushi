@@ -2,18 +2,37 @@
 
 from collections import OrderedDict
 
+import cv2
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QPixmap
+from PySide6.QtGui import QBrush, QColor, QImage, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsView
 
 from pazurushi.gui.board_view import cosmetic_pen
 from pazurushi.gui.pixmaps import PiecePixmaps, outline
 from pazurushi.gui.views import SELECTED, ZoomView, moved_enough
-from pazurushi.puzzle import Puzzle
-from pazurushi.segment import Piece
+from pazurushi.puzzle import Puzzle, PuzzleError
+from pazurushi.segment import Piece, read_scan
 
-# Scans kept in memory; one is about 15 MB at 200 dpi.
+# Scans kept in memory, and the size (px) to which larger ones are reduced, up to 64 MB each.
 CACHED_SCANS = 4
+MAX_SIZE = 4000
+
+
+def load_scan(scan) -> tuple[QPixmap, tuple[int, int]]:
+    """The picture, reduced if it is large, and the width and height of the scan. Read like in
+    ``segment``: Qt refuses large files and ignores a stored rotation."""
+    try:
+        img = read_scan(scan)
+    except PuzzleError:
+        return QPixmap(), (0, 0)
+    h, w = img.shape[:2]
+    scale = min(1.0, MAX_SIZE / max(h, w))
+    if scale < 1:
+        size = (max(1, round(w * scale)), max(1, round(h * scale)))
+        img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+    rows, cols = img.shape[:2]
+    image = QImage(img.data, cols, rows, img.strides[0], QImage.Format.Format_BGR888)
+    return QPixmap.fromImage(image), (w, h)
 
 
 class TrayView(ZoomView):
@@ -25,14 +44,15 @@ class TrayView(ZoomView):
         super().__init__()
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.tray: str | None = None
-        self._paths = {scan.tray: scan.path for scan in puzzle.scans}
+        self._files = {scan.tray: scan for scan in puzzle.scans}
         self._pixmaps = pixmaps
-        self._scans: OrderedDict[str, QPixmap] = OrderedDict()
-        self._in_tray: dict[str, list[Piece]] = {tray: [] for tray in self._paths}
+        self._scans: OrderedDict[str, tuple[QPixmap, tuple[int, int]]] = OrderedDict()
+        self._in_tray: dict[str, list[Piece]] = {tray: [] for tray in self._files}
         for piece in pieces.values():
             self._in_tray.setdefault(piece.tray, []).append(piece)
         self._image = QGraphicsPixmapItem()
-        self._image.setOffset(-0.5, -0.5)
+        # The middle of a pixel has whole coordinates.
+        self._image.setPos(-0.5, -0.5)
         self.scene().addItem(self._image)
         self._outlines: dict[str, QGraphicsPathItem] = {}
         self._press: tuple[QPointF, str | None] | None = None
@@ -45,8 +65,11 @@ class TrayView(ZoomView):
         if tray == self.tray:
             return
         self.tray = tray
-        scan = self._scan(tray)
-        self._image.setPixmap(scan)
+        picture, (w, h) = self._scan(tray)
+        self._image.setPixmap(picture)
+        if not picture.isNull():
+            scale = QTransform.fromScale(w / picture.width(), h / picture.height())
+            self._image.setTransform(scale)
         for item in self._outlines.values():
             self.scene().removeItem(item)
         self._outlines = {}
@@ -54,14 +77,13 @@ class TrayView(ZoomView):
             item = self.scene().addPath(outline(piece))
             item.setPos(*piece.bbox[:2])
             self._outlines[piece.id] = item
-        self.scene().setSceneRect(QRectF(scan.rect()))
+        self.scene().setSceneRect(QRectF(0, 0, w, h))
         self.show_all()
 
-    def _scan(self, tray: str) -> QPixmap:
+    def _scan(self, tray: str) -> tuple[QPixmap, tuple[int, int]]:
         if tray not in self._scans:
-            self._scans[tray] = (
-                QPixmap(str(self._paths[tray])) if tray in self._paths else QPixmap()
-            )
+            known = tray in self._files
+            self._scans[tray] = load_scan(self._files[tray]) if known else (QPixmap(), (0, 0))
             if len(self._scans) > CACHED_SCANS:
                 self._scans.popitem(last=False)
         self._scans.move_to_end(tray)

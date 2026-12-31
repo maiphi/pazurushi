@@ -5,10 +5,13 @@ import shutil
 import time
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pytest
 import synth
+from PIL import Image
 
-from pazurushi import puzzle, session
+from pazurushi import puzzle, segment, session
 from pazurushi.cli import main
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -19,6 +22,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from pazurushi.gui.main_window import MainWindow, turn_text  # noqa: E402
+from pazurushi.gui.tray_view import load_scan  # noqa: E402
 
 LEFT = Qt.MouseButton.LeftButton
 
@@ -149,6 +153,28 @@ def test_result_of_the_solver_keeps_the_previewed_alternative(open_window) -> No
     assert window.board.preview == preview
     window.confirm_action.trigger()
     assert window.session.confirmed[cell] == preview[1]
+
+
+def test_large_and_turned_scans_are_shown_as_segment_reads_them(tmp_path) -> None:
+    _ = QApplication.instance() or QApplication([])
+    # More than the 256 MB that Qt accepts by default.
+    big = np.zeros((9000, 8000, 3), np.uint8)
+    big[:, 4000:] = (10, 20, 250)
+    cv2.imwrite(str(tmp_path / "big.png"), big, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    picture, size = load_scan(puzzle.Scan("big", tmp_path / "big.png"))
+    assert size == (8000, 9000) and picture.height() == 4000
+    color = picture.toImage().pixelColor(picture.width() * 3 // 4, 100)
+    assert (color.red(), color.green(), color.blue()) == (250, 20, 10)
+
+    # As a camera stores it: turned by the orientation tag.
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    Image.new("RGB", (80, 40)).save(tmp_path / "turned.png", exif=exif)
+    turned = puzzle.Scan("turned", tmp_path / "turned.png")
+    height, width = segment.read_scan(turned).shape[:2]
+    picture, size = load_scan(turned)
+    assert size == (width, height) == (picture.width(), picture.height())
+    assert load_scan(puzzle.Scan("gone", tmp_path / "gone.png"))[0].isNull()
 
 
 def test_pieces_are_dropped_on_cells(open_window) -> None:
