@@ -38,13 +38,15 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   joined if all seams between them together speak for it, and laid on the grid with the help of the
   straight sides and, if there is one, the reference image.
 - **Filling the gaps:** always the most certain cell next. Doubtful regions are taken out and filled again,
-  and pieces are exchanged or moved if that fits better. If the islands do not cover enough of the puzzle,
-  it is solved from the reference image or a corner, with lookahead.
+  and pieces are exchanged or moved if that fits better. A whole block of pieces that ended up a few cells
+  off is moved to where good seams outside the solution want it. If the islands do not cover enough of the
+  puzzle, it is solved from the reference image or a corner, with lookahead.
 - **Telling pieces of the same shape apart:** at the end they are compared directly, by the reference image,
-  the colour step across their seams and the straightness of the border. Whole regions can change places with
-  their copies (greedy additive edge contraction). Pieces that only look like copies of each other give
-  themselves away by lying at an unusual distance, and are compared by their exact outlines. Without any
-  picture on them, true copies inside the puzzle cannot be told apart, and either way fits.
+  the colour step across their seams and the straightness of the border. Whole regions can change places
+  with their copies (greedy additive edge contraction). Pieces that only look like copies of each other give
+  themselves away by lying at an unusual distance, and are compared by their exact outlines. Other pieces
+  that fit badly where they lie are compared with each other by outlines and colours. Without any picture on
+  them, true copies inside the puzzle cannot be told apart, and either way fits.
 - **Missing pieces are allowed:** their cells stay empty instead of being filled with wrong pieces.
 - **Special cases:** plain margins without any picture, and sections of a puzzle that is built in parts.
 - **Building together:** you confirm or reject proposals in a graphical interface, and the solver takes
@@ -151,7 +153,7 @@ cut off and its rows or columns are counted wrong. The remaining pieces are fill
 |---|---|
 | `islands` | `false`: start from the reference image or from a corner instead. |
 | `min_share` | Share of the pieces the islands must bring to their place. With less, `solve` starts over from the reference image or a corner. Default: 0.5. |
-| `twins` | `false`: do not compare pieces of the same shape directly at the end. |
+| `twins` | `false`: do not compare pieces of the same shape, or badly fitting ones, directly at the end. |
 
 ## Commands
 

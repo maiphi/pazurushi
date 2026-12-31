@@ -47,6 +47,7 @@ from pathlib import Path
 
 import numpy as np
 
+from pazurushi import displaced
 from pazurushi import sides as sides_mod
 from pazurushi.board import (
     DOUBT_UNIT,
@@ -126,6 +127,13 @@ class SolverParams:
     # order: a block of pieces that fit each other but lie some cells off is only held by a few
     # bad seams at its border.
     improve_reach: tuple[int, ...] = (1, 2)
+    # At last, whole blocks of pieces are moved (``displaced``), starting this many cells around
+    # seams below the lower threshold. So many of the most promising movements are tried.
+    block_reach: int = 2
+    block_tries: int = 20
+    # Lowest gain in total LLR. The right movements on a map of 4560 pieces gained 44 or more,
+    # others up to 9: these only exchanged pieces of the same shape.
+    block_gain: float = 20.0
     # Only the best runs of all corner starts are improved. Runs from a bad start have hundreds of
     # doubtful cells: improving them takes minutes, and on the 1000 piece map none caught up.
     improve_starts: int = 2
@@ -949,8 +957,9 @@ def improve(
 
     Each gap is filled with the parameters of the run and, if that does not help, without
     lookahead: the other order of placements can escape where the first one repeats its error.
-    If neither helps, pieces are exchanged directly (``best_exchanges``), and finally larger and
-    larger surroundings are taken out as well. Pieces on locked cells stay.
+    If neither helps, pieces are exchanged directly (``best_exchanges``), then larger and larger
+    surroundings are taken out as well, and finally whole blocks are moved (``displaced.moves``).
+    Pieces on locked cells stay.
 
     ``previous``: an already improved solution that ``result`` was derived from. Then only the
     pieces near empty cells and near cells that differ from it are touched. Elsewhere there is
@@ -997,10 +1006,22 @@ def improve(
         new = best_relocation(result.board, constraints) if gaps else {}
         return _apply_exchange(result, new, params, constraints) if new else None
 
+    def move_block() -> Result | None:
+        doubtful = near_changes(doubtful_cells(result.board, params.improve_below[-1], gaps))
+        cells = grown(result.board, doubtful, params.block_reach)
+        found = displaced.moves(result.board, cells, constraints.locked, constraints.excluded)
+        for move in found[: params.block_tries]:
+            new = _with_block(result, move, params, constraints)
+            (count, llr), (old_count, old_llr) = quality(new.board), quality(result.board)
+            if count >= old_count and llr >= old_llr + params.block_gain:
+                return new
+        return None
+
     if not params.improve_below:
         return result
     steps = [lambda: refill(0), exchange, relocate]
     steps += [lambda reach=reach: refill(reach) for reach in params.improve_reach]
+    steps.append(move_block)
     while (new := next((n for step in steps if (n := step()) is not None), None)) is not None:
         result = new
         tried.clear()
@@ -1084,6 +1105,22 @@ def _refilled(
     steps = kept + fill(Search(board, params, constraints.excluded), params)
     unfilled = [c for c in board.frame.cells() if c not in board.cells]
     return replace(result, board=board, steps=steps, unfilled=unfilled)
+
+
+def _with_block(
+    result: Result, move: displaced.Move, params: SolverParams, constraints: Constraints
+) -> Result:
+    """The result with a block moved, and all gaps filled again."""
+    changed = move.left | move.placements.keys()
+    board = result.board.empty_copy()
+    for cell, placement in result.board.cells.items():
+        if cell not in changed:
+            board.place(cell, placement)
+    steps = [s for s in result.steps if s.cell not in changed]
+    rest = replace(result, board=board, steps=steps)
+    return _refilled(
+        _apply_exchange(rest, move.placements, params, constraints), set(), params, constraints
+    )
 
 
 def resolve(

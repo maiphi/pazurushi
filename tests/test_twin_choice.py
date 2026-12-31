@@ -155,3 +155,25 @@ def test_shape_costs_tell_a_slightly_smaller_tab_from_the_right_one(monkeypatch)
     costs = twin_choice.shape_costs([], [], [right, small], [right])
     assert abs(costs[right] - 0.5) < 1e-6
     assert costs[small] > costs[right] + twin_choice.CLEAR
+
+
+def test_badly_fitting_pieces_are_compared_with_each_other() -> None:
+    frame, kinds, scores, truth = logical_puzzle(6, 7, seed=1)
+    # Two cells whose pieces can change places by the kinds of their sides.
+    facing = {c: [kinds[p.piece][p.side(d)] for d in range(4)] for c, p in truth.items()}
+    a, b = next((c, k) for c in truth for k in truth if k[0] > c[0] + 1 and facing[c] == facing[k])
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    for cell in truth:
+        board.place(cell, truth[{a: b, b: a}.get(cell, cell)])
+    exchanges = twin_choice.misplaced(board)
+    assert {(e.first, e.second) for e in exchanges} == {(a, b)}
+    true = {frozenset(s) for s in board_pairs(frame, kinds, scores, truth)}
+    new = twin_choice.choose(board, exchanges, lambda s: 0.0 if frozenset(s) in true else 5.0)
+    assert new == {a: truth[a], b: truth[b]}
+
+
+def board_pairs(frame, kinds, scores, cells):
+    board = bd.Board(frame, kinds, bd.PairTable(scores))
+    for cell, p in cells.items():
+        board.place(cell, p)
+    return board.pairs()

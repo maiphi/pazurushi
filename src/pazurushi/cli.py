@@ -833,6 +833,44 @@ def shapes_of_unusual(pieces, all_sides, b, exchanges):
     return unusual, twin_choice.shape_costs(pieces, all_sides, seams, usual)
 
 
+def settle_misplaced(pz, all_sides, result, params):
+    """The solution with badly fitting pieces exchanged if outlines and colours both allow it."""
+    from pazurushi import segment, solver, twin_choice
+
+    b = result.board
+    exchanges = twin_choice.misplaced(b)
+    if not exchanges:
+        return result
+    pieces = segment.load(pz)
+    pairs = b.pairs()
+    seams = twin_choice.seams_needed(b, exchanges)
+    usual = pairs[:: max(1, len(pairs) // 500)]
+    shape = twin_choice.shape_costs(pieces, all_sides, seams, usual)
+
+    def new_cells(e):
+        return {e.first: e.on_first, e.second: e.on_second}
+
+    # Most are ruled out by their outlines, which saves the comparison of colours.
+    allowed = [
+        e
+        for e in exchanges
+        if twin_choice.gain(b, b.cells, new_cells(e), shape.get) > -twin_choice.CLEAR
+    ]
+    seams = twin_choice.seams_needed(b, allowed)
+    colour = twin_choice.step_costs(pz, pieces, all_sides, seams)
+
+    def cost(seam):
+        step = colour.get(seam)
+        return None if step is None else step + shape[seam]
+
+    new = twin_choice.choose(b, allowed, cost)
+    print(
+        f"misplaced {len(exchanges)} exchanges of badly fitting pieces compared, "
+        f"{len(new)} pieces exchanged"
+    )
+    return solver.exchanged(result, new, params)
+
+
 def settle_twins(pz, all_sides, result, params):
     """The solution with twins exchanged where that is clearly better."""
     from pazurushi import margin, segment, solver, twin_choice, twins
@@ -976,6 +1014,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
     else:
         result = solver.solve(b, params)
     if pz.solve.twins:
+        result = settle_misplaced(pz, all_sides, result, params)
         result = settle_twins(pz, all_sides, result, params)
     elapsed = time.perf_counter() - start
     solver.save(pz, result, labels)

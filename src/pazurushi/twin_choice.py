@@ -15,6 +15,10 @@ ones, tell which one fits (``shape_costs``).
 Neighbours often are twins of neighbours, and exchanged together they still fit each other. Such
 groups are exchanged as a whole as well: pairs of neighbours, runs of any length along the border,
 and whole regions, which happen without a reference.
+
+Finally, pieces without any twin can have changed places, each in a cell where the shape nearly
+fits. Pieces that fit badly where they lie are therefore compared with each other as well
+(``misplaced``), by outlines and colours together.
 """
 
 import heapq
@@ -22,6 +26,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+import numpy as np
 from scipy.spatial import cKDTree
 
 from pazurushi import color, geometry, workers
@@ -56,6 +61,11 @@ class ChoiceParams:
 FREQUENT = 0.2
 # Worst fit of a seam that counts, in multiples of the usual residual: beyond, it is just wrong.
 WORST_FIT = 7.0
+# Pieces whose seams have a lower total LLR than this are in question (``misplaced``). In a right
+# solution of 4560 pieces with frayed cuts these are 128 pieces, with clean cuts none.
+MISPLACED = -10.0
+# Only so many of them, the worst ones: the effort grows with the square of their number.
+MISPLACED_MOST = 200
 
 
 @dataclass(frozen=True)
@@ -117,6 +127,37 @@ def alike(board: Board, exchanges: list[Exchange], share: float = FREQUENT) -> l
             ):
                 out.append(Exchange(a, b, q, p, assumed=True))
     return sorted(out, key=lambda e: (e.first, e.second))
+
+
+def misplaced(board: Board, below: float = MISPLACED) -> list[Exchange]:
+    """All possible exchanges between two pieces that fit badly where they are."""
+
+    def fits(pid: str, cell: Cell) -> list[Placement]:
+        """The piece in every rotation that has the same kinds of sides as the present one."""
+        old, kinds = board.cells[cell], board.kinds
+        turned = (Placement(pid, r) for r in range(4))
+        return [
+            p
+            for p in turned
+            if all(kinds[pid][p.side(d)] == kinds[old.piece][old.side(d)] for d in STEP)
+        ]
+
+    bad = []
+    for cell, p in board.cells.items():
+        near = {d: board.cells.get(neighbour(cell, d)) for d in STEP}
+        llr = sum(board.seam_llr(p, d, q) for d, q in near.items() if q is not None)
+        if llr < below:
+            bad.append((llr, cell))
+    bad = sorted(cell for _, cell in sorted(bad)[:MISPLACED_MOST])
+    out = []
+    for i, a in enumerate(bad):
+        for b in bad[i + 1 :]:
+            if abs(a[0] - b[0]) + abs(a[1] - b[1]) == 1:
+                continue
+            on_a = fits(board.cells[b].piece, a)
+            on_b = fits(board.cells[a].piece, b) if on_a else []
+            out += [Exchange(a, b, p, q, assumed=True) for p in on_a for q in on_b]
+    return out
 
 
 def _seam(board: Board, a: Placement, d: int, b: Placement) -> Seam | None:
@@ -334,12 +375,25 @@ def shape_costs(
         return {}
     used = {key.split("/")[0] for seam in [*seams, *usual] for key in seam}
     some = [ps for ps in all_sides if ps.id in used]
-    closeness = geometry.Closeness(pieces, some, usual)
-    return {s: min(closeness(*s), WORST_FIT) ** 2 / 2 for s in seams}
+    curves = {c.key: c for c in geometry.side_curves(pieces, some, MatchParams())}
+    every = list(dict.fromkeys([*usual, *seams]))
+    chunks = [every[i : i + CHUNK] for i in range(0, len(every), CHUNK)]
+    parts = workers.in_workers(_residuals, chunks, _state, (curves,), PARALLEL_MIN_JOBS)
+    residuals = dict(zip(every, (r for part in parts for r in part), strict=True))
+    typical = max(float(np.median([residuals[s] for s in usual])), 1e-6)
+    return {s: min(residuals[s] / typical, WORST_FIT) ** 2 / 2 for s in seams}
 
 
 def _state(*args) -> tuple:
     return args
+
+
+def _residuals(state: tuple, seams: list[Seam]) -> list[float]:
+    (curves,) = state
+    return [
+        geometry.match_pair(curves[t], curves[b], cKDTree(curves[t].points), MatchParams()).rms
+        for t, b in seams
+    ]
 
 
 def _costs(state: tuple, seams: list[Seam]) -> list[float | None]:

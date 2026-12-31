@@ -507,11 +507,16 @@ def test_improve_moves_a_shifted_block() -> None:
     truth = {(0, c): bd.Placement(p, 0) for c, p in enumerate(names)}
     cells = {(0, c): bd.Placement(p, 0) for c, p in enumerate("abdefgchij")}
     start = filled(frame, kinds, scores, cells)
-    near = solver.improve(start, solver.SolverParams(improve_reach=()))
+    near = solver.improve(start, solver.SolverParams(improve_reach=(), block_tries=0))
     assert near.board.cells != truth
-    result = solver.improve(start, solver.SolverParams())
-    assert result.board.cells == truth
-    assert {s.cell for s in result.steps} == set(truth)
+    # Either way is enough: taking out the surroundings, or moving the block.
+    for params in (
+        solver.SolverParams(block_tries=0),
+        solver.SolverParams(improve_reach=(), block_gain=5.0),
+    ):
+        result = solver.improve(start, params)
+        assert result.board.cells == truth
+        assert {s.cell for s in result.steps} == set(truth)
 
 
 def swapped_situation():
