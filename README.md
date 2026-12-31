@@ -10,6 +10,9 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   squares).
 - **Removing the cut edges:** a scan also shows the slanted edge of the cardboard. Its width is measured,
   whatever the scanner, and removed from outlines and images (geometric model of slant and parallax).
+- **Frayed cuts:** fibres and flakes that stick out of a piece are cut off (morphological opening). If the
+  cut is frayed all around, the edge of the print can be found by its colour instead (colour histograms,
+  dynamic programming).
 - **Recognizing the sides:** corners, tabs, blanks and straight edges.
 - **Matching the shapes:** every tab is compared with every blank (shape descriptors for a
   pre-selection, then ICP).
@@ -28,8 +31,14 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   (SIFT, RANSAC), and for pieces with little texture by comparison with every cell (normalized cross-correlation).
 - **Checking the picture after the shape:** a piece that fits its neighbours by shape is also rated by how
   well it fits the reference at that very place.
-- **Solving:** always the most certain cell next, with lookahead; doubtful regions are taken out and
-  filled again.
+- **Building islands:** certain seams that form closed loops give the first groups of pieces. Two islands are
+  joined if all seams between them together speak for it, and laid on the grid with the help of the
+  reference image and the straight sides.
+- **Filling the gaps:** always the most certain cell next. Doubtful regions are taken out and filled again,
+  and pieces are exchanged or moved if that fits better. If the islands do not cover enough of the puzzle,
+  it is solved from the reference image or a corner, with lookahead.
+- **Telling pieces of the same shape apart:** at the end they are compared directly, by the reference image
+  and by the colour step across their seams. Without any picture on them nobody can tell, and either way fits.
 - **Missing pieces are allowed:** their cells stay empty instead of being filled with wrong pieces.
 - **Special cases:** plain margins without any picture, and sections of a puzzle that is built in parts.
 - **Building together:** you confirm or reject proposals in a graphical interface, and the solver takes
@@ -37,6 +46,7 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
 
 The rest of this page is the user guide:
 
+- [Limitations](#limitations)
 - [Quick start](#quick-start)
 - [Scanning](#scanning)
 - [puzzle.toml](#puzzletoml)
@@ -46,6 +56,16 @@ The rest of this page is the user guide:
 - [Files](#files)
 - [Development](#development)
 - [License](#license)
+
+## Limitations
+
+- **Calibrated with only a few puzzles:** five so far, from 24 pieces up to a part of the Ravensburger
+  *Historical World Maps* with 18000 pieces. Other pictures, cuts, cardboards or scanners may need
+  different settings, see [puzzle.toml](#puzzletoml) and [Cut edges](#cut-edges).
+- **The graphical interface is largely untested.**
+
+We recommend leaving the configuration to an AI coding agent: let it read this page, run the steps, look
+at their output and the pictures of `--debug` and `rim`, and adjust `puzzle.toml`.
 
 ## Quick start
 
