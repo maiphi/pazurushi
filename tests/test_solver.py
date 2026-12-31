@@ -517,6 +517,9 @@ def test_improve_moves_a_shifted_block() -> None:
         result = solver.improve(start, params)
         assert result.board.cells == truth
         assert {s.cell for s in result.steps} == set(truth)
+        # Only movements of whole blocks are reported.
+        assert bool(result.moved) == (params.block_tries > 0)
+    assert result.moved[0].gain >= 5.0 and result.moved[0].start != result.moved[0].end
 
 
 def swapped_situation():

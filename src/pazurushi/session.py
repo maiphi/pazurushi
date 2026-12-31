@@ -236,8 +236,10 @@ class Resolver:
         fitter: assemble.SeamFitter,
         all_sides,
         recalibrate: calibrate.Recalibrator,
+        params: solver.SolverParams = PARAMS,
     ):
         self._board = board
+        self._params = params
         self._sides = all_sides
         self._llr = board.table.values
         self._fitter = fitter
@@ -250,7 +252,7 @@ class Resolver:
         llr = self._recalibrate.values(confirmed.pairs())
         self._board.table.set_values(self._llr if llr is None else llr)
         result = solver.resolve(
-            self._board, request.steps, request.confirmed, request.rejected, PARAMS
+            self._board, request.steps, request.confirmed, request.rejected, self._params
         )
         layout = assemble.layout(result.board, self._fitter.seams(result.board), self._sides)
         return Update(result.steps, layout, llr)
@@ -681,9 +683,10 @@ def open_workspace(puzzle: Puzzle, use_reference: bool = True) -> Workspace:
     session = Session(board, steps, log, all_sides, stored.margin)
     fitter = assemble.SeamFitter(pieces, all_sides)
     session.fit(fitter)
+    params = PARAMS if puzzle.solve.blocks else replace(PARAMS, block_tries=0)
     return Workspace(
         puzzle,
         session,
         {p.id: p for p in pieces},
-        (session.base, fitter, all_sides, recalibrate),
+        (session.base, fitter, all_sides, recalibrate, params),
     )

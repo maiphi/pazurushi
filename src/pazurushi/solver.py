@@ -101,6 +101,18 @@ class Result:
     shift: tuple[int, int] = (0, 0)
     # By how much the total LLR beats the solution with the second best shift.
     shift_lead: float | None = None
+    # Blocks of pieces that were moved as a whole.
+    moved: list["MovedBlock"] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class MovedBlock:
+    pieces: int
+    # Cell of one of the pieces before and after.
+    start: Cell
+    end: Cell
+    # Gain in total LLR.
+    gain: float
 
 
 @dataclass(frozen=True)
@@ -128,7 +140,7 @@ class SolverParams:
     # bad seams at its border.
     improve_reach: tuple[int, ...] = (1, 2)
     # At last, whole blocks of pieces are moved (``displaced``), starting this many cells around
-    # seams below the lower threshold. So many of the most promising movements are tried.
+    # seams below the lower threshold. So many of the most promising movements are tried (0: none).
     block_reach: int = 2
     block_tries: int = 20
     # Lowest gain in total LLR. The right movements on a map of 4560 pieces gained 44 or more,
@@ -1007,6 +1019,8 @@ def improve(
         return _apply_exchange(result, new, params, constraints) if new else None
 
     def move_block() -> Result | None:
+        if params.block_tries <= 0:
+            return None
         doubtful = near_changes(doubtful_cells(result.board, params.improve_below[-1], gaps))
         cells = grown(result.board, doubtful, params.block_reach)
         found = displaced.moves(result.board, cells, constraints.locked, constraints.excluded)
@@ -1014,7 +1028,10 @@ def improve(
             new = _with_block(result, move, params, constraints)
             (count, llr), (old_count, old_llr) = quality(new.board), quality(result.board)
             if count >= old_count and llr >= old_llr + params.block_gain:
-                return new
+                end, placement = min(move.placements.items(), key=lambda item: item[0])
+                start = result.board.where[placement.piece]
+                block = MovedBlock(len(move.placements), start, end, llr - old_llr)
+                return replace(new, moved=[*result.moved, block])
         return None
 
     if not params.improve_below:

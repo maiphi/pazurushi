@@ -75,6 +75,7 @@ def test_reference_excluded_from_scans(puzzle_dir: Path) -> None:
         ("[matching]\nborder = 1\n", "invalid value"),
         ("[solve]\nisland = true\n", "unknown key 'island'"),
         ("[solve]\nmin_share = -0.5\n", "invalid value"),
+        ("[solve]\nblocks = 0\n", "invalid value"),
     ],
 )
 def test_load_invalid(puzzle_dir: Path, extra: str, message: str) -> None:

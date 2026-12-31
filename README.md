@@ -73,6 +73,8 @@ The rest of this page is the user guide:
 - **A flatbed scanner is needed:** the shapes are compared to within a few hundredths of a millimetre, so the
   scans have to be largely free of distortion. Photos are not: perspective and lens change the shapes
   depending on where a piece lies.
+- **The graphical interface only assists you in building the puzzle by hand** for now. One for solving
+  a puzzle completely, from the scans on, is planned for the future.
 - **The graphical interface is largely untested.**
 
 We recommend leaving the configuration to an AI coding agent: let it read this page, run the steps, look
@@ -153,6 +155,7 @@ cut off and its rows or columns are counted wrong. The remaining pieces are fill
 |---|---|
 | `islands` | `false`: start from the reference image or from a corner instead. |
 | `min_share` | Share of the pieces the islands must bring to their place. With less, `solve` starts over from the reference image or a corner. Default: 0.5. |
+| `blocks` | `false`: do not move whole blocks of pieces that ended up some cells off. `solve` prints which blocks it moved and by how much the solution got better. |
 | `twins` | `false`: do not compare pieces of the same shape, or badly fitting ones, directly at the end. |
 
 ## Commands

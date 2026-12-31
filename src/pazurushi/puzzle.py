@@ -75,6 +75,8 @@ class SolveSettings:
     # Share of the pieces the islands must bring to their place; otherwise the solver starts over
     # from the reference or a corner.
     min_share: float = 0.5
+    # Move whole blocks of pieces that ended up some cells off (``displaced``).
+    blocks: bool = True
     # Compare twins directly at the end (``twin_choice``).
     twins: bool = True
 
@@ -321,6 +323,7 @@ scans = [{scan_list}]
 # [solve]
 # islands = true   # start from groups of pieces that certainly belong together
 # min_share = 0.5  # share of the pieces these must place, otherwise start over from a corner
+# blocks = true    # move whole blocks of pieces that ended up some cells off
 # twins = true     # compare pieces of the same shape directly at the end
 """
     toml_path.write_text(text)

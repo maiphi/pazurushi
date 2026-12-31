@@ -968,6 +968,8 @@ def cmd_solve(args: argparse.Namespace) -> int:
         parts = ", ".join(f"{n} {kinds.get(f, f)}" for f, n in sorted(b.missing.items()) if n)
         print(f"missing   {missing} of {rows * cols} pieces ({parts})")
     params = solver.SolverParams(lookahead=args.method != "greedy")
+    if not pz.solve.blocks:
+        params = replace(params, block_tries=0)
     start = time.perf_counter()
     plain = frozenset() if prior is None else margin.find(pz, all_sides)
     built = None
@@ -1013,6 +1015,11 @@ def cmd_solve(args: argparse.Namespace) -> int:
             )
     else:
         result = solver.solve(b, params)
+    if pz.solve.blocks:
+        blocks = "; ".join(
+            f"{m.pieces} pieces from {m.start} to {m.end}, llr {m.gain:+.1f}" for m in result.moved
+        )
+        print(f"blocks    {len(result.moved)} moved{': ' if blocks else ''}{blocks}")
     if pz.solve.twins:
         result = settle_misplaced(pz, all_sides, result, params)
         result = settle_twins(pz, all_sides, result, params)
