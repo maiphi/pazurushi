@@ -33,6 +33,7 @@ import numpy as np
 
 from pazurushi import sides as sides_mod
 from pazurushi.calibrate import PairScore
+from pazurushi.puzzle import Puzzle, PuzzleError
 from pazurushi.sides import PieceSides
 
 TOP, RIGHT, BOTTOM, LEFT = 0, 1, 2, 3
@@ -99,6 +100,19 @@ def grid_shapes(pieces: int, border_pieces: int) -> list[tuple[int, int]]:
     border pieces (corners and edges) is from the counted one; exact fits first."""
     shapes = [(r, pieces // r) for r in range(2, math.isqrt(pieces) + 1) if pieces % r == 0]
     return sorted(shapes, key=lambda s: abs(2 * (s[0] + s[1]) - 4 - border_pieces))
+
+
+def possible_frames(puzzle: Puzzle, all_sides: list[PieceSides]) -> list[Frame]:
+    """The grid from puzzle.toml, or those that the number of pieces allows, the most likely one
+    first and all of them lying (rows <= cols)."""
+    if puzzle.rows and puzzle.cols:
+        return [Frame(puzzle.rows, puzzle.cols, puzzle.border)]
+    # The nominal number of pieces: some may be missing.
+    count = max(puzzle.piece_count, len(all_sides))
+    shapes = grid_shapes(count, sum(ps.flats > 0 for ps in all_sides))
+    if not shapes:
+        raise PuzzleError(f"no grid for {count} pieces, check 'piece_count' in puzzle.toml")
+    return [Frame(rows, cols, puzzle.border) for rows, cols in shapes]
 
 
 DOUBT_UNIT = 1 << 50

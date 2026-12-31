@@ -29,7 +29,7 @@ import json
 import math
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -146,7 +146,8 @@ class Grid:
 @dataclass
 class Localization:
     scale: float
-    grid: Grid | None
+    frame: board_mod.Frame
+    grid: Grid
     placements: dict[str, Placement]
     warnings: list[str]
     # Pieces without a placement: no cell clearly fits best, or it is masked in the reference.
@@ -168,20 +169,6 @@ def read_image(path: Path) -> tuple[np.ndarray, np.ndarray | None] | None:
     if raw.ndim != 3 or raw.shape[2] != 4:
         return image, None
     return image, (raw[:, :, 3] > 0).astype(np.uint8) * 255
-
-
-def masked_share(corners: np.ndarray, visible: np.ndarray) -> float:
-    """Share of a piece's corner rectangle on masked pixels. Area beyond the reference border
-    does not count as masked: cropped references are handled by the grid."""
-    lo = np.floor(corners.min(axis=0)).astype(int)
-    hi = np.ceil(corners.max(axis=0)).astype(int) + 1
-    quad = np.zeros((hi[1] - lo[1], hi[0] - lo[0]), np.uint8)
-    cv2.fillPoly(quad, [np.round(corners - lo).astype(np.int32)], 1)
-    h, w = visible.shape
-    x0, y0 = np.clip(lo, 0, (w, h))
-    x1, y1 = np.clip(hi, 0, (w, h))
-    inside = quad[y0 - lo[1] : y1 - lo[1], x0 - lo[0] : x1 - lo[0]] > 0
-    return float((inside & (visible[y0:y1, x0:x1] == 0)).sum() / quad.sum())
 
 
 # --- features --------------------------------------------------------------------------------
@@ -758,21 +745,24 @@ def locate(
                 continue
         weak.append(pid)
 
-    grid = None
-    if puzzle.rows and puzzle.cols:
-        grid, grid_warnings = fit_grid(
-            list(placements.values()),
-            sides_by_id,
-            board_mod.Frame(puzzle.rows, puzzle.cols, puzzle.border),
-        )
-        warnings += grid_warnings
+    frames = board_mod.possible_frames(puzzle, all_sides)[:1]
+    if not puzzle.rows:
+        # The picture shows whether the puzzle stands or lies.
+        frames.append(board_mod.Frame(frames[0].cols, frames[0].rows, puzzle.border))
+    fitted = []
+    for frame in frames:
+        grid, grid_warnings = fit_grid(list(placements.values()), sides_by_id, frame)
         assign_cells(placements, grid)
-    else:
-        warnings.append("rows/cols not set in puzzle.toml: no grid cells")
+        inside = sum(frame.contains(p.cell) for p in placements.values())
+        fitted.append((inside, frame, grid, grid_warnings))
+    _, frame, grid, grid_warnings = max(fitted, key=lambda f: f[0])
+    warnings += grid_warnings
+    assign_cells(placements, grid)
+    puzzle = replace(puzzle, rows=frame.rows, cols=frame.cols)
 
     unlocated = sorted(plain)
     cell_fits = None
-    if weak and grid is not None:
+    if weak:
         found, cell_fits = locate_in_cells(
             puzzle,
             [sides_by_id[pid] for pid in weak],
@@ -787,41 +777,13 @@ def locate(
             p.inliers = fits[pid][1]
         placements |= found
         unlocated += [pid for pid in weak if pid not in found]
-    elif weak:
-        # Normalized correlation on the reference resampled to the piece scale.
-        resized = cv2.resize(
-            reference, None, fx=1 / scale, fy=1 / scale, interpolation=cv2.INTER_AREA
-        )
-        # The reference shows no seams, so pieces without texture have no outline to search for.
-        gt_params = groundtruth.GroundTruthParams(min_texture=0.0)
-        poses = groundtruth.locate_pieces(
-            puzzle.pieces_dir, [sides_by_id[pid] for pid in weak], resized, gt_params
-        )
-        for pid in weak:
-            ps = sides_by_id[pid]
-            pose = poses[pid]
-            center = ps.corners.mean(axis=0)
-            rot = groundtruth.rotation(pose.angle_deg)
-            # Pose (piece scale) -> reference: crop point p maps to scale * (R (p - c) + pos).
-            m = np.hstack(
-                [scale * rot, (scale * (np.asarray(pose.position) - rot @ center))[:, None]]
-            )
-            p = _placement_from_transform(pid, ps, m, "ncc", fits[pid][1], pose.score)
-            if visible is not None and masked_share(p.corners, visible) > params.max_masked:
-                unlocated.append(pid)
-            else:
-                placements[pid] = p
 
-    if grid is not None:
-        outside = [
-            p.id
-            for p in placements.values()
-            if p.cell and not (0 <= p.cell[0] < puzzle.rows and 0 <= p.cell[1] < puzzle.cols)
-        ]
-        if outside:
-            warnings.append(f"{len(outside)} pieces outside the grid: {', '.join(sorted(outside))}")
+    outside = [p.id for p in placements.values() if not frame.contains(p.cell)]
+    if outside:
+        warnings.append(f"{len(outside)} pieces outside the grid: {', '.join(sorted(outside))}")
     return Localization(
         scale=scale,
+        frame=frame,
         grid=grid,
         placements=placements,
         warnings=warnings,
@@ -896,9 +858,8 @@ def save(puzzle: Puzzle, loc: Localization) -> Path:
         "version": FORMAT_VERSION,
         "reference": puzzle.reference.name if puzzle.reference else None,
         "scale": loc.scale,
-        "grid": None
-        if loc.grid is None
-        else {
+        "frame": [loc.frame.rows, loc.frame.cols],
+        "grid": {
             "angle_deg": loc.grid.angle_deg,
             "width": loc.grid.width,
             "height": loc.grid.height,
@@ -929,6 +890,15 @@ def save(puzzle: Puzzle, loc: Localization) -> Path:
     else:
         np.savez_compressed(cells, ids=np.array(list(loc.fits.row), str), llr=loc.fits.llr)
     return path
+
+
+def stored_shape(puzzle: Puzzle) -> tuple[int, int] | None:
+    """Rows and columns of the grid that the pieces were located in, if known."""
+    path = puzzle.work_dir / REFERENCE_FILE
+    if not path.exists():
+        return None
+    shape = json.loads(path.read_text()).get("frame")
+    return tuple(shape) if shape else None
 
 
 def _load_fits(puzzle: Puzzle, pieces: dict) -> board_mod.CellFits | None:
@@ -1000,29 +970,28 @@ def write_debug(
     """Reference with the grid and every placement: green = features, orange = correlation,
     red = wrong cell (with ground truth)."""
     img = (reference.astype(np.float32) * 0.6).astype(np.uint8)
-    if loc.grid is not None and puzzle.rows and puzzle.cols:
-        for r in range(puzzle.rows + 1):
-            a = loc.grid.cell_center(r, 0) - 0.5 * loc.grid.width * loc.grid.axes[0]
-            a -= 0.5 * loc.grid.height * loc.grid.axes[1]
-            b = a + puzzle.cols * loc.grid.width * loc.grid.axes[0]
-            cv2.line(
-                img,
-                tuple(np.round(a).astype(int)),
-                tuple(np.round(b).astype(int)),
-                (255, 255, 0),
-                1,
-            )
-        for c in range(puzzle.cols + 1):
-            a = loc.grid.cell_center(0, c) - 0.5 * loc.grid.width * loc.grid.axes[0]
-            a -= 0.5 * loc.grid.height * loc.grid.axes[1]
-            b = a + puzzle.rows * loc.grid.height * loc.grid.axes[1]
-            cv2.line(
-                img,
-                tuple(np.round(a).astype(int)),
-                tuple(np.round(b).astype(int)),
-                (255, 255, 0),
-                1,
-            )
+    for r in range(loc.frame.rows + 1):
+        a = loc.grid.cell_center(r, 0) - 0.5 * loc.grid.width * loc.grid.axes[0]
+        a -= 0.5 * loc.grid.height * loc.grid.axes[1]
+        b = a + loc.frame.cols * loc.grid.width * loc.grid.axes[0]
+        cv2.line(
+            img,
+            tuple(np.round(a).astype(int)),
+            tuple(np.round(b).astype(int)),
+            (255, 255, 0),
+            1,
+        )
+    for c in range(loc.frame.cols + 1):
+        a = loc.grid.cell_center(0, c) - 0.5 * loc.grid.width * loc.grid.axes[0]
+        a -= 0.5 * loc.grid.height * loc.grid.axes[1]
+        b = a + loc.frame.rows * loc.grid.height * loc.grid.axes[1]
+        cv2.line(
+            img,
+            tuple(np.round(a).astype(int)),
+            tuple(np.round(b).astype(int)),
+            (255, 255, 0),
+            1,
+        )
     wrong = wrong or set()
     for p in loc.placements.values():
         color = (0, 0, 255) if p.id in wrong else (0, 220, 0) if p.confident else (0, 160, 255)

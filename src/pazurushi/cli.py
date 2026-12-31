@@ -749,7 +749,7 @@ def cmd_locate(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from pazurushi import groundtruth, margin, reference, sides
+    from pazurushi import board, groundtruth, margin, reference, sides
 
     pz = puzzle.load(args.puzzle_dir)
     if pz.reference is None:
@@ -784,18 +784,19 @@ def cmd_locate(args: argparse.Namespace) -> int:
     if loc.fits:
         print(f"cells     {len(loc.fits.row)} pieces compared with every cell")
     print(f"scale     {loc.scale:.4f} (reference px per scan px)")
-    if loc.grid:
-        g = loc.grid
-        print(
-            f"grid      cell {g.width:.1f} x {g.height:.1f} px, angle {g.angle_deg:.2f} deg, "
-            f"origin from border pieces: columns {g.from_border[0]}, rows {g.from_border[1]}"
-        )
+    if not pz.rows:
+        print_derived_grid(loc.frame, board.possible_frames(pz, all_sides)[1:], all_sides)
+    g = loc.grid
+    print(
+        f"grid      cell {g.width:.1f} x {g.height:.1f} px, angle {g.angle_deg:.2f} deg, "
+        f"origin from border pieces: columns {g.from_border[0]}, rows {g.from_border[1]}"
+    )
     for warning in loc.warnings:
         print(f"warning   {warning}")
     path = reference.save(pz, loc)
 
     wrong: set[str] = set()
-    if (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists() and loc.grid:
+    if (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists():
         ev = reference.evaluate(loc, groundtruth.load(pz))
         print(
             f"truth     cell {ev.cell}/{ev.pieces} ({ev.cell / ev.pieces:.1%}), "
@@ -920,6 +921,15 @@ def settle_twins(pz, all_sides, result, params):
     return solver.exchanged(result, new, params)
 
 
+def print_derived_grid(frame, others, all_sides) -> None:
+    border_pieces = sum(ps.flats > 0 for ps in all_sides)
+    listed = ", ".join(f"{f.rows} x {f.cols}" for f in others[:3]) or "none"
+    print(
+        f"grid      {frame.rows} x {frame.cols} from {border_pieces} border pieces "
+        f"(other: {listed}); set rows and cols in puzzle.toml if this is wrong"
+    )
+
+
 def cmd_solve(args: argparse.Namespace) -> int:
     import time
 
@@ -943,20 +953,14 @@ def cmd_solve(args: argparse.Namespace) -> int:
     all_sides = sides.load(pz)
     scores = calibrate.load_scores(pz)
     labels = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE).labels
-    if pz.rows:
-        rows, cols = pz.rows, pz.cols
-    else:
-        border_pieces = sum(ps.flats > 0 for ps in all_sides)
-        # The nominal number of pieces: some may be missing.
-        count = max(pz.piece_count, len(all_sides))
-        shapes = board.grid_shapes(count, border_pieces)
-        if not shapes:
-            print(f"error: no grid for {count} pieces", file=sys.stderr)
-            return 1
-        rows, cols = shapes[0]
-        others = ", ".join(f"{r} x {c}" for r, c in shapes[1:4])
-        print(f"grid      {rows} x {cols} from {border_pieces} border pieces (other: {others})")
-    frame = board.Frame(rows, cols, pz.border)
+    frames = board.possible_frames(pz, all_sides)
+    frame = frames[0]
+    if not pz.rows:
+        # The same grid as in ``locate``, which knows from the picture whether it stands or lies.
+        if not args.no_reference and reference.stored_shape(pz) == (frame.cols, frame.rows):
+            frame = board.Frame(frame.cols, frame.rows, pz.border)
+        print_derived_grid(frame, frames[1:], all_sides)
+    rows, cols = frame.rows, frame.cols
     try:
         prior = None if args.no_reference else reference.load_prior(pz, frame)
     except ValueError as e:

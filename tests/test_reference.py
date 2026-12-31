@@ -64,19 +64,6 @@ def test_read_image_splits_alpha(tmp_path: Path) -> None:
     assert reference.read_image(tmp_path / "missing.png") is None
 
 
-def test_masked_share() -> None:
-    visible = np.full((100, 100), 255, np.uint8)
-    visible[:, :50] = 0
-    square = np.array([[0, 0], [40, 0], [40, 40], [0, 40]], np.float64)
-    assert reference.masked_share(square + (5, 5), visible) == 1.0
-    assert reference.masked_share(square + (55, 5), visible) == 0.0
-    assert abs(reference.masked_share(square + (30, 5), visible) - 0.5) < 0.03
-    # Beyond the border counts as visible, on every side and fully outside.
-    assert abs(reference.masked_share(square + (-20, 5), visible) - 0.5) < 0.03
-    assert reference.masked_share(square + (200, 200), visible) == 0.0
-    assert reference.masked_share(square + (-200, 5), visible) == 0.0
-
-
 def test_pieces_on_masked_areas_stay_unlocated(tmp_path: Path) -> None:
     pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
     # Hide one piece completely, but keep its motif below the mask: without the mask it is found.
