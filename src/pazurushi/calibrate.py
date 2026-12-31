@@ -19,7 +19,8 @@ statistics, which are stored with the model.
 Without ground truth the model is fitted on pseudo-labels (self-calibration, see
 ``self_calibrate``): every side has exactly one partner, so a pair that is the clear best for
 both of its sides is taken as true and all other candidates of those two sides as wrong. On
-3x24_1 and 150 this reproduces the ground-truth model (labels 100 % precise, weights within 0.3).
+puzzles of 24 and 150 pieces this reproduces the ground-truth model (labels 100 % precise, weights
+within 0.3).
 """
 
 from collections import defaultdict
@@ -38,7 +39,7 @@ MODEL_FILE = "model.json"
 # 2: geometry score in mm, 3: learned profile and loops, one list per field
 FORMAT_VERSION = 3
 
-# Features used by the model. Geometry score and MGC were the best pair on 3x24_1 (leave-one-
+# Features used by the model. Geometry score and MGC were the best pair on 24 pieces (leave-one-
 # tab-out: all true pairs ranked first, true and wrong pairs separated by a global threshold);
 # adding the colour difference or splitting the geometry score changed nothing.
 DEFAULT_FEATURES = ("geo", "mgc")

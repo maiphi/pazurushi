@@ -21,7 +21,7 @@ MAX_DISTANCE = 12.0
 MIN_SHARE = 0.95
 # Share of the pieces with a flat side that must be plain for the puzzle to have a margin.
 MIN_FLAT_PIECES = 0.7
-# Width of the cut-edge fringe that is ignored, as for the colour strips (``color``).
+# Width of the outermost part of a piece that is ignored: rests of the cut edge, worn corners.
 FRINGE_MM = 0.8
 
 

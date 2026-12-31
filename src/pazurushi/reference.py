@@ -58,8 +58,8 @@ class ReferenceParams:
     ratio: float = 0.8
     # RANSAC reprojection threshold in reference pixels.
     ransac_px: float = 4.0
-    # Pieces with at least this many inliers are located by their features alone. On 3x24_1 and
-    # 150 every piece with >= 5 inliers was correct; wrong ones had 2-3.
+    # Pieces with at least this many inliers are located by their features alone. On puzzles
+    # of 24 and 150 pieces all with >= 5 inliers were correct; wrong ones had 2-3.
     min_inliers: int = 8
     # Fits with fewer inliers (down to weak_inliers) are accepted only if their scale and angle
     # agree with the confident fits: a random fit rarely does. Pieces cut off by the reference
@@ -175,6 +175,37 @@ def read_image(path: Path) -> tuple[np.ndarray, np.ndarray | None] | None:
 
 def _sift() -> cv2.SIFT:
     return cv2.SIFT_create()
+
+
+# SIFT needs about 250 bytes per pixel. The reference is searched in tiles of this size (px) that
+# overlap by this much on every side, more than the features of a piece extend. Multiples of a
+# power of two, so that the reduced images inside SIFT have the same pixels as for the whole image.
+TILE = 1536
+TILE_OVERLAP = 256
+
+
+def image_features(
+    gray: np.ndarray, visible: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Positions (N, 2) and descriptors of the features of a large image."""
+    points, descriptors = [], []
+    height, width = gray.shape
+    for y in range(0, height, TILE):
+        for x in range(0, width, TILE):
+            y0, x0 = max(y - TILE_OVERLAP, 0), max(x - TILE_OVERLAP, 0)
+            window = np.s_[y0 : y + TILE + TILE_OVERLAP, x0 : x + TILE + TILE_OVERLAP]
+            mask = None if visible is None else visible[window]
+            keypoints, found = _sift().detectAndCompute(gray[window], mask)
+            if found is None:
+                continue
+            at = np.array([k.pt for k in keypoints], np.float64) + (x0, y0)
+            # Each feature belongs to one tile. At the edges of the image nothing is left out.
+            own = np.all((at >= (x, y)) & (at < (x + TILE, y + TILE)), axis=1)
+            points.append(at[own])
+            descriptors.append(found[own])
+    if not points:
+        return np.zeros((0, 2)), None
+    return np.concatenate(points), np.concatenate(descriptors)
 
 
 def _piece_mask(crop_bgra: np.ndarray, erode_px: int) -> np.ndarray:
@@ -424,8 +455,8 @@ class CellModel:
     correlation of plain pieces is mostly noise. Cells taken by pieces located by features are
     unlikely (``free``), and with probability ``doubt`` the correlation says nothing at all.
 
-    The values suit 300-dino and 1000 alike. Fitting them on the pieces located by features made
-    the model overconfident: those have more texture than the pieces it is used for.
+    The values suit puzzles of 300 and 1000 pieces alike. Fitting them on the pieces located by
+    features made the model overconfident: those have more texture than the pieces it is used for.
     """
 
     weight: float = 30.0
@@ -704,10 +735,9 @@ def locate(
     warnings = []
 
     gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
-    keypoints, descriptors = _sift().detectAndCompute(gray, visible)
-    if descriptors is None or len(keypoints) < 2:  # the two nearest ones are compared
+    ref_points, descriptors = image_features(gray, visible)
+    if descriptors is None or len(ref_points) < 2:  # the two nearest ones are compared
         raise ValueError("no features in the reference image")
-    ref_points = np.array([k.pt for k in keypoints], np.float64)
     ids = [ps.id for ps in all_sides if ps.id not in plain]
     args = (puzzle.pieces_dir, ref_points, descriptors, params)
     found = workers.in_workers(
@@ -931,8 +961,8 @@ def _load_fits(puzzle: Puzzle, pieces: dict) -> board_mod.CellFits | None:
 @dataclass(frozen=True)
 class PriorParams:
     """Reliability (probability that cell and rotation are right) per kind of fit. There was
-    no wrong SIFT fit on 3x24_1 and 150 (174 pieces), so the values are cautious guesses;
-    the 1000 piece map had none either (709 pieces). Correlation fits bring their own probability
+    no wrong SIFT fit on puzzles of 24, 150 and 1000 pieces (883 fits), so the values are
+    cautious guesses. Correlation fits bring their own probability
     (``Placement.reliability``)."""
 
     sift: float = 0.99

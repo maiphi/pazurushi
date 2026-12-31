@@ -19,7 +19,8 @@ Features per pair (lower = more compatible):
   blank -> tab), mean squared Mahalanobis distance per correspondence.
 
 A third candidate, the distance between seam colours extrapolated linearly from both sides, was
-dropped: the extrapolation amplifies noise (top-1 90-96 % on 3x24_1 vs. 97-100 % for the others).
+dropped: the extrapolation amplifies noise (top-1 90-96 % on 24 pieces vs. 97-100 % for the
+others).
 """
 
 import math
@@ -42,9 +43,10 @@ FEATURES = ("diff", "mgc")
 
 @dataclass(frozen=True)
 class ColorParams:
-    # Strip depths inside the contour (mm): the first lies just beyond the cut-edge fringe, the
-    # second gives the gradient. Chosen on 3x24_1 (100 dpi) and 150 (150 dpi): 0.5-0.85 mm for
-    # the first and 1.2-1.5 mm for the second are equally good; 0.5 mm at 150 dpi is too shallow.
+    # Strip depths inside the contour (mm): the first lies just beyond the fringe of the cut edge,
+    # the second gives the gradient. (0.5, 1.1) finds the right partner more often by colour alone
+    # (54 -> 65 % of the sides on 1000 pieces) but gave a worse solution of 4560 pieces without a
+    # reference (4520 instead of 4556 right), so it is not used.
     depths_mm: tuple[float, float] = (0.7, 1.3)
     # Sample spacing along the contour (px).
     step_px: float = 1.0
