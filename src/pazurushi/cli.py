@@ -192,12 +192,49 @@ def cmd_sides(args: argparse.Namespace) -> int:
     return 0
 
 
+def adopt_solution(pz: puzzle.Puzzle, path: Path) -> int:
+    """A solution that was checked by eye becomes the ground truth."""
+    from pazurushi import assemble, board, groundtruth, margin, segment, sides, solver, twins
+
+    stored = solver.load(pz, path)
+    pieces = segment.load(pz)
+    all_sides = sides.load(pz)
+    b = board.Board.create(stored.frame, all_sides, [])
+    for step in stored.steps:
+        b.place(step.cell, step.placement)
+    seams = assemble.solution_seams(b, pieces, all_sides)
+    layout = assemble.layout(b, seams, all_sides)
+    # Twins without any motif are the same piece for everyone.
+    blank = margin.find(pz, all_sides, margin.BLANK_SHARE)
+    same = twins.find(pieces, all_sides).of if blank else {}
+    same = {
+        pid: kept
+        for pid, others in same.items()
+        if pid in blank and (kept := {q: turn for q, turn in others.items() if q in blank})
+    }
+    solution = groundtruth.from_layout(b, layout, all_sides, same)
+    out = groundtruth.save(pz, solution, [], [])
+    residuals = sorted(pz.px_to_mm(r) for r in layout.residuals.values())
+    print(f"adopted   {len(solution.poses)} pieces, {len(solution.pairs)} seams from {path}")
+    if residuals:
+        print(
+            f"seams     residual median {residuals[len(residuals) // 2]:.2f} mm, "
+            f"max {residuals[-1]:.2f} mm"
+        )
+    if same:
+        print(f"twins     {len(same)} plain pieces cannot be told apart from their twins")
+    print(f"written   {out}")
+    return 0
+
+
 def cmd_groundtruth(args: argparse.Namespace) -> int:
     import numpy as np
 
     from pazurushi import groundtruth, mosaic, segment, sides
 
     pz = puzzle.load(args.puzzle_dir)
+    if args.solution:
+        return adopt_solution(pz, args.solution)
     images = args.image or groundtruth.default_images(pz)
     if not images:
         print(f"error: no images in {pz.ground_truth_dir}", file=sys.stderr)
@@ -746,8 +783,9 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
     wrong = None
     if (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists():
-        truth = board.truth_board(b, groundtruth.load(pz))
-        ev = solver.evaluate(result, truth)
+        solution = groundtruth.load(pz)
+        truth = board.truth_board(b, solution)
+        ev = solver.evaluate(result, truth, solution.interchangeable)
         wrong = ev.wrong_cells
         print(
             f"truth     seams {ev.true_seams}/{ev.seams} correct ({ev.truth_seams} true seams), "
@@ -885,6 +923,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help="resolution of the assembled scans, resampled to the puzzle's dpi "
         "(default: from image metadata)",
+    )
+    p.add_argument(
+        "--solution",
+        type=Path,
+        metavar="FILE",
+        help="take over a solution written by 'solve' and checked by eye instead of scans",
     )
     p.add_argument("--debug", action="store_true", help="write ground_truth/debug/solution.png")
     p.set_defaults(func=cmd_groundtruth, uses_pieces=True)

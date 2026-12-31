@@ -21,6 +21,8 @@ matching. Grid cells are derived from the neighbour graph afterwards.
 Pieces that contradict the grid (two on one cell, tab on tab, no connection) are taken out and
 assigned to the cells left empty, see ``repair``. This concerns pieces without texture.
 
+A solution that has been checked can become the ground truth as well (``from_layout``).
+
 A pose maps crop coordinates p of a piece to assembled coordinates:
 ``R(angle_deg) @ (p - center) + position``, with R rotating counter-clockwise on screen (OpenCV
 convention) and center the mean of the piece's 4 refined corners.
@@ -29,7 +31,7 @@ convention) and center the mean of the piece's 4 refined corners.
 import json
 import math
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -39,6 +41,8 @@ from scipy.spatial import cKDTree
 
 from pazurushi import sides as sides_mod
 from pazurushi import workers
+from pazurushi.assemble import Layout
+from pazurushi.board import Board
 from pazurushi.images import image_info
 from pazurushi.puzzle import IMAGE_SUFFIXES, Puzzle
 from pazurushi.segment import DEBUG_DIR, Piece
@@ -95,6 +99,8 @@ class Solution:
     # Grid cell (row, col) per piece, if the neighbour graph forms a consistent grid.
     cells: dict[str, tuple[int, int]]
     warnings: list[str]
+    # Pieces that nobody can tell apart, as in ``twins.Twins.of``: same shape and no motif.
+    interchangeable: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 def rotation(angle_deg: float) -> np.ndarray:
@@ -534,6 +540,41 @@ def solve(
     return Solution(poses=poses, pairs=pairs, cells=cells, warnings=warnings)
 
 
+def from_layout(
+    board: Board,
+    layout: Layout,
+    all_sides: list[PieceSides],
+    interchangeable: dict[str, dict[str, int]] | None = None,
+) -> Solution:
+    """Ground truth from a checked solution, for puzzles too large to be scanned when finished:
+    the poses come from fitting the seams (``assemble.layout``)."""
+    poses = {}
+    for ps in all_sides:
+        if ps.id not in layout.poses:
+            continue
+        m = layout.poses[ps.id].matrix()
+        corners = ps.corners @ m[:2, :2].T + m[:2, 2]
+        poses[ps.id] = Pose(
+            id=ps.id,
+            position=tuple(corners.mean(axis=0).tolist()),
+            # The layout has matrix angles, a pose turns counter-clockwise on screen.
+            angle_deg=-math.degrees(layout.poses[ps.id].angle),
+            score=1.0,
+            corners=corners,
+        )
+    pairs = set()
+    for a, b in board.pairs():
+        (pa, i), (pb, j) = (key.rsplit("/", 1) for key in (a, b))
+        pairs.add(tuple(sorted([(pa, int(i)), (pb, int(j))])))
+    return Solution(
+        poses=poses,
+        pairs=sorted((a[0], a[1], b[0], b[1]) for a, b in pairs),
+        cells={pid: cell for pid, cell in board.where.items() if pid in poses},
+        warnings=[],
+        interchangeable=interchangeable or {},
+    )
+
+
 def seam_residuals(
     pieces: list[Piece], all_sides: list[PieceSides], solution: Solution
 ) -> dict[tuple[str, int, str, int], float]:
@@ -615,8 +656,10 @@ def save(
             for pid, pose in solution.poses.items()
         },
         "pairs": solution.pairs,
+        "interchangeable": solution.interchangeable,
     }
     path = puzzle.ground_truth_dir / SOLUTION_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc, indent=1))
     return path
 
@@ -645,7 +688,7 @@ def load(puzzle: Puzzle) -> Solution:
     }
     cells = {pid: tuple(e["cell"]) for pid, e in doc["pieces"].items() if e["cell"] is not None}
     pairs = [tuple(p) for p in doc["pairs"]]
-    return Solution(poses=poses, pairs=pairs, cells=cells, warnings=[])
+    return Solution(poses, pairs, cells, [], doc.get("interchangeable", {}))
 
 
 # --- debug output ----------------------------------------------------------------------------

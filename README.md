@@ -114,7 +114,7 @@ All of them are called as `uv run pazurushi <command> data/<puzzle>`. `--help` l
 | `locate` | Finds the pieces in the reference image. Pieces without clear features are compared with every cell, and `solve` uses that to check whether a piece that fits by shape also fits the picture there. | `--debug` |
 | `solve` | Assembles the puzzle. | `--no-reference`, `--threshold`, `--debug` |
 | `gui` | Opens the graphical interface. | `--no-reference` if `solve` was run with it |
-| `groundtruth` | For tests: finds the pieces in scans of the finished puzzle, so that the other commands can report how often they are right. | `--image`, `--image-dpi`, `--debug` |
+| `groundtruth` | For tests: finds the pieces in scans of the finished puzzle, so that the other commands can report how often they are right. A solution of `solve` that you have checked by eye serves as well, if the puzzle is too large to be scanned in one piece. | `--image`, `--image-dpi`, `--solution FILE`, `--debug` |
 
 `--debug` writes pictures for checking a step. A side is written as piece and number (0 to 3),
 for example `1-04/0`.
@@ -257,7 +257,7 @@ after scans were added or replaced, the file no longer fits the puzzle.
 | `pieces/` | Images and outlines of the pieces, `sides.json` |
 | `work/` | Results of `match`, `score`, `locate` and `solve` |
 | `work/debug/`, `pieces/debug/` | Pictures for checking |
-| `ground_truth/` | Scans of the finished puzzle, for tests |
+| `ground_truth/` | Scans of the finished puzzle or a checked solution, for tests |
 | `session.jsonl` | What you have built. Cannot be recreated, so back it up. |
 
 Your scans are never changed or deleted. They may be anywhere in the puzzle directory, except in a

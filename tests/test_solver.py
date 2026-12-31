@@ -43,6 +43,29 @@ def test_noisy_scores_lower_confidence_and_are_evaluated() -> None:
         assert ev.confidence[ev.correct > 0].mean() >= ev.confidence[ev.correct == 0].mean()
 
 
+def test_exchanged_interchangeable_pieces_are_no_errors() -> None:
+    frame, kinds, scores, truth = logical_puzzle(4, 5, seed=3)
+    true_board = truth_board(frame, kinds, scores, truth)
+    a, b, c = (1, 1), (2, 3), (1, 3)
+    pa, pb, pc = truth[a], truth[b], truth[c]
+    # Side i of piece a is side i + turn of piece b.
+    twins = {pa.piece: {pb.piece: (pa.rotation - pb.rotation) % 4}}
+    twins[pb.piece] = {pa.piece: (pb.rotation - pa.rotation) % 4}
+
+    def result(cells):
+        # Only the comparison matters here, not whether the sides fit.
+        board = truth_board(frame, kinds, scores, cells)
+        steps = [solver.Step(k, p, 0.0, 1.0, []) for k, p in cells.items()]
+        return solver.Result(board, steps, "test")
+
+    exchanged = result(truth | {a: pb, b: pa})
+    assert solver.evaluate(exchanged, true_board).cells == 18
+    assert solver.evaluate(exchanged, true_board, twins).cells == 20
+    # Half of an exchange is wrong whatever the piece looks like.
+    cycle = result(truth | {a: pb, b: pc, c: pa})
+    assert solver.evaluate(cycle, true_board, twins).cells == 17
+
+
 def test_save_writes_every_placement(tmp_path) -> None:
     from pazurushi.puzzle import Puzzle
 

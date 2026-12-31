@@ -258,6 +258,7 @@ class Layout:
     centres: dict[Cell, np.ndarray]  # piece centres (mean of the corners) in the plane
     pitch: tuple[float, float]  # mean cell width and height, px
     placements: dict[Cell, Placement] = field(default_factory=dict)  # what was fitted
+    residuals: dict[tuple[str, str], float] = field(default_factory=dict)  # as in ``Assembly``
 
     def cell_centre(self, cell: Cell) -> np.ndarray:
         """Where a piece on the cell lies or would lie, judged by the placed neighbours."""
@@ -314,7 +315,7 @@ def layout(board: Board, seams: list[Seam], all_sides: list[PieceSides]) -> Layo
         axis = 0 if board.where[a][0] == board.where[b][0] else 1
         steps[axis].append(abs(centres[a][axis] - centres[b][axis]))
     pitch = tuple(float(np.median(v)) if v else side_length for v in steps)
-    out = Layout(poses, {}, pitch, dict(board.cells))
+    out = Layout(poses, {}, pitch, dict(board.cells), assembly.residuals)
     for group in groups:
         shift = np.mean([out._grid_centre(board.where[p]) - centres[p] for p in group], axis=0)
         for pid in group:

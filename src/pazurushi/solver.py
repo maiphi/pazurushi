@@ -43,6 +43,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import repeat
+from pathlib import Path
 
 import numpy as np
 
@@ -1370,7 +1371,50 @@ class Evaluation:
     wrong_cells: set[Cell]
 
 
-def evaluate(result: Result, truth: Board) -> Evaluation:
+def with_true_twins(
+    result: Result, truth: Board, interchangeable: dict[str, dict[str, int]]
+) -> Result:
+    """The result with interchangeable pieces (``groundtruth.Solution``) exchanged where that
+    makes them right, so that a choice nobody can make does not count as an error."""
+    renamed: dict[Cell, Placement] = {}
+    taken: set[str] = set()
+    turned = truth
+    for _ in range(4):
+        trial, used = {}, set()
+        for cell, p in result.board.cells.items():
+            true = turned.cells.get(cell)
+            if true is None or true == p:
+                continue
+            turn = interchangeable.get(p.piece, {}).get(true.piece)
+            # Side i of the piece is side i + turn of its twin.
+            if turn is not None and (p.rotation - turn) % 4 == true.rotation:
+                trial[cell] = true
+                used.add(p.piece)
+        if len(trial) > len(renamed):
+            renamed, taken = trial, used
+        turned = turned.rotated()
+    # Only complete exchanges: every piece that is put somewhere has to be free there.
+    while True:
+        bad = [
+            c for c, p in renamed.items() if p.piece in result.board.where and p.piece not in taken
+        ]
+        if not bad:
+            break
+        for c in bad:
+            taken.discard(result.board.cells[c].piece)
+            del renamed[c]
+    board = result.board.empty_copy()
+    for cell, p in result.board.cells.items():
+        board.place(cell, renamed.get(cell, p))
+    steps = [replace(s, placement=renamed.get(s.cell, s.placement)) for s in result.steps]
+    return replace(result, board=board, steps=steps)
+
+
+def evaluate(
+    result: Result, truth: Board, interchangeable: dict[str, dict[str, int]] | None = None
+) -> Evaluation:
+    if interchangeable:
+        result = with_true_twins(result, truth, interchangeable)
     true = seams(truth)
     found = seams(result.board)
     best_cells = 0
@@ -1482,8 +1526,9 @@ class Stored:
     shift: tuple[int, int]
 
 
-def load(puzzle: Puzzle) -> Stored:
-    path = puzzle.work_dir / SOLUTION_FILE
+def load(puzzle: Puzzle, path: Path | None = None) -> Stored:
+    """The solution of the puzzle, or the one in another file."""
+    path = path or puzzle.work_dir / SOLUTION_FILE
     doc = json.loads(path.read_text())
     if doc.get("version") != FORMAT_VERSION:
         raise ValueError(f"{path}: unsupported format version {doc.get('version')}")

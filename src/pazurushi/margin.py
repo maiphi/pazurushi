@@ -25,8 +25,16 @@ MIN_FLAT_PIECES = 0.7
 FRINGE_MM = 0.8
 
 
-def find(puzzle: Puzzle, all_sides: list[PieceSides]) -> frozenset[str]:
-    """Ids of the margin pieces; empty if the puzzle has no plain margin."""
+# Share from which on nobody sees any motif on a piece. Below, a trace on one tab may decide between
+# two pieces of the same shape.
+BLANK_SHARE = 0.995
+
+
+def find(
+    puzzle: Puzzle, all_sides: list[PieceSides], min_share: float = MIN_SHARE
+) -> frozenset[str]:
+    """Ids of the margin pieces; empty if the puzzle has no plain margin. ``min_share``: share of
+    their pixels that must be plain."""
     size = 2 * round(puzzle.mm_to_px(FRINGE_MM)) + 1
 
     def colours(ps: PieceSides) -> np.ndarray:
@@ -51,4 +59,4 @@ def find(puzzle: Puzzle, all_sides: list[PieceSides]) -> frozenset[str]:
         if np.mean(plain) < MIN_FLAT_PIECES:
             return frozenset()
         shares = pool.map(share, all_sides)
-        return frozenset(ps.id for ps, s in zip(all_sides, shares, strict=True) if s >= MIN_SHARE)
+        return frozenset(ps.id for ps, s in zip(all_sides, shares, strict=True) if s >= min_share)
