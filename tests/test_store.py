@@ -151,3 +151,23 @@ def test_a_result_is_never_half_written(tmp_path) -> None:
     store.write_json(path, {"a": 2})
     assert other.read_text() == "not ours" and json.loads(path.read_text()) == {"a": 2}
     assert [p.name for p in path.parent.iterdir()] == ["x.json"]
+
+
+@pytest.mark.parametrize("command", ["match", "score --truth"])
+def test_show_needs_a_side_with_a_partner(copy, capsys, command: str) -> None:
+    assert "there is no side 'nobody/0'" in error(copy, f"{command} --show nobody/0", capsys)
+    flat = next(
+        f"{ps.id}/{n}"
+        for ps in sides.load(puzzle.load(copy))
+        for n, s in enumerate(ps.sides)
+        if s.kind == sides.FLAT
+    )
+    assert "is a straight side" in error(copy, f"{command} --show {flat}", capsys)
+
+
+def test_score_tells_what_is_off_without_loops(copy, capsys) -> None:
+    toml = copy / puzzle.PUZZLE_FILE
+    toml.write_text(toml.read_text() + "[matching]\nloops = 0\n")
+    capsys.readouterr()
+    run(copy, "score --truth")
+    assert "off, and with them learn and border" in capsys.readouterr().out

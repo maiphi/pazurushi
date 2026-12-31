@@ -187,6 +187,10 @@ def score(pz: Puzzle, options: ScoreOptions | None = None, say: Say = silent) ->
         say(f"model     self-calibrated -> {model_path}")
     weights = ", ".join(f"{f} {w:.2f}" for f, w in zip(model.features, model.weights, strict=True))
     say(f"model     weights (standardized log inputs): {weights}, bias {model.bias:.2f}")
+    if not pz.matching.loops:
+        off = [k for k in ("learn", "border") if getattr(pz.matching, k)]
+        if off:
+            say(f"loops     off, and with them {' and '.join(off)}, which need their certain seams")
     llr = model.llr(x)
     beliefs = (
         learned.beliefs

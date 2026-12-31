@@ -92,6 +92,18 @@ def test_expected_counts() -> None:
     assert c[sides.FLAT] == 20
 
 
+def test_expected_counts_of_a_section() -> None:
+    # The upper right corner of a larger puzzle, like the grid of the largest one so far.
+    c = sides.expected_counts(60, 76, frozenset({0, 1}))
+    assert (c[sides.CORNER], c[sides.EDGE], c[sides.INTERIOR]) == (1, 134, 4425)
+    assert c[sides.FLAT] == 136 and c[sides.JOINED] == 4 * 60 * 76 - 136
+    assert sides.TAB not in c  # depends on the pieces next to the section
+    c = sides.expected_counts(5, 7, frozenset())
+    assert (c[sides.CORNER], c[sides.EDGE], c[sides.INTERIOR], c[sides.FLAT]) == (0, 0, 35, 0)
+    c = sides.expected_counts(5, 7, frozenset({0, 2}))
+    assert (c[sides.CORNER], c[sides.EDGE], c[sides.INTERIOR]) == (0, 14, 21)
+
+
 def test_body_far_below_the_median_is_searched_again(monkeypatch: pytest.MonkeyPatch) -> None:
     piece, correct, _ = analyze(["tab", "blank", "tab", "blank"], 0.0)
     ids = ["a", "b", "c"]

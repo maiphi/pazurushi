@@ -13,6 +13,8 @@ A puzzle directory contains the scans, the reference image and everything derive
 Each scan corresponds to one physical tray; the tray id is the scan's file stem.
 """
 
+import json
+import math
 import tomllib
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -142,6 +144,11 @@ def load(root: Path) -> Puzzle:
             raise PuzzleError(f"{toml_path}: '{key}' has wrong type {type(value).__name__}")
         return value
 
+    known = [f.name for f in fields(Puzzle) if f.name != "root"]
+    for key in data:
+        if key not in known:
+            raise PuzzleError(f"{toml_path}: unknown key '{key}' (known: {', '.join(known)})")
+
     name = get("name", str)
     piece_count = get("piece_count", int)
     dpi = float(get("dpi", (int, float)))
@@ -154,10 +161,15 @@ def load(root: Path) -> Puzzle:
 
     if piece_count <= 0:
         raise PuzzleError(f"{toml_path}: 'piece_count' must be positive")
-    if dpi <= 0:
+    if not (0 < dpi < math.inf):
         raise PuzzleError(f"{toml_path}: 'dpi' must be positive")
+    for key, size in (("width_mm", width_mm), ("height_mm", height_mm)):
+        if size is not None and not (0 < size < math.inf):
+            raise PuzzleError(f"{toml_path}: '{key}' must be positive")
     if (rows is None) != (cols is None):
         raise PuzzleError(f"{toml_path}: 'rows' and 'cols' must be given together")
+    if rows is not None and min(rows, cols) < 2:
+        raise PuzzleError(f"{toml_path}: 'rows' and 'cols' must be at least 2")
     if rows is not None and rows * cols != piece_count:
         raise PuzzleError(
             f"{toml_path}: rows * cols = {rows * cols} does not match piece_count {piece_count}"
@@ -208,7 +220,8 @@ def load(root: Path) -> Puzzle:
 
 def _rim_settings(table: dict, toml_path: Path) -> RimSettings:
     def is_number(value: object) -> bool:
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        return number and math.isfinite(value)
 
     known = {f.name for f in fields(RimSettings)}
     values: dict = {}
@@ -237,18 +250,21 @@ def _rim_settings(table: dict, toml_path: Path) -> RimSettings:
 
 
 def _settings(table: dict, name: str, cls: type, toml_path: Path):
-    """A table of switches and numbers (>= 0); the type of each default says which one it is."""
+    """A table of switches, counts (>= 0) and shares (0 to 1); the type of each default says which
+    one it is."""
     defaults = {f.name: f.default for f in fields(cls)}
     for key, value in table.items():
         if key not in defaults:
             known = ", ".join(sorted(defaults))
             raise PuzzleError(f"{toml_path}: [{name}] has unknown key '{key}' (known: {known})")
         kind = type(defaults[key])
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if kind is bool:
             valid = isinstance(value, bool)
+        elif kind is int:
+            valid = isinstance(value, int) and not isinstance(value, bool) and value >= 0
         else:
-            valid = number and value >= 0 and (kind is float or isinstance(value, int))
+            number = isinstance(value, (int, float)) and not isinstance(value, bool)
+            valid = number and 0 <= value <= 1
         if not valid:
             raise PuzzleError(f"{toml_path}: [{name}] '{key}' has invalid value {value!r}")
     return cls(**table)
@@ -262,9 +278,13 @@ def _resolve_scans(
 
     paths: list[Path] = []
     for pattern in patterns:
-        matches = sorted(
-            p for p in root.glob(pattern) if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
-        )
+        try:
+            found = list(root.glob(pattern))
+        except (NotImplementedError, ValueError):
+            raise PuzzleError(
+                f"{toml_path}: scan pattern '{pattern}' must be a path relative to {root}"
+            ) from None
+        matches = sorted(p for p in found if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
         if not matches:
             raise PuzzleError(f"{toml_path}: scan pattern '{pattern}' matches no image")
         paths.extend(p for p in matches if p not in paths and p != exclude)
@@ -280,6 +300,11 @@ def _resolve_scans(
     return scans
 
 
+def _quoted(text: str) -> str:
+    """A TOML string; its escapes are those of JSON."""
+    return json.dumps(text, ensure_ascii=False)
+
+
 def write_template(
     root: Path,
     scans: list[str],
@@ -289,11 +314,11 @@ def write_template(
 ) -> Path:
     """Write an initial ``puzzle.toml``; unknown values are left as commented placeholders."""
     toml_path = root / PUZZLE_FILE
-    scan_list = ", ".join(f'"{s}"' for s in scans)
-    ref_line = f'reference = "{reference}"' if reference else '# reference = "reference.png"'
+    scan_list = ", ".join(_quoted(s) for s in scans)
+    ref_line = f"reference = {_quoted(reference)}" if reference else '# reference = "reference.png"'
     dpi_text = f"{dpi:g}"
     text = f"""\
-name = "{name or root.name}"
+name = {_quoted(name or root.resolve().name)}
 piece_count = 0  # TODO: set
 
 # Scan resolution; must match the actual scanner setting.
@@ -329,5 +354,5 @@ scans = [{scan_list}]
 # blocks = true    # move whole blocks of pieces that ended up some cells off
 # twins = true     # compare pieces of the same shape directly at the end
 """
-    toml_path.write_text(text)
+    toml_path.write_text(text, encoding="utf-8")
     return toml_path

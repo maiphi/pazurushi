@@ -1,6 +1,7 @@
 """Command line interface: ``pazurushi <command> <puzzle-dir>``."""
 
 import argparse
+import glob
 import sys
 from pathlib import Path
 
@@ -10,6 +11,10 @@ from pazurushi import puzzle
 REFERENCE_STEM = "reference"
 # Embedded dpi may be stored with rounding error (e.g. PNG stores pixels per metre).
 DPI_TOLERANCE = 0.5
+
+
+def shortened(names: list[str], limit: int = 10) -> str:
+    return ", ".join(names[:limit]) + (", ..." if len(names) > limit else "")
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -31,7 +36,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     reference = next((p for p in images if p.stem == REFERENCE_STEM), None)
     scans = [p for p in images if p != reference]
     if not scans:
-        print(f"error: no scan images found in {root}", file=sys.stderr)
+        formats = ", ".join(sorted(s.lstrip(".").upper() for s in puzzle.IMAGE_SUFFIXES))
+        print(f"error: no scan images ({formats}) found in {root}", file=sys.stderr)
         return 1
 
     dpi = args.dpi
@@ -44,7 +50,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     toml_path = puzzle.write_template(
         root,
-        scans=[p.relative_to(root).as_posix() for p in scans],
+        scans=[glob.escape(p.relative_to(root).as_posix()) for p in scans],
         reference=reference.relative_to(root).as_posix() if reference else None,
         dpi=dpi,
     )
@@ -108,7 +114,7 @@ def cmd_segment(args: argparse.Namespace) -> int:
         text = f"numbers   {kept} pieces keep their numbers"
         for what, pids in (("new", new), ("not found any more", gone)):
             if pids:
-                text += f"; {what}: {', '.join(pids[:10])}{', ...' if len(pids) > 10 else ''}"
+                text += f"; {what}: {shortened(pids)}"
         print(text)
     print_rim(rim)
     if done.choice is not None:
@@ -192,7 +198,7 @@ def cmd_sides(args: argparse.Namespace) -> int:
     sides.save(pz, results, failed)
 
     found = sides.counts(results)
-    expected = sides.expected_counts(pz.rows, pz.cols) if pz.rows else None
+    expected = sides.expected_counts(pz.rows, pz.cols, pz.border) if pz.rows else None
     for key in (
         sides.CORNER,
         sides.EDGE,
@@ -201,8 +207,10 @@ def cmd_sides(args: argparse.Namespace) -> int:
         sides.FLAT,
         sides.TAB,
         sides.BLANK,
+        *([sides.JOINED] if len(pz.border) < 4 else []),
     ):
-        exp = expected.get(key, 0) if expected else None
+        # None: not known.
+        exp = expected.get(key, 0 if key == sides.INVALID else None) if expected else None
         mark = "" if exp is None or exp == found[key] else "   <-- mismatch"
         exp_text = "" if exp is None else f" (expected {exp})"
         print(f"{key:<9} {found[key]:5d}{exp_text}{mark}")
@@ -382,6 +390,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     )
 
     truth_map: dict[str, str] = {}
+    check_side_names(args.show, all_sides)
     known = groundtruth.for_evaluation(pz, all_sides, print)
     has_truth = known is not None
     if has_truth:
@@ -401,6 +410,17 @@ def cmd_match(args: argparse.Namespace) -> int:
         print(f"features  recall@{k} {geometry.feature_recall(curves, truth, k):.1%}")
     print_misranked(ev)
     return 0
+
+
+def check_side_names(names: list[str] | None, all_sides) -> None:
+    """Whether the sides of ``--show`` exist and have a partner."""
+    kinds = {f"{ps.id}/{n}": s.kind for ps in all_sides for n, s in enumerate(ps.sides)}
+    for name in names or []:
+        if name not in kinds:
+            example = next(iter(kinds), "1-04/0")
+            raise puzzle.PuzzleError(f"--show: there is no side {name!r} (for example {example})")
+        if kinds[name] == "flat":
+            raise puzzle.PuzzleError(f"--show: {name} is a straight side, it has no partner")
 
 
 def print_evaluation(ev, prefix: str = "", negate: bool = False) -> None:
@@ -479,6 +499,8 @@ def cmd_score(args: argparse.Namespace) -> int:
     from pazurushi import calibrate, color, geometry, pipeline, sides
 
     pz = puzzle.load(args.puzzle_dir)
+    if args.show:
+        check_side_names(args.show, sides.load(pz))
     options = pipeline.ScoreOptions(args.features, args.model, args.truth, args.reg, args.margin)
     done = pipeline.score(pz, options, print)
     scores, model, features = done.scores, done.model, done.features
@@ -588,7 +610,7 @@ def cmd_locate(args: argparse.Namespace) -> int:
     if visible is not None:
         print(f"masked    {(visible == 0).mean():.1%} of the reference")
     if loc.unlocated:
-        print(f"unlocated {len(loc.unlocated)} without a clear cell: {', '.join(loc.unlocated)}")
+        print(f"unlocated {len(loc.unlocated)} without a clear cell: {shortened(loc.unlocated)}")
     if loc.fits:
         print(f"cells     {len(loc.fits.row)} pieces compared with every cell")
     print(f"scale     {loc.scale:.4f} (reference px per scan px)")
@@ -714,7 +736,11 @@ def cmd_gui(args: argparse.Namespace) -> int:
     from importlib.util import find_spec
 
     if find_spec("PySide6") is None:
-        print("error: PySide6 is not installed (uv sync --extra gui)", file=sys.stderr)
+        print(
+            "error: PySide6 is not installed: run 'uv sync --extra gui' in the source "
+            "directory, or install 'pazurushi[gui]'",
+            file=sys.stderr,
+        )
         return 1
     from pazurushi import gui
 

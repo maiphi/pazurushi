@@ -67,6 +67,14 @@ def test_reference_excluded_from_scans(puzzle_dir: Path) -> None:
         ("rows = 4\ncols = 5\n", "does not match piece_count"),
         ("rows = 4\n", "must be given together"),
         ('reference = "missing.png"\n', "not found"),
+        ("rows = -4\ncols = -6\n", "at least 2"),
+        ("rows = 1\ncols = 24\n", "at least 2"),
+        ('boarder = ["top"]\n', "unknown key 'boarder'"),
+        ("[solv]\nislands = true\n", "unknown key 'solv'"),
+        ("width_mm = nan\n", "'width_mm' must be positive"),
+        ("[rim]\nmargin_mm = nan\n", "invalid value"),
+        ("[solve]\nmin_share = 7\n", "invalid value"),
+        ("[solve]\nmin_share = nan\n", "invalid value"),
         ("[rim]\ntapper_mm = 0.2\n", "unknown key 'tapper_mm'"),
         ("[rim]\nparallax = 0.006\n", "invalid value"),
         ("[matching]\nloop = 3\n", "unknown key 'loop'"),
@@ -82,6 +90,38 @@ def test_load_invalid(puzzle_dir: Path, extra: str, message: str) -> None:
     write_toml(puzzle_dir, BASE + extra)
     with pytest.raises(puzzle.PuzzleError, match=message):
         puzzle.load(puzzle_dir)
+
+
+@pytest.mark.parametrize("dpi", ["nan", "inf", "0", "-100"])
+def test_dpi_must_be_a_size(puzzle_dir: Path, dpi: str) -> None:
+    write_toml(puzzle_dir, BASE.replace("dpi = 100", f"dpi = {dpi}"))
+    with pytest.raises(puzzle.PuzzleError, match="'dpi' must be positive"):
+        puzzle.load(puzzle_dir)
+
+
+@pytest.mark.parametrize("pattern", ["", "/scans/*.png"])
+def test_patterns_must_be_relative(puzzle_dir: Path, pattern: str) -> None:
+    write_toml(puzzle_dir, BASE.replace("scans/*.png", pattern))
+    with pytest.raises(puzzle.PuzzleError, match="must be a path relative to"):
+        puzzle.load(puzzle_dir)
+
+
+def test_init_copes_with_unusual_names(tmp_path: Path) -> None:
+    root = tmp_path / 'my "best" puz\\zle ü'
+    make_image(root / "scan [1].png")
+    make_image(root / 'a "b".png')
+    assert main(["init", str(root)]) == 0
+    toml = root / puzzle.PUZZLE_FILE
+    toml.write_text(toml.read_text().replace("piece_count = 0", "piece_count = 24"))
+    pz = puzzle.load(root)
+    assert pz.name == root.name
+    assert [s.tray for s in pz.scans] == ['a "b"', "scan [1]"]
+
+
+def test_init_names_the_formats(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    make_image(tmp_path / "scan.jpg")
+    assert main(["init", str(tmp_path)]) == 1
+    assert "PNG, TIF, TIFF" in capsys.readouterr().err
 
 
 def test_load_wrong_type(puzzle_dir: Path) -> None:

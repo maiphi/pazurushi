@@ -144,7 +144,7 @@ them out of `scans`. Paths are relative to the puzzle directory.
 |---|---|
 | `twins` | `false`: do not look for pieces cut by a repeated die pattern. |
 | `learn` | `false`: do not learn from certain seams how the outlines differ. |
-| `loops` | Rounds in which closed loops of four pieces confirm their seams. Default: 8, `0` is off. |
+| `loops` | Rounds in which closed loops of four pieces confirm their seams. Default: 8. `0` is off, which switches off `learn` and `border` in `score` as well: both need the seams that the loops made certain. |
 | `border` | `false`: do not check whether the straight sides of neighbouring border pieces are on one line. |
 
 `solve` first builds islands, groups of pieces that certainly belong together, joins them and lays them

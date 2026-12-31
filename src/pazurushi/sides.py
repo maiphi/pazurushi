@@ -24,6 +24,7 @@ directions, each reduced by its nominal multiple of 90 degrees.
 import contextlib
 import itertools
 import math
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 
 import cv2
@@ -39,6 +40,7 @@ FORMAT_VERSION = 1
 PARALLEL_MIN_PIECES = 200
 
 FLAT, TAB, BLANK = "flat", "tab", "blank"
+JOINED = "tab+blank"  # only as a sum, see expected_counts
 CORNER, EDGE, INTERIOR, INVALID = "corner", "edge", "interior", "invalid"
 
 
@@ -371,19 +373,26 @@ def analyze_pieces(
 # --- checks against the grid -----------------------------------------------------------------
 
 
-def expected_counts(rows: int, cols: int) -> dict[str, int]:
-    """Piece kinds and tab/blank counts of a regular rows x cols grid."""
-    joints = rows * (cols - 1) + cols * (rows - 1)
-    if rows < 2 or cols < 2:
-        raise ValueError("grid must be at least 2 x 2")
-    return {
-        CORNER: 4,
-        EDGE: 2 * (rows - 2) + 2 * (cols - 2),
-        INTERIOR: (rows - 2) * (cols - 2),
-        TAB: joints,
-        BLANK: joints,
-        FLAT: 2 * (rows + cols),
+def expected_counts(
+    rows: int, cols: int, border: Collection[int] = frozenset(range(4))
+) -> dict[str, int]:
+    """Piece kinds and side counts of a regular rows x cols grid with straight sides on the edges
+    ``border``. Along the other edges any side may be a tab or a blank, so that only their sum
+    (``JOINED``) is certain."""
+    corners = sum(d in border and (d + 1) % 4 in border for d in range(4))
+    flat = sum(rows if d % 2 else cols for d in border)
+    edges = flat - 2 * corners
+    joined = 4 * rows * cols - flat
+    out = {
+        CORNER: corners,
+        EDGE: edges,
+        INTERIOR: rows * cols - corners - edges,
+        FLAT: flat,
+        JOINED: joined,
     }
+    if len(border) == 4:
+        out |= {TAB: joined // 2, BLANK: joined // 2}
+    return out
 
 
 def counts(results: list[PieceSides]) -> dict[str, int]:
@@ -392,6 +401,7 @@ def counts(results: list[PieceSides]) -> dict[str, int]:
         out[r.kind] += 1
         for s in r.sides:
             out[s.kind] += 1
+    out[JOINED] = out[TAB] + out[BLANK]
     return out
 
 
