@@ -294,3 +294,36 @@ def test_next_cell_leaves_the_margin_for_last(tmp_path) -> None:
     assert s.next_cell((0, 2)) == (3, 4)
     s.confirm(inner)
     assert s.next_cell((0, 2)) not in inner
+
+
+def test_a_session_of_other_pieces_is_refused(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    used, unused = setup.truth[0, 0].piece, setup.truth[2, 2].piece
+    pieces = {p: [n * 50.0, 0, n * 50, 9] for n, p in enumerate(setup.kinds)}
+    known = {"T": {"scan": "a", "pieces": pieces}}
+
+    def change(pid, values):
+        return {"T": {"scan": "a", "pieces": pieces | {pid: values}}}
+
+    log = session.EventLog(setup.path, setup.frame, known)
+    log.append(session.Event(session.CONFIRM, (((0, 0), setup.truth[0, 0]),)))
+    log.close()
+    x = pieces[used][0]
+    for same in (known, change(used, [x + 1, 1, x, 9]), change(unused, [999, 0, 999, 9])):
+        session.EventLog(setup.path, setup.frame, same).close()
+    moved = change(used, [x + 40, 0, x + 40, 9])
+    turned = change(used, [x, 0, x, -9])  # the sides are counted from another corner
+    rescanned = {"T": {**known["T"], "scan": "b"}}
+    for other in (moved, turned, rescanned):
+        with pytest.raises(session.SessionError, match=f"1 pieces .* {used}"):
+            session.EventLog(setup.path, setup.frame, other)
+
+
+def test_contradicting_pieces_of_an_old_session_are_noticed(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    log = session.EventLog(setup.path, setup.frame)
+    # An inner piece on the corner, as after pieces were numbered differently.
+    log.append(session.Event(session.CONFIRM, (((0, 0), setup.truth[2, 2]),)))
+    log.close()
+    with pytest.raises(session.SessionError, match="contradict"):
+        setup.open()

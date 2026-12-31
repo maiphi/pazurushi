@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -55,14 +56,14 @@ def test_dark_motif_holes_are_filled() -> None:
 def test_reading_order_dust_and_border() -> None:
     img = blank_scan(h=600, w=700)
     # Two rows, slightly misaligned in y, inserted out of order.
-    for x, y in [(450, 110), (100, 90), (300, 100), (110, 330), (440, 320)]:
+    for x, y in [(450, 110), (100, 90), (230, 100), (110, 330), (440, 320)]:
         cv2.rectangle(img, (x, y), (x + 120, y + 120), (150, 150, 150), cv2.FILLED)
     cv2.circle(img, (650, 550), 3, (200, 200, 200), cv2.FILLED)  # dust
     cv2.rectangle(img, (0, 500), (100, 590), (150, 150, 150), cv2.FILLED)  # touches border
 
     result = segment.segment_scan(img, "T7", PARAMS)
     corners = [np.round(p.contour.min(axis=0) + p.bbox[:2]) for p in result.pieces]
-    expected = [(100, 90), (300, 100), (450, 110), (110, 330), (440, 320)]
+    expected = [(100, 90), (230, 100), (450, 110), (110, 330), (440, 320)]
     np.testing.assert_allclose(corners, expected, atol=1)
     assert [p.id for p in result.pieces] == ["T7-01", "T7-02", "T7-03", "T7-04", "T7-05"]
     assert len(result.warnings) == 1
@@ -264,3 +265,65 @@ def test_piece_next_to_scan_border(center_y: float, kept: bool) -> None:
     result = segment.segment_scan(img, "T1", PARAMS)
     assert len(result.pieces) == kept
     assert len(result.warnings) == (not kept)
+
+
+def rectangles(root: Path, places, name: str = "A") -> puzzle.Puzzle:
+    """A puzzle with one scan that shows a rectangle at each place."""
+    img = blank_scan()
+    for x, y in places:
+        cv2.rectangle(img, (x, y), (x + 100, y + 100), (40, 120, 220), cv2.FILLED)
+    cv2.imwrite(str(root / f"{name}.png"), img)
+    (root / puzzle.PUZZLE_FILE).write_text(
+        f'name = "t"\npiece_count = 3\ndpi = 100\nscans = ["{name}.png"]\n[rim]\nremove = false\n'
+    )
+    return puzzle.load(root)
+
+
+def cut_out(pz: puzzle.Puzzle, drop: int | None = None) -> segment.Numbers | None:
+    """Run ``segment``, as if the piece at index ``drop`` was not found."""
+    images = {scan.tray: segment.read_scan(scan) for scan in pz.scans}
+    results = [segment.segment_scan(images[s.tray], s.tray, PARAMS) for s in pz.scans]
+    if drop is not None:
+        kept = [p for i, p in enumerate(results[0].pieces) if i != drop]
+        # Numbered in reading order, as if the piece had not been there.
+        results[0].pieces = [
+            replace(p, id=f"A-{i:02d}", index=i) for i, p in enumerate(kept, start=1)
+        ]
+    results, numbers = segment.keep_numbers(pz, results)
+    segment.save(pz, results, images)
+    return numbers
+
+
+def places_by_id(pz: puzzle.Puzzle) -> dict[str, tuple[int, int]]:
+    return {p.id: (round(p.centroid[0]), round(p.centroid[1])) for p in segment.load(pz)}
+
+
+def test_pieces_keep_their_numbers(tmp_path: Path) -> None:
+    pz = rectangles(tmp_path, [(30, 50), (180, 50), (330, 50)])
+    assert cut_out(pz) is None
+    first = places_by_id(pz)
+    numbers = cut_out(pz, drop=0)
+    assert numbers.gone == ["A-01"] and numbers.new == []
+    assert places_by_id(pz) == {pid: at for pid, at in first.items() if pid != "A-01"}
+    assert not (pz.pieces_dir / "A-01.png").exists()
+    # The number is still known when the piece is found again.
+    numbers = cut_out(pz)
+    assert numbers.gone == [] and places_by_id(pz) == first
+
+
+def test_a_new_piece_gets_a_free_number(tmp_path: Path) -> None:
+    pz = rectangles(tmp_path, [(30, 50), (180, 50), (330, 50)])
+    cut_out(pz, drop=0)
+    first = places_by_id(pz)
+    assert first == {"A-01": (230, 100), "A-02": (380, 100)}
+    assert cut_out(pz).new == ["A-03"]
+    assert places_by_id(pz) == first | {"A-03": (80, 100)}
+
+
+def test_a_replaced_scan_starts_again(tmp_path: Path) -> None:
+    cut_out(rectangles(tmp_path, [(30, 50), (180, 50), (330, 50)]))
+    pz = rectangles(tmp_path, [(180, 50), (330, 50)])
+    cut_out(pz)
+    assert places_by_id(pz) == {"A-01": (230, 100), "A-02": (380, 100)}
+    cut_out(pz)
+    assert len(places_by_id(pz)) == 2

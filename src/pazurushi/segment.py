@@ -25,6 +25,7 @@ Contours are stored in pixel coordinates of the piece's crop (x right, y down), 
 """
 
 import contextlib
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
@@ -34,6 +35,7 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import cKDTree
 from skimage import measure
 from skimage.segmentation import watershed
 
@@ -107,6 +109,8 @@ class ScanResult:
     warnings: list[str]
     # Pieces from which fluff was cut off.
     fluffy: list[str] = field(default_factory=list)
+    # Of the pixels of the scan.
+    fingerprint: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,10 +120,27 @@ class Segmentation:
     # Kind of the outlines ("cut" or "print"), and why if both were compared.
     edge: str = "cut"
     choice: "edge_choice.Choice | None" = None
+    # Compared with the pieces there were before.
+    numbers: "Numbers | None" = None
+
+
+@dataclass(frozen=True)
+class Numbers:
+    """What became of the numbers of an earlier run."""
+
+    new: list[str]  # pieces that were not there before
+    gone: list[str]  # numbers without a piece now
 
 
 def segment_scans(puzzle: Puzzle, params: SegmentParams) -> Segmentation:
-    """Segment all scans and remove the visible cut edges, unless switched off for the puzzle."""
+    """Segment all scans and remove the visible cut edges, unless switched off for the puzzle.
+    Pieces that were found before keep their numbers."""
+    done = _segment_scans(puzzle, params)
+    scans, numbers = keep_numbers(puzzle, done.scans)
+    return replace(done, scans=scans, numbers=numbers)
+
+
+def _segment_scans(puzzle: Puzzle, params: SegmentParams) -> Segmentation:
     from pazurushi import edge_choice  # it needs the pieces of this module
 
     results, rim = measure_rim(puzzle, params)
@@ -443,7 +464,8 @@ def segment_scan(img: np.ndarray, tray: str, params: SegmentParams) -> ScanResul
                 contour=contour,
             )
         )
-    return ScanResult(tray, background, threshold, pieces, warnings)
+    fingerprint = hashlib.blake2b(np.ascontiguousarray(img), digest_size=16).hexdigest()
+    return ScanResult(tray, background, threshold, pieces, warnings, fingerprint=fingerprint)
 
 
 def _halo_level(smooth: np.ndarray, params: SegmentParams) -> np.ndarray:
@@ -557,6 +579,82 @@ def _perimeter(xy: np.ndarray) -> float:
     return float(np.linalg.norm(np.diff(xy, axis=0, append=xy[:1]), axis=1).sum())
 
 
+# --- numbers ---------------------------------------------------------------------------------
+
+# Largest move of the centroid and largest change of the area of a piece that is still the same,
+# relative to its size and area.
+SAME_PLACE = 0.15
+SAME_AREA = 0.2
+
+
+def _stored(puzzle: Puzzle) -> tuple[dict[str, str], list[dict]]:
+    """Fingerprints of the scans, and all pieces that have a number, also those that are gone."""
+    with contextlib.suppress(PuzzleError):
+        doc = store.read_json(puzzle.pieces_dir / PIECES_FILE, "segment")
+        scans = {tray: scan.get("fingerprint", "") for tray, scan in doc["scans"].items()}
+        by_id = {entry["id"]: entry for entry in [*doc.get("gone", []), *doc["pieces"]]}
+        return scans, list(by_id.values())
+    return {}, []
+
+
+def keep_numbers(
+    puzzle: Puzzle, results: list[ScanResult]
+) -> tuple[list[ScanResult], Numbers | None]:
+    """Give the pieces the numbers they had in an earlier run. Sessions and ground truth refer to
+    the numbers, but the reading order changes if a piece is missed or a border moves a little."""
+    scans, stored = _stored(puzzle)
+    if not stored:
+        return results, None
+    out, new = [], []
+    for result in results:
+        before = scans.get(result.tray)
+        old = [e for e in stored if e["tray"] == result.tray]
+        if before and before != result.fingerprint:
+            old = []  # another picture: the same place means nothing
+        if not old:
+            out.append(result)
+            new += [p.id for p in result.pieces]
+            continue
+        same = _same_pieces(result.pieces, old)
+        free = max(e["index"] for e in old)
+        width = len(old[0]["id"]) - len(result.tray) - 1
+        renamed, pieces = {}, []
+        for i, piece in enumerate(result.pieces):
+            if i in same:
+                pid, index = old[same[i]]["id"], old[same[i]]["index"]
+            else:
+                free += 1
+                pid, index = f"{result.tray}-{free:0{width}d}", free
+                new.append(pid)
+            renamed[piece.id] = pid
+            pieces.append(replace(piece, id=pid, index=index))
+        pieces.sort(key=lambda p: p.index)
+        out.append(replace(result, pieces=pieces, fluffy=[renamed[p] for p in result.fluffy]))
+    now = {p.id for result in out for p in result.pieces}
+    return out, Numbers(new, sorted(e["id"] for e in stored if e["id"] not in now))
+
+
+def _same_pieces(pieces: list[Piece], old: list[dict]) -> dict[int, int]:
+    """Index of the old entry per piece at the same place."""
+    if not pieces:
+        return {}
+    at = np.array([p.centroid for p in pieces])
+    distance, nearest = cKDTree([e["centroid"] for e in old]).query(at)
+    _, back = cKDTree(at).query([e["centroid"] for e in old])
+    return {
+        i: int(k)
+        for i, (piece, d, k) in enumerate(zip(pieces, distance, nearest, strict=True))
+        if back[k] == i
+        and d < SAME_PLACE * np.sqrt(piece.area_px)
+        and abs(piece.area_px / old[k]["area_px"] - 1) < SAME_AREA
+    }
+
+
+def scan_fingerprints(puzzle: Puzzle) -> dict[str, str]:
+    """Fingerprints of the scans that the stored pieces are from."""
+    return _stored(puzzle)[0]
+
+
 # --- persistence -----------------------------------------------------------------------------
 
 
@@ -610,7 +708,7 @@ def save(
 
     out.mkdir(parents=True, exist_ok=True)
     # If this run is interrupted, the next one still knows which crops are its own.
-    unfinished = {"unfinished": True, "scans": old["scans"], "pieces": [*old["pieces"], *meta]}
+    unfinished = {**old, "unfinished": True, "pieces": [*old["pieces"], *meta]}
     store.write_json(out / PIECES_FILE, unfinished)
     for path in own:
         path.unlink(missing_ok=True)
@@ -627,13 +725,35 @@ def save(
         "version": FORMAT_VERSION,
         store.INPUTS: store.inputs(puzzle, out / CONTOURS_FILE),
         "dpi": puzzle.dpi,
-        "scans": {r.tray: {"background": r.background, "threshold": r.threshold} for r in results},
+        "scans": {
+            r.tray: {
+                "background": r.background,
+                "threshold": r.threshold,
+                "fingerprint": r.fingerprint,
+            }
+            for r in results
+        },
         "rim": asdict(rim) if rim else None,
         "rim_settings": _settings_doc(puzzle),
         "edge": edge,
         "pieces": meta,
+        # Their numbers are not given to other pieces.
+        "gone": _gone(old, results),
     }
     store.write_json(out / PIECES_FILE, doc, indent=1)
+
+
+def _gone(old: dict, results: list[ScanResult]) -> list[dict]:
+    """Entries of earlier pieces that were not found this time."""
+    now = {piece.id for result in results for piece in result.pieces}
+    # Numbers of a replaced scan have started again.
+    replaced = {
+        r.tray
+        for r in results
+        if old["scans"].get(r.tray, {}).get("fingerprint", r.fingerprint) != r.fingerprint
+    }
+    entries = {e["id"]: e for e in [*old.get("gone", []), *old["pieces"]]}
+    return [e for e in entries.values() if e["id"] not in now and e["tray"] not in replaced]
 
 
 def _is_crop(path: Path, entry: dict) -> bool:

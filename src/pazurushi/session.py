@@ -41,6 +41,9 @@ from pazurushi.puzzle import Puzzle, PuzzleError
 from pazurushi.solver import Hypothesis, Step
 
 SESSION_FILE = "session.jsonl"
+
+# Largest move of a piece in its scan, relative to the distance from its middle to a corner.
+SAME_PLACE = 0.25
 FORMAT_VERSION = 1
 
 CONFIRM, PLACE, REJECT, REMOVE, UNDO = "confirm", "place", "reject", "remove", "undo"
@@ -132,14 +135,49 @@ def replay(events: Iterable[Event]) -> Decisions:
     return decisions
 
 
-class EventLog:
-    """Append-only session file. The first line holds the version and the grid the cells refer
-    to. The file is created with the first event, and locked while the log is open."""
+def places(scans: dict[str, str], pieces, all_sides) -> dict:
+    """Which piece a name means: per scan its fingerprint, and per piece its centroid and first
+    corner, to which the rotations refer. Sides or pieces with another number are noticed."""
+    corner = {ps.id: ps.corners[0] for ps in all_sides}
+    out: dict = {}
+    for p in pieces:
+        if p.id not in corner:
+            continue
+        scan = out.setdefault(p.tray, {"scan": scans.get(p.tray, ""), "pieces": {}})
+        first = corner[p.id] + p.bbox[:2]
+        scan["pieces"][p.id] = [round(float(v), 1) for v in (*p.centroid, *first)]
+    return out
 
-    def __init__(self, path: Path, frame: Frame):
+
+def _moved(before: dict, now: dict, used: set[str]) -> list[str]:
+    """The used pieces that are not the same any more (see ``places``)."""
+    out = []
+    for tray, scan in before.items():
+        other = now.get(tray, {"scan": "", "pieces": {}})
+        replaced = scan["scan"] and other["scan"] and scan["scan"] != other["scan"]
+        for pid in used & scan["pieces"].keys():
+            x, y, cx, cy = scan["pieces"][pid]
+            u, v, cu, cv = other["pieces"].get(pid, [math.inf] * 4)
+            tolerance = SAME_PLACE * math.dist((x, y), (cx, cy))
+            if (
+                replaced
+                or max(math.dist((x, y), (u, v)), math.dist((cx, cy), (cu, cv))) > tolerance
+            ):
+                out.append(pid)
+    return sorted(out)
+
+
+class EventLog:
+    """Append-only session file. The first line holds the version, the grid the cells refer to
+    and the ``places`` of the pieces. The file is created with the first event, and locked while
+    the log is open."""
+
+    def __init__(self, path: Path, frame: Frame, pieces: dict | None = None):
         self.path = path
         self.frame = frame
+        self.pieces = pieces or {}
         self.events: list[Event] = []
+        self._places: dict = {}
         self._file = None
         if path.exists():
             self._open()
@@ -170,6 +208,14 @@ class EventLog:
                     self.events.append(Event.from_dict(doc))
             except (ValueError, KeyError, TypeError, IndexError) as e:
                 raise SessionError(f"{self.path}:{number}: {e}") from None
+        used = {p.piece for event in self.events for _, p in event.items}
+        moved = _moved(self._places, self.pieces, used) if self.pieces else []
+        if moved:
+            raise SessionError(
+                f"{self.path}: {len(moved)} pieces are not those of this session any more, e.g. "
+                f"{moved[0]} (scans replaced or pieces numbered differently?). Move the file away "
+                "to start a new session"
+            )
         if len(complete) < len(data):
             self._file.truncate(len(complete))
         self._file.seek(len(complete))
@@ -184,9 +230,11 @@ class EventLog:
             raise ValueError(
                 f"made for a grid of {doc['rows']} x {doc['cols']}, not {size[0]} x {size[1]}"
             )
+        self._places = doc.get("pieces", {})  # not in files of older versions
 
     def _write_header(self) -> None:
-        self._write({"version": FORMAT_VERSION, "rows": self.frame.rows, "cols": self.frame.cols})
+        size = {"rows": self.frame.rows, "cols": self.frame.cols}
+        self._write({"version": FORMAT_VERSION, **size, "pieces": self.pieces})
 
     def _write(self, doc: dict) -> None:
         self._file.write(json.dumps(doc).encode() + b"\n")
@@ -396,6 +444,13 @@ class Session:
         }
         if unknown:
             raise SessionError(f"{log.path}: unknown pieces: {', '.join(sorted(unknown)[:5])}")
+        try:
+            self._check(tuple(self.decisions.confirmed.items()))
+        except InvalidMove as e:
+            raise SessionError(
+                f"{log.path}: the confirmed pieces contradict each other, probably because the "
+                f"pieces are numbered differently now: {e}"
+            ) from None
         self.steps: dict[Cell, Step] = {s.cell: s for s in steps}
         self.layout = assemble.layout(self.base, [], all_sides)
         self._llr = board.table.values
@@ -672,7 +727,8 @@ def open_workspace(puzzle: Puzzle, use_reference: bool = True) -> Workspace:
         llr = recalibrate(solver.sure_seams(board, motif))
         if llr is not None:
             board.table.set_llr(llr)
-    log = EventLog(puzzle.root / SESSION_FILE, frame)
+    known = places(segment.scan_fingerprints(puzzle), pieces, all_sides)
+    log = EventLog(puzzle.root / SESSION_FILE, frame, known)
     session = Session(board, steps, log, all_sides, stored.margin)
     fitter = assemble.SeamFitter(pieces, all_sides)
     session.fit(fitter)

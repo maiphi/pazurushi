@@ -102,6 +102,14 @@ def cmd_segment(args: argparse.Namespace) -> int:
             segment.write_debug(pz, result, images[result.tray])
         for warning in result.warnings:
             print(f"warning   {warning}")
+    if done.numbers is not None and (done.numbers.new or done.numbers.gone):
+        new, gone = done.numbers.new, done.numbers.gone
+        kept = total - len(new)
+        text = f"numbers   {kept} pieces keep their numbers"
+        for what, pids in (("new", new), ("not found any more", gone)):
+            if pids:
+                text += f"; {what}: {', '.join(pids[:10])}{', ...' if len(pids) > 10 else ''}"
+        print(text)
     print_rim(rim)
     if done.choice is not None:
         c = done.choice

@@ -334,8 +334,9 @@ solver runs again in the background and corrects the remaining proposal.
 There is nothing to save: every decision is written to `session.jsonl` at once, and the next start
 continues from there. A puzzle can only be open in one window at a time.
 
-`session.jsonl` refers to the pieces by name. If `segment` numbers them differently, for example
-after scans were added or replaced, the file no longer fits the puzzle.
+`session.jsonl` refers to the pieces by name. Pieces keep their names when `segment` is run again on
+the same scans, also with other settings. After a scan was replaced its pieces are others: a session
+that uses them is refused instead of being applied to the wrong pieces.
 
 ## Files
 
