@@ -28,6 +28,7 @@ Placements use the conventions of ground-truth poses (groundtruth.Pose), in refe
 import json
 import math
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -78,6 +79,12 @@ class ReferenceParams:
     # expected position (px of the downscaled image).
     cell_factor: int = 4
     cell_margin: int = 4
+    # Distance of the positions tried within this range (px of the downscaled image). Every second
+    # one is a little less accurate, but enough for puzzles so large that a full search would take
+    # many minutes: more than ``fine_pairs`` pairs of a piece and a cell.
+    cell_step: int = 1
+    coarse_step: int = 2
+    fine_pairs: int = 2_000_000
     # Pieces whose best cell is less likely than this stay unlocated.
     min_reliability: float = 0.1
 
@@ -486,12 +493,11 @@ def allowed_placements(ps: PieceSides, frame: board_mod.Frame) -> np.ndarray:
 CONTRAST_BLUR_PX = 1.0
 
 
-class _CellFitter:
-    """Correlation of a piece with the reference at every cell and rotation."""
+class _CellPatches:
+    """The reference around the centre of every cell, downscaled, with the grid upright."""
 
     def __init__(
         self,
-        pieces_dir: Path,
         reference: np.ndarray,
         visible: np.ndarray | None,
         scale: float,
@@ -499,66 +505,145 @@ class _CellFitter:
         frame: board_mod.Frame,
         params: ReferenceParams,
     ):
-        self.pieces_dir, self.grid, self.params = pieces_dir, grid, params
-        self.frame = frame
-        f = 1.0 / (scale * params.cell_factor)
+        # Reference px per patch px, and the size of the patches: tabs stick out of the cell.
+        self.step = scale * params.cell_factor
+        self.size = tuple(
+            int(math.ceil(_PATCH_CELLS * side / self.step)) for side in (grid.width, grid.height)
+        )
+        f = 1.0 / self.step
         small = cv2.resize(reference, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
         if visible is None:
             shown = np.ones(small.shape[:2], np.float32)
         else:
             shown = cv2.resize(visible, small.shape[1::-1], interpolation=cv2.INTER_AREA)
             shown = (shown > 250).astype(np.float32)
-        # Box lids crop the motif: beyond their border nothing is visible.
-        pad = int(math.ceil(max(grid.width, grid.height) * f * 1.5))
-        self.image = cv2.copyMakeBorder(small, *[pad] * 4, cv2.BORDER_REPLICATE)
-        self.shown = cv2.copyMakeBorder(shown, *[pad] * 4, cv2.BORDER_CONSTANT, value=0)
-        centers = [[grid.cell_center(r, c) for c in range(frame.cols)] for r in range(frame.rows)]
-        self.centers = np.array(centers) * f + pad
+        self.small, self.shown = small.astype(np.float32), shown
+        self.grid, self.cells = grid, frame.cells()
 
-    def __call__(self, ps: PieceSides) -> tuple[np.ndarray, np.ndarray, float]:
-        """(ncc, visible share, contrast), the first two by row, column and rotation. Rotations
-        that the flat sides allow nowhere are left out (ncc -1)."""
-        params = self.params
-        crop = cv2.imread(str(self.pieces_dir / f"{ps.id}.png"), cv2.IMREAD_UNCHANGED)
-        rows, cols = self.centers.shape[:2]
-        ncc = np.full((rows, cols, 4), -1.0, np.float32)
-        share = np.zeros((rows, cols, 4), np.float32)
-        erode = groundtruth.GroundTruthParams.mask_erode_px
-        kernel = np.ones((2 * params.cell_margin + 1,) * 2, np.uint8)
-        possible = allowed_placements(ps, self.frame).any(axis=(0, 1))
-        contrast = 0.0
-        for k in range(4):
-            # A counter-clockwise quarter turn makes side 0 face left.
-            rot = -k % 4
-            if not possible[rot]:
-                continue
-            angle = ps.angle_deg + 90.0 * k + self.grid.angle_deg
-            templ, mask, center = groundtruth._template(crop, ps.corners.mean(axis=0), angle, erode)
-            if contrast == 0.0:
-                smooth = cv2.GaussianBlur(templ, (0, 0), CONTRAST_BLUR_PX)[mask > 0]
-                contrast = float(np.sqrt(smooth.var(axis=0).mean()))
-            f = 1.0 / params.cell_factor
-            templ = cv2.resize(templ, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
-            mask = cv2.resize(mask, templ.shape[1::-1], interpolation=cv2.INTER_AREA)
-            mask = (mask > 0.99).astype(np.float32)
-            if templ.shape[0] > self.image.shape[0] or templ.shape[1] > self.image.shape[1]:
-                continue
-            res = cv2.matchTemplate(
-                self.image, templ, cv2.TM_CCOEFF_NORMED, mask=cv2.merge([mask] * 3)
+    def _cut(self, image: np.ndarray, dx: float, dy: float, border: int) -> np.ndarray:
+        """One patch per cell, moved by (dx, dy) px."""
+        w, h = self.size
+        u, v = self.grid.axes
+        out = []
+        for r, c in self.cells:
+            center = np.asarray(self.grid.cell_center(r, c)) / self.step
+            origin = center + (dx - (w - 1) / 2) * u + (dy - (h - 1) / 2) * v
+            m = np.column_stack([u, v, origin]).astype(np.float64)
+            out.append(
+                cv2.warpAffine(
+                    image,
+                    m,
+                    (w, h),
+                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                    borderMode=border,
+                )
             )
-            res = cv2.dilate(np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0), kernel)
-            seen = cv2.matchTemplate(self.shown, mask, cv2.TM_CCORR) / max(mask.sum(), 1.0)
-            x, y = np.moveaxis(np.round(self.centers - center * f).astype(int), 2, 0)
-            h, w = res.shape
-            inside = (x >= 0) & (y >= 0) & (x < w) & (y < h)
-            x, y = x.clip(0, w - 1), y.clip(0, h - 1)
-            ncc[:, :, rot] = np.where(inside, res[y, x], -1.0)
-            share[:, :, rot] = np.where(inside, seen[y, x].clip(0.0, 1.0), 0.0)
-        return ncc, share, contrast
+        return np.array(out, np.float32)
+
+    def picture(self, dx: float, dy: float) -> np.ndarray:
+        return self._cut(self.small, dx, dy, cv2.BORDER_REPLICATE)
+
+    def visible(self) -> np.ndarray:
+        # Box lids crop the motif: beyond their border nothing is visible.
+        return self._cut(self.shown, 0.0, 0.0, cv2.BORDER_CONSTANT)
 
 
-def _fit_cells(fitter: _CellFitter, ps: PieceSides) -> tuple[np.ndarray, np.ndarray, float]:
-    return fitter(ps)
+# Size of the patches in cells.
+_PATCH_CELLS = 1.6
+# Pieces per matrix product: limits the memory.
+_BATCH = 1000
+
+
+def _piece_patches(
+    path: Path, ps: PieceSides, size: tuple[int, int], params: ReferenceParams
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """(picture, mask, contrast) of a piece in the frame of ``_CellPatches``, by rotation."""
+    crop = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    erode = groundtruth.GroundTruthParams.mask_erode_px
+    w, h = size
+    pictures = np.zeros((4, h, w, 3), np.float32)
+    masks = np.zeros((4, h, w), np.float32)
+    contrast = 0.0
+    f = 1.0 / params.cell_factor
+    for k in range(4):
+        # A counter-clockwise quarter turn makes side 0 face left.
+        rot = -k % 4
+        angle = ps.angle_deg + 90.0 * k
+        templ, mask, center = groundtruth._template(crop, ps.corners.mean(axis=0), angle, erode)
+        if contrast == 0.0:
+            smooth = cv2.GaussianBlur(templ, (0, 0), CONTRAST_BLUR_PX)[mask > 0]
+            contrast = float(np.sqrt(smooth.var(axis=0).mean()))
+        # Means over cell_factor px, then sampled with the centre of the piece in the middle.
+        templ = cv2.blur(templ, (params.cell_factor,) * 2).astype(np.float32)
+        mask = cv2.blur(mask.astype(np.float32), (params.cell_factor,) * 2)
+        shift = [center[0] - (w - 1) / 2 / f, center[1] - (h - 1) / 2 / f]
+        m = np.array([[1 / f, 0, shift[0]], [0, 1 / f, shift[1]]])
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+        pictures[rot] = cv2.warpAffine(templ, m, (w, h), flags=flags)
+        masks[rot] = cv2.warpAffine(mask, m, (w, h), flags=flags) > 0.99
+    return pictures, masks, contrast
+
+
+def correlate_with_cells(
+    pieces_dir: Path,
+    chosen: list[PieceSides],
+    reference: np.ndarray,
+    visible: np.ndarray | None,
+    scale: float,
+    grid: Grid,
+    frame: board_mod.Frame,
+    params: ReferenceParams,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Normalized correlation of every piece with the reference at every cell and rotation, the
+    best one near the centre of the cell, and the visible share, both by piece, row, column and
+    rotation; and the contrast of the pieces. As matrix products of all pieces with all cells: a
+    search in the whole picture for one piece after the other takes hours for thousands of them."""
+    cells = _CellPatches(reference, visible, scale, grid, frame, params)
+    count, pixels = len(cells.cells), cells.size[0] * cells.size[1]
+    shape = (len(chosen), 4, count)
+    ncc = np.full(shape, -1.0, np.float32)
+    share = np.ones(shape, np.float32)
+    contrast = np.zeros(len(chosen))
+    step = params.cell_step if len(chosen) * count <= params.fine_pairs else params.coarse_step
+    shifts = np.arange(-params.cell_margin, params.cell_margin + 1, step)
+    seen = None if visible is None else cells.visible().reshape(count, -1).T
+    for lo in range(0, len(chosen), _BATCH):
+        part = chosen[lo : lo + _BATCH]
+        with ThreadPoolExecutor() as pool:
+            found = list(
+                pool.map(
+                    lambda ps: _piece_patches(pieces_dir / f"{ps.id}.png", ps, cells.size, params),
+                    part,
+                )
+            )
+        contrast[lo : lo + len(part)] = [c for _, _, c in found]
+        mask = np.concatenate([m for _, m, _ in found]).reshape(-1, pixels)
+        area = np.maximum(mask.sum(axis=1), 1.0)[:, None]
+        # Without mean per channel, so that the means of the cells cancel out.
+        own = np.concatenate([p for p, _, _ in found]).reshape(-1, pixels, 3)
+        own -= np.einsum("npc,np->nc", own, mask)[:, None] / area[:, None]
+        own *= mask[:, :, None]
+        energy = np.einsum("npc,npc->n", own, own)[:, None]
+        own = own.reshape(len(own), -1)
+        best = np.full((len(own), count), -1.0, np.float32)
+        for dy in shifts:
+            for dx in shifts:
+                picture = cells.picture(float(dx), float(dy)).reshape(count, pixels, 3)
+                product = own @ picture.reshape(count, -1).T
+                other = mask @ (picture**2).sum(axis=2).T
+                for channel in range(3):
+                    other -= (mask @ picture[:, :, channel].T) ** 2 / area
+                # Neither a plain piece nor a plain cell correlates with anything.
+                norm = np.sqrt(np.maximum(other, area) * np.maximum(energy, area))
+                np.maximum(best, product / norm, out=best)
+        ncc[lo : lo + len(part)] = best.reshape(len(part), 4, count)
+        if seen is not None:
+            share[lo : lo + len(part)] = (mask @ seen / area).clip(0, 1).reshape(-1, 4, count)
+
+    def by_cell(a: np.ndarray) -> np.ndarray:
+        return a.transpose(0, 2, 1).reshape(len(chosen), frame.rows, frame.cols, 4)
+
+    return by_cell(ncc), by_cell(share), contrast
 
 
 def locate_in_cells(
@@ -575,13 +660,14 @@ def locate_in_cells(
     and the LLR of all cells. ``known``: the pieces located by features, whose cells are taken."""
     frame = board_mod.Frame(puzzle.rows, puzzle.cols, puzzle.border)
     free = free_cells(known, frame, params.min_inliers)
-    args = (puzzle.pieces_dir, reference, visible, scale, grid, frame, params)
-    fits = workers.in_workers(_fit_cells, weak, _CellFitter, args, groundtruth.PARALLEL_MIN_PIECES)
+    fits = correlate_with_cells(
+        puzzle.pieces_dir, weak, reference, visible, scale, grid, frame, params
+    )
     model = CellModel()
     out = {}
     row_of: dict[str, int] = {}
     llr = []
-    for ps, (ncc, share, contrast) in zip(weak, fits, strict=True):
+    for ps, ncc, share, contrast in zip(weak, *fits, strict=True):
         allowed = allowed_placements(ps, frame)
         if not allowed.any():
             continue
