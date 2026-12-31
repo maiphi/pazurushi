@@ -153,3 +153,9 @@ def test_border_of_a_segment(puzzle_dir: Path) -> None:
     write_toml(puzzle_dir, BASE + 'border = ["top"]\n')
     with pytest.raises(puzzle.PuzzleError, match="needs 'rows' and 'cols'"):
         puzzle.load(puzzle_dir)
+
+
+def test_print_edge_needs_the_removal_of_edges(puzzle_dir: Path) -> None:
+    write_toml(puzzle_dir, BASE + '[rim]\nedge = "print"\nremove = false\n')
+    with pytest.raises(puzzle.PuzzleError, match="no effect"):
+        puzzle.load(puzzle_dir)

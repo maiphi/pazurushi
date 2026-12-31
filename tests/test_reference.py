@@ -176,7 +176,7 @@ def test_fits_are_stored_with_the_locations(tmp_path: Path) -> None:
     loc.placements[first.id].method = "sift"
     path = pz.work_dir / reference.REFERENCE_FILE
     path.write_text(path.read_text().replace('"ncc"', '"sift"'))
-    with pytest.raises(ValueError, match="run locate again"):
+    with pytest.raises(puzzle.PuzzleError, match="run locate again"):
         reference.load_prior(pz, frame)
     loc.fits = None
     reference.save(pz, loc)

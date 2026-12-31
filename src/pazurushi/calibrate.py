@@ -22,15 +22,16 @@ both of its sides is taken as true and all other candidates of those two sides a
 3x24_1 and 150 this reproduces the ground-truth model (labels 100 % precise, weights within 0.3).
 """
 
-import json
 from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
 
-from pazurushi import border, loops, seam_profile
-from pazurushi.geometry import from_columns, to_columns
-from pazurushi.puzzle import Puzzle
+from pazurushi import border, loops, seam_profile, store
+from pazurushi.geometry import MATCHES_FILE, from_columns, to_columns
+from pazurushi.puzzle import Puzzle, PuzzleError
+from pazurushi.segment import PIECES_FILE
+from pazurushi.sides import SIDES_FILE
 
 SCORES_FILE = "scores.json"
 MODEL_FILE = "model.json"
@@ -470,7 +471,7 @@ def self_calibrate(
         truth,
     )
     if model is None:
-        raise ValueError("no clear pairs to start the self-calibration")
+        raise PuzzleError("no clear pairs to start the self-calibration")
     start = model
     loop_margin = None
     for m in loop_margins:
@@ -617,30 +618,32 @@ def calibration_table(
 
 
 def save_model(path, model: Model) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"version": FORMAT_VERSION, **model.to_dict()}, indent=1))
+    store.write_json(path, {"version": FORMAT_VERSION, **model.to_dict()}, indent=1)
 
 
 def load_model(path) -> Model:
-    doc = json.loads(path.read_text())
-    if doc.get("version") != FORMAT_VERSION:
-        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    doc = store.read_json(path, "score", (FORMAT_VERSION,))
     return Model.from_dict(doc)
 
 
 def save_scores(puzzle: Puzzle, scores: list[PairScore], model: Model) -> None:
+    made_from = store.inputs(
+        puzzle,
+        puzzle.pieces_dir / PIECES_FILE,
+        puzzle.pieces_dir / SIDES_FILE,
+        puzzle.work_dir / MATCHES_FILE,
+    )
     doc = {
         "version": FORMAT_VERSION,
+        store.INPUTS: made_from,
         "model": model.to_dict(),
         "scores": to_columns(sorted(scores, key=lambda s: -s.llr), PairScore),
     }
-    puzzle.work_dir.mkdir(parents=True, exist_ok=True)
-    (puzzle.work_dir / SCORES_FILE).write_text(json.dumps(doc))
+    store.write_json(puzzle.work_dir / SCORES_FILE, doc)
 
 
 def load_scores(puzzle: Puzzle) -> list[PairScore]:
     path = puzzle.work_dir / SCORES_FILE
-    doc = json.loads(path.read_text())
-    if doc.get("version") != FORMAT_VERSION:
-        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    doc = store.read_json(path, "score", (FORMAT_VERSION,))
+    store.check(puzzle, path, doc)
     return from_columns(doc["scores"], PairScore)

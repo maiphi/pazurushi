@@ -199,6 +199,8 @@ Messages worth acting on:
 - **`the pieces were cut out before cut edges were removed`** or **`[rim] in puzzle.toml has
   changed`**: run `segment` and all later steps again.
 - **`the sides are older than the pieces`**: run `sides` and all later steps again.
+- **`… was made from a different …`**: an earlier step has a new result. The command stops; run the step
+  that it names and all later ones again.
 
 ## Cut edges
 

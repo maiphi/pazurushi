@@ -154,7 +154,7 @@ def cmd_rim(args: argparse.Namespace) -> int:
 
 def warn_if_outdated(root: Path, with_sides: bool) -> None:
     """Results of the later steps depend on the contours, so do not let old ones go unnoticed."""
-    from pazurushi import segment, sides
+    from pazurushi import segment, sides, store
 
     pz = puzzle.load(root)
     reason = segment.outdated(pz)
@@ -165,6 +165,8 @@ def warn_if_outdated(root: Path, with_sides: bool) -> None:
     pieces, found = pz.pieces_dir / segment.PIECES_FILE, pz.pieces_dir / sides.SIDES_FILE
     if not (with_sides and found.exists() and pieces.exists()):
         return
+    if store.INPUTS in store.read_json(found, "sides"):
+        return  # checked when they are loaded
     if found.stat().st_mtime < pieces.stat().st_mtime:
         print(
             "warning: the sides are older than the pieces; run 'pazurushi sides' and the later "
@@ -372,9 +374,10 @@ def cmd_match(args: argparse.Namespace) -> int:
     )
 
     truth_map: dict[str, str] = {}
-    has_truth = (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists()
+    known = groundtruth.for_evaluation(pz, all_sides, print)
+    has_truth = known is not None
     if has_truth:
-        truth = groundtruth.load(pz).pairs
+        truth = known.pairs
         for a, i, b, j in truth:
             truth_map[f"{a}/{i}"] = f"{b}/{j}"
             truth_map[f"{b}/{j}"] = f"{a}/{i}"
@@ -564,8 +567,9 @@ def cmd_locate(args: argparse.Namespace) -> int:
             print(f"margin    {len(plain)} pieces in the plain margin are not searched")
         loc = reference.locate(pz, all_sides, image, visible=visible, plain=plain)
     except ValueError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
+        # Otherwise 'solve' would go on with the places in an earlier picture.
+        reference.discard(pz)
+        raise puzzle.PuzzleError(f"{e}; 'solve' will do without the reference image") from None
     elapsed = time.perf_counter() - start
     placements = list(loc.placements.values())
     confident = sum(p.confident for p in placements)
@@ -593,8 +597,9 @@ def cmd_locate(args: argparse.Namespace) -> int:
     path = reference.save(pz, loc)
 
     wrong: set[str] = set()
-    if (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists():
-        ev = reference.evaluate(loc, groundtruth.load(pz))
+    known = groundtruth.for_evaluation(pz, all_sides, print)
+    if known is not None:
+        ev = reference.evaluate(loc, known)
         print(
             f"truth     cell {ev.cell}/{ev.pieces} ({ev.cell / ev.pieces:.1%}), "
             f"within 1 cell {ev.near}/{ev.pieces}, rotation {ev.rotation}/{ev.pieces}"
@@ -643,8 +648,8 @@ def cmd_solve(args: argparse.Namespace) -> int:
     print(f"written   {pz.work_dir / solver.SOLUTION_FILE}")
 
     wrong = None
-    if (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists():
-        solution = groundtruth.load(pz)
+    solution = groundtruth.for_evaluation(pz, done.sides, print)
+    if solution is not None:
         truth = board.truth_board(b, solution)
         ev = solver.evaluate(result, truth, solution.interchangeable)
         wrong = ev.wrong_cells

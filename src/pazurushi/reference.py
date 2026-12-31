@@ -25,7 +25,6 @@ Placements use the conventions of ground-truth poses (groundtruth.Pose), in refe
 ``s * R(angle_deg) @ (p - center) + position`` with s the reference scale.
 """
 
-import json
 import math
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -36,11 +35,11 @@ import cv2
 import numpy as np
 
 from pazurushi import board as board_mod
-from pazurushi import groundtruth, images, workers
+from pazurushi import groundtruth, images, store, workers
 from pazurushi import sides as sides_mod
-from pazurushi.puzzle import Puzzle
-from pazurushi.segment import DEBUG_DIR
-from pazurushi.sides import PieceSides
+from pazurushi.puzzle import Puzzle, PuzzleError
+from pazurushi.segment import DEBUG_DIR, PIECES_FILE
+from pazurushi.sides import SIDES_FILE, PieceSides
 
 # Fit of the grid to the located pieces: size (cells) of the first part around the middle, and how
 # far (cells) a piece may lie off the lattice to be used.
@@ -706,7 +705,7 @@ def locate(
 
     gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
     keypoints, descriptors = _sift().detectAndCompute(gray, visible)
-    if descriptors is None:
+    if descriptors is None or len(keypoints) < 2:  # the two nearest ones are compared
         raise ValueError("no features in the reference image")
     ref_points = np.array([k.pt for k in keypoints], np.float64)
     ids = [ps.id for ps in all_sides if ps.id not in plain]
@@ -853,9 +852,22 @@ def evaluate(loc: Localization, solution: groundtruth.Solution) -> Evaluation:
 # --- persistence and debug -------------------------------------------------------------------
 
 
+def discard(puzzle: Puzzle) -> None:
+    """Remove the result of an earlier run."""
+    (puzzle.work_dir / REFERENCE_FILE).unlink(missing_ok=True)
+    (puzzle.work_dir / CELLS_FILE).unlink(missing_ok=True)
+
+
 def save(puzzle: Puzzle, loc: Localization) -> Path:
+    discard(puzzle)
+    cells = puzzle.work_dir / CELLS_FILE
+    if loc.fits is not None:
+        store.write_arrays(cells, ids=np.array(list(loc.fits.row), str), llr=loc.fits.llr)
+    images = [puzzle.reference] if puzzle.reference else []
+    made_from = (puzzle.pieces_dir / PIECES_FILE, puzzle.pieces_dir / SIDES_FILE, *images, cells)
     doc = {
         "version": FORMAT_VERSION,
+        store.INPUTS: store.inputs(puzzle, *made_from),
         "reference": puzzle.reference.name if puzzle.reference else None,
         "scale": loc.scale,
         "frame": [loc.frame.rows, loc.frame.cols],
@@ -881,23 +893,26 @@ def save(puzzle: Puzzle, loc: Localization) -> Path:
             for pid, p in sorted(loc.placements.items())
         },
     }
-    puzzle.work_dir.mkdir(parents=True, exist_ok=True)
     path = puzzle.work_dir / REFERENCE_FILE
-    path.write_text(json.dumps(doc, indent=1))
-    cells = puzzle.work_dir / CELLS_FILE
-    if loc.fits is None:
-        cells.unlink(missing_ok=True)  # of an earlier run
-    else:
-        np.savez_compressed(cells, ids=np.array(list(loc.fits.row), str), llr=loc.fits.llr)
+    store.write_json(path, doc, indent=1)
     return path
+
+
+def _load(puzzle: Puzzle) -> dict | None:
+    """The stored document, None without one."""
+    path = puzzle.work_dir / REFERENCE_FILE
+    if not path.exists():
+        return None
+    doc = store.read_json(path, "locate", (FORMAT_VERSION,))
+    store.check(puzzle, path, doc)
+    if puzzle.reference and not store.is_input(puzzle, doc, puzzle.reference):
+        raise PuzzleError(f"{path} was made from another image: run 'pazurushi locate' again")
+    return doc
 
 
 def stored_shape(puzzle: Puzzle) -> tuple[int, int] | None:
     """Rows and columns of the grid that the pieces were located in, if known."""
-    path = puzzle.work_dir / REFERENCE_FILE
-    if not path.exists():
-        return None
-    shape = json.loads(path.read_text()).get("frame")
+    shape = (_load(puzzle) or {}).get("frame")
     return tuple(shape) if shape else None
 
 
@@ -906,10 +921,10 @@ def _load_fits(puzzle: Puzzle, pieces: dict) -> board_mod.CellFits | None:
     path = puzzle.work_dir / CELLS_FILE
     if not path.exists():
         return None
-    with np.load(path) as f:
-        ids, llr = f["ids"].tolist(), f["llr"]
+    arrays = store.read_arrays(path, "locate")
+    ids, llr = arrays["ids"].tolist(), arrays["llr"]
     if any(pieces.get(pid, {}).get("method") == "sift" for pid in ids):
-        raise ValueError(f"{path} does not belong to {REFERENCE_FILE}: run locate again")
+        raise PuzzleError(f"{path} does not belong to {REFERENCE_FILE}: run locate again")
     return board_mod.CellFits({pid: i for i, pid in enumerate(ids)}, llr)
 
 
@@ -939,10 +954,9 @@ def load_prior(
     without reference.json. A board with rows and columns swapped gets the prior turned by 90
     degrees clockwise; pieces outside the grid are left out (unlocated)."""
     params = params or PriorParams()
-    path = puzzle.work_dir / REFERENCE_FILE
-    if not path.exists():
+    doc = _load(puzzle)
+    if doc is None:
         return None
-    doc = json.loads(path.read_text())
     located = {}
     for pid, p in doc["pieces"].items():
         if p.get("cell") is None or p.get("rotation") is None:

@@ -655,13 +655,6 @@ class Workspace:
 
 def open_workspace(puzzle: Puzzle, use_reference: bool = True) -> Workspace:
     """Load the results of all phases and continue the session of the puzzle, if there is one."""
-    for path, command in (
-        (puzzle.pieces_dir / segment.PIECES_FILE, "segment"),
-        (puzzle.work_dir / calibrate.SCORES_FILE, "score"),
-        (puzzle.work_dir / solver.SOLUTION_FILE, "solve"),
-    ):
-        if not path.exists():
-            raise PuzzleError(f"{path} not found (run 'pazurushi {command}' first)")
     pieces = segment.load(puzzle)
     all_sides = sides.load(puzzle)
     scores = calibrate.load_scores(puzzle)

@@ -230,7 +230,10 @@ def _rim_settings(table: dict, toml_path: Path) -> RimSettings:
         if not valid:
             raise PuzzleError(f"{toml_path}: [rim] '{key}' has invalid value {value!r}")
         values[key] = value
-    return RimSettings(**values)
+    settings = RimSettings(**values)
+    if settings.edge == "print" and not settings.remove:
+        raise PuzzleError(f'{toml_path}: [rim] edge = "print" has no effect with remove = false')
+    return settings
 
 
 def _settings(table: dict, name: str, cls: type, toml_path: Path):

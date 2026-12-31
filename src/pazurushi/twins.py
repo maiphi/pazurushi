@@ -17,7 +17,6 @@ are sections. Such groups are taken apart by the worst side (``_genuine``). The 
 recognized once the pieces lie on the board (``twin_choice.unusual``).
 """
 
-import json
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -27,11 +26,11 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial import cKDTree
 
-from pazurushi import geometry, workers
+from pazurushi import geometry, store, workers
 from pazurushi import sides as sides_mod
 from pazurushi.puzzle import Puzzle
-from pazurushi.segment import Piece
-from pazurushi.sides import PieceSides
+from pazurushi.segment import PIECES_FILE, Piece
+from pazurushi.sides import SIDES_FILE, PieceSides
 
 TWINS_FILE = "twins.json"
 FORMAT_VERSION = 1
@@ -359,14 +358,15 @@ def average(
 
 
 def save(puzzle: Puzzle, twins: Twins) -> None:
-    puzzle.work_dir.mkdir(parents=True, exist_ok=True)
-    doc = {"version": FORMAT_VERSION, "twins": twins.of}
-    (puzzle.work_dir / TWINS_FILE).write_text(json.dumps(doc, indent=0))
+    made_from = store.inputs(
+        puzzle, puzzle.pieces_dir / PIECES_FILE, puzzle.pieces_dir / SIDES_FILE
+    )
+    doc = {"version": FORMAT_VERSION, store.INPUTS: made_from, "twins": twins.of}
+    store.write_json(puzzle.work_dir / TWINS_FILE, doc, indent=0)
 
 
 def load(puzzle: Puzzle) -> Twins:
     path = puzzle.work_dir / TWINS_FILE
-    doc = json.loads(path.read_text())
-    if doc.get("version") != FORMAT_VERSION:
-        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    doc = store.read_json(path, "match", (FORMAT_VERSION,))
+    store.check(puzzle, path, doc)
     return Twins(doc["twins"])

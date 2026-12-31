@@ -33,7 +33,6 @@ suggestions the user had to reject.
 """
 
 import heapq
-import json
 import math
 import multiprocessing
 import os
@@ -47,7 +46,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pazurushi import displaced
+from pazurushi import displaced, store
 from pazurushi import sides as sides_mod
 from pazurushi.board import (
     DOUBT_UNIT,
@@ -1636,10 +1635,12 @@ def evaluate(
 # --- persistence -----------------------------------------------------------------------------
 
 
-def save(puzzle: Puzzle, result: Result, model_labels: str) -> None:
+def save(puzzle: Puzzle, result: Result, model_labels: str, made_from: Iterable[Path] = ()) -> None:
+    """``made_from``: the files the solution depends on, in the order of the steps."""
     f = result.board.frame
     doc = {
         "version": FORMAT_VERSION,
+        store.INPUTS: store.inputs(puzzle, *made_from),
         "rows": f.rows,
         "cols": f.cols,
         "border": sorted(f.border),
@@ -1670,8 +1671,7 @@ def save(puzzle: Puzzle, result: Result, model_labels: str) -> None:
             for n, s in enumerate(result.steps)
         ],
     }
-    puzzle.work_dir.mkdir(parents=True, exist_ok=True)
-    (puzzle.work_dir / SOLUTION_FILE).write_text(json.dumps(doc, indent=1))
+    store.write_json(puzzle.work_dir / SOLUTION_FILE, doc, indent=1)
 
 
 @dataclass
@@ -1686,10 +1686,10 @@ class Stored:
 
 def load(puzzle: Puzzle, path: Path | None = None) -> Stored:
     """The solution of the puzzle, or the one in another file."""
-    path = path or puzzle.work_dir / SOLUTION_FILE
-    doc = json.loads(path.read_text())
-    if doc.get("version") != FORMAT_VERSION:
-        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    own = puzzle.work_dir / SOLUTION_FILE
+    doc = store.read_json(path or own, "solve", (FORMAT_VERSION,))
+    if path is None:
+        store.check(puzzle, own, doc)
     steps = [
         Step(
             cell=tuple(p["cell"]),

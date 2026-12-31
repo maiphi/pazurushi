@@ -33,7 +33,6 @@ Additional filters:
   heights of the tab-like profile) for a cheap pre-selection in large puzzles.
 """
 
-import json
 import math
 import multiprocessing
 import os
@@ -44,11 +43,11 @@ from dataclasses import MISSING, dataclass, fields, replace
 import numpy as np
 from scipy.spatial import cKDTree
 
-from pazurushi import images
+from pazurushi import images, store
 from pazurushi import sides as sides_mod
 from pazurushi.puzzle import Puzzle
-from pazurushi.segment import Piece
-from pazurushi.sides import PieceSides
+from pazurushi.segment import PIECES_FILE, Piece
+from pazurushi.sides import SIDES_FILE, PieceSides
 
 MATCHES_FILE = "matches.json"
 FORMAT_VERSION = 3  # 3: one list per field
@@ -732,16 +731,21 @@ def save(
                 break
             kept.add(id(m))
     chosen = [m for m in matches if id(m) in kept]
-    doc = {"version": FORMAT_VERSION, "matches": to_columns(chosen, Match)}
-    puzzle.work_dir.mkdir(parents=True, exist_ok=True)
-    (puzzle.work_dir / MATCHES_FILE).write_text(json.dumps(doc))
+    made_from = store.inputs(
+        puzzle, puzzle.pieces_dir / PIECES_FILE, puzzle.pieces_dir / SIDES_FILE
+    )
+    doc = {
+        "version": FORMAT_VERSION,
+        store.INPUTS: made_from,
+        "matches": to_columns(chosen, Match),
+    }
+    store.write_json(puzzle.work_dir / MATCHES_FILE, doc)
 
 
 def load(puzzle: Puzzle) -> list[Match]:
     path = puzzle.work_dir / MATCHES_FILE
-    doc = json.loads(path.read_text())
-    if doc.get("version") != FORMAT_VERSION:
-        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    doc = store.read_json(path, "match", (FORMAT_VERSION,))
+    store.check(puzzle, path, doc)
     columns = doc["matches"]
     columns["shift"] = [tuple(v) for v in columns["shift"]]
     return from_columns(columns, Match)

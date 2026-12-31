@@ -117,8 +117,9 @@ def score(pz: Puzzle, options: ScoreOptions | None = None, say: Say = silent) ->
         listed = ", ".join(skipped[:10]) + (", ..." if len(skipped) > 10 else "")
         say(f"warning   too little colour overlap, {len(skipped)} pairs dropped: {listed}")
 
-    has_truth = (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists()
-    truth = groundtruth.load(pz).pairs if has_truth else []
+    known = groundtruth.for_evaluation(pz, all_sides, say)
+    has_truth = known is not None
+    truth = known.pairs if has_truth else []
     truth_map: dict[str, str] = {}
     for a, i, b, j in truth:
         truth_map[f"{a}/{i}"] = f"{b}/{j}"
@@ -281,10 +282,7 @@ def solve(pz: Puzzle, options: SolveOptions | None = None, say: Say = silent) ->
             frame = board.Frame(frame.cols, frame.rows, pz.border)
         say(describe_derived_grid(frame, frames[1:], all_sides))
     rows, cols = frame.rows, frame.cols
-    try:
-        prior = reference.load_prior(pz, frame) if options.reference else None
-    except ValueError as e:
-        raise PuzzleError(str(e)) from None
+    prior = reference.load_prior(pz, frame) if options.reference else None
     if prior is not None:
         say(
             f"reference {len(prior.located)}/{len(all_sides)} pieces located "
@@ -351,7 +349,14 @@ def solve(pz: Puzzle, options: SolveOptions | None = None, say: Say = silent) ->
         result = settle_misplaced(pz, all_sides, result, params, say)
         result = settle_twins(pz, all_sides, result, params, say)
     elapsed = time.perf_counter() - start
-    solver.save(pz, result, labels)
+    made_from = [
+        pz.pieces_dir / segment.PIECES_FILE,
+        pz.pieces_dir / sides.SIDES_FILE,
+        *([pz.work_dir / reference.REFERENCE_FILE] if options.reference else []),
+        pz.work_dir / geometry.MATCHES_FILE,
+        pz.work_dir / calibrate.SCORES_FILE,
+    ]
+    solver.save(pz, result, labels, made_from)
     return Solved(result, b, all_sides, scores, labels, params, built, elapsed)
 
 

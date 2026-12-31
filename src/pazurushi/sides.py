@@ -23,16 +23,15 @@ directions, each reduced by its nominal multiple of 90 degrees.
 
 import contextlib
 import itertools
-import json
 import math
 from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
 
-from pazurushi import images, workers
+from pazurushi import images, store, workers
 from pazurushi.puzzle import Puzzle
-from pazurushi.segment import DEBUG_DIR, Piece
+from pazurushi.segment import DEBUG_DIR, PIECES_FILE, Piece
 
 SIDES_FILE = "sides.json"
 FORMAT_VERSION = 1
@@ -402,6 +401,7 @@ def counts(results: list[PieceSides]) -> dict[str, int]:
 def save(puzzle: Puzzle, results: list[PieceSides], failed: dict[str, str]) -> None:
     doc = {
         "version": FORMAT_VERSION,
+        store.INPUTS: store.inputs(puzzle, puzzle.pieces_dir / PIECES_FILE),
         "pieces": [
             {
                 "id": r.id,
@@ -415,14 +415,13 @@ def save(puzzle: Puzzle, results: list[PieceSides], failed: dict[str, str]) -> N
         ],
         "failed": failed,
     }
-    (puzzle.pieces_dir / SIDES_FILE).write_text(json.dumps(doc, indent=1))
+    store.write_json(puzzle.pieces_dir / SIDES_FILE, doc, indent=1)
 
 
 def load(puzzle: Puzzle) -> list[PieceSides]:
     path = puzzle.pieces_dir / SIDES_FILE
-    doc = json.loads(path.read_text())
-    if doc.get("version") != FORMAT_VERSION:
-        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    doc = store.read_json(path, "sides", (FORMAT_VERSION,))
+    store.check(puzzle, path, doc)
     return [
         PieceSides(
             id=e["id"],

@@ -1,0 +1,153 @@
+"""Results of the steps: missing, unreadable and outdated files."""
+
+import json
+import shutil
+
+import cv2
+import numpy as np
+import pytest
+import synth
+
+from pazurushi import puzzle, segment, session, sides, store
+from pazurushi.cli import main
+from pazurushi.puzzle import PuzzleError
+
+
+def run(root, *commands: str) -> None:
+    for command in commands:
+        assert main([*command.split(), str(root)]) == 0, command
+
+
+def error(root, command: str, capsys) -> str:
+    capsys.readouterr()
+    assert main([*command.split(), str(root)]) == 1
+    return capsys.readouterr().err
+
+
+def with_reference(root) -> None:
+    synth.puzzle_dir(root)
+    picture = cv2.imread(str(root / "ground_truth" / "assembled.png"))
+    cv2.imwrite(str(root / "reference.png"), picture)
+    toml = root / puzzle.PUZZLE_FILE
+    toml.write_text('reference = "reference.png"\n' + toml.read_text())
+
+
+@pytest.fixture(scope="module")
+def solved(tmp_path_factory):
+    """A puzzle after all steps, to be copied."""
+    root = tmp_path_factory.mktemp("solved")
+    with_reference(root)
+    run(root, "segment", "sides", "groundtruth", "match", "score --truth", "locate", "solve")
+    return root
+
+
+@pytest.fixture
+def copy(solved, tmp_path):
+    return shutil.copytree(solved, tmp_path / "puzzle")
+
+
+def recut(root) -> None:
+    """Pieces from other settings."""
+    run(root, "segment --threshold 45")
+
+
+def test_a_missing_step_is_named(tmp_path, capsys) -> None:
+    with_reference(tmp_path)
+    for command in ("sides", "match", "score"):
+        assert "run 'pazurushi segment' first" in error(tmp_path, command, capsys)
+    run(tmp_path, "segment")
+    for command in ("match", "score", "locate", "solve"):
+        assert "run 'pazurushi sides' first" in error(tmp_path, command, capsys)
+    run(tmp_path, "sides")
+    assert "run 'pazurushi match' first" in error(tmp_path, "score", capsys)
+    assert "run 'pazurushi score' first" in error(tmp_path, "solve", capsys)
+
+
+def test_outdated_results_are_refused(copy, capsys) -> None:
+    recut(copy)
+    assert "run 'pazurushi sides'" in error(copy, "solve", capsys)
+    run(copy, "sides")
+    assert "run 'pazurushi match'" in error(copy, "solve", capsys)
+    assert "run 'pazurushi match'" in error(copy, "score", capsys)
+    with pytest.raises(PuzzleError, match="run 'pazurushi match'"):
+        session.open_workspace(puzzle.load(copy))
+    run(copy, "match")
+    assert "run 'pazurushi score'" in error(copy, "solve", capsys)
+    run(copy, "score --truth")
+    assert "run 'pazurushi locate'" in error(copy, "solve", capsys)
+    run(copy, "solve --no-reference", "locate")
+    run(copy, "solve")
+
+
+def test_the_same_result_keeps_the_later_ones(copy) -> None:
+    run(copy, "segment", "sides", "solve")
+
+
+def test_another_picture_needs_locate(copy, capsys) -> None:
+    path = copy / "reference.png"
+    cv2.imwrite(str(path), np.full((300, 400, 3), 128, np.uint8))
+    assert "run 'pazurushi locate'" in error(copy, "solve", capsys)
+    # The new picture shows nothing: the old places are not used any more.
+    error(copy, "locate", capsys)
+    run(copy, "solve")
+    assert "pieces located" not in capsys.readouterr().out
+
+
+def test_a_damaged_scan_is_reported(tmp_path, capsys) -> None:
+    synth.puzzle_dir(tmp_path)
+    scan = puzzle.load(tmp_path).scans[0].path
+    scan.write_bytes(scan.read_bytes()[:3000])
+    assert f"cannot read {scan}" in error(tmp_path, "segment", capsys)
+
+
+@pytest.mark.parametrize("content", [b"", b"{", b"[]", b'{"version": 99}', b"\xff\xfe"])
+def test_damaged_results_are_reported(copy, capsys, content: bytes) -> None:
+    (copy / "pieces" / sides.SIDES_FILE).write_bytes(content)
+    assert "run 'pazurushi sides' again" in error(copy, "match", capsys)
+    (copy / "pieces" / segment.CONTOURS_FILE).write_bytes(content)
+    assert "run 'pazurushi segment'" in error(copy, "sides", capsys)
+
+
+def test_ground_truth_with_unknown_pieces_is_not_used(copy, capsys) -> None:
+    path = copy / "ground_truth" / "solution.json"
+    path.write_text(path.read_text().replace("T1-01", "T1-77"))
+    capsys.readouterr()
+    run(copy, "match")
+    assert "no evaluation: 1 pieces of the ground truth do not exist" in capsys.readouterr().out
+    assert "needs ground truth" in error(copy, "score --truth", capsys)
+
+
+def test_files_without_fingerprints_stay_readable(copy) -> None:
+    for name in ("pieces/pieces.json", "pieces/sides.json", "work/twins.json", "work/matches.json"):
+        path = copy / name
+        doc = json.loads(path.read_text())
+        del doc[store.INPUTS]
+        path.write_text(json.dumps(doc))
+    (copy / "work" / "scores.json").unlink()
+    run(copy, "score --truth", "locate", "solve")
+
+
+def test_the_puzzle_directory_may_be_moved(solved, copy) -> None:
+    assert copy != solved
+    run(copy, "solve")
+
+
+def test_changed_dpi_is_reported(copy, capsys) -> None:
+    toml = copy / puzzle.PUZZLE_FILE
+    lines = ["dpi = 77" if x.startswith("dpi") else x for x in toml.read_text().splitlines()]
+    toml.write_text("\n".join(lines))
+    capsys.readouterr()
+    run(copy, "match")
+    assert "dpi in puzzle.toml has changed" in capsys.readouterr().err
+
+
+def test_a_result_is_never_half_written(tmp_path) -> None:
+    path = tmp_path / "work" / "x.json"
+    store.write_json(path, {"a": 1})
+    other = tmp_path / "other.json"
+    other.write_text("not ours")
+    path.unlink()
+    path.symlink_to(other)
+    store.write_json(path, {"a": 2})
+    assert other.read_text() == "not ours" and json.loads(path.read_text()) == {"a": 2}
+    assert [p.name for p in path.parent.iterdir()] == ["x.json"]

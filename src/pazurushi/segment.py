@@ -24,6 +24,7 @@ Contours are stored in pixel coordinates of the piece's crop (x right, y down), 
 (first point not repeated), oriented so that the shoelace area in these coordinates is positive.
 """
 
+import contextlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
@@ -36,7 +37,7 @@ from scipy import ndimage
 from skimage import measure
 from skimage.segmentation import watershed
 
-from pazurushi import fluff, print_edge, workers
+from pazurushi import fluff, print_edge, store, workers
 from pazurushi import images as images_mod
 from pazurushi import rim as rim_mod
 from pazurushi.puzzle import Puzzle, PuzzleError, RimSettings, Scan
@@ -592,7 +593,9 @@ def save(
 
     old = {"pieces": [], "scans": {}}
     if (out / PIECES_FILE).exists():
-        old = json.loads((out / PIECES_FILE).read_text())
+        # If it cannot be read, no crop counts as an own one.
+        with contextlib.suppress(PuzzleError):
+            old = store.read_json(out / PIECES_FILE, "segment")
     own = {
         path
         for entry in old["pieces"]
@@ -608,7 +611,7 @@ def save(
     out.mkdir(parents=True, exist_ok=True)
     # If this run is interrupted, the next one still knows which crops are its own.
     unfinished = {"unfinished": True, "scans": old["scans"], "pieces": [*old["pieces"], *meta]}
-    (out / PIECES_FILE).write_text(json.dumps(unfinished))
+    store.write_json(out / PIECES_FILE, unfinished)
     for path in own:
         path.unlink(missing_ok=True)
     (out / CONTOURS_FILE).unlink(missing_ok=True)
@@ -619,9 +622,10 @@ def save(
         jobs = [(images[result.tray], piece) for result in results for piece in result.pieces]
         list(pool.map(lambda job: _write_crop(out / f"{job[1].id}.png", *job), jobs))
 
-    np.savez_compressed(out / CONTOURS_FILE, **contours)
+    store.write_arrays(out / CONTOURS_FILE, **contours)
     doc = {
         "version": FORMAT_VERSION,
+        store.INPUTS: store.inputs(puzzle, out / CONTOURS_FILE),
         "dpi": puzzle.dpi,
         "scans": {r.tray: {"background": r.background, "threshold": r.threshold} for r in results},
         "rim": asdict(rim) if rim else None,
@@ -629,7 +633,7 @@ def save(
         "edge": edge,
         "pieces": meta,
     }
-    (out / PIECES_FILE).write_text(json.dumps(doc, indent=1))
+    store.write_json(out / PIECES_FILE, doc, indent=1)
 
 
 def _is_crop(path: Path, entry: dict) -> bool:
@@ -649,13 +653,15 @@ def _settings_doc(puzzle: Puzzle) -> dict:
 
 
 def outdated(puzzle: Puzzle) -> str | None:
-    """Why the stored pieces do not match the settings for the cut edges, None if they do."""
+    """Why the stored pieces do not match the settings, None if they do."""
     path = puzzle.pieces_dir / PIECES_FILE
     if not path.exists():
         return None
-    doc = json.loads(path.read_text())
+    doc = store.read_json(path, "segment")
     if "unfinished" in doc:
         return "'segment' was interrupted"
+    if doc.get("dpi", puzzle.dpi) != puzzle.dpi:
+        return "dpi in puzzle.toml has changed since the pieces were cut out"
     if "rim_settings" not in doc:
         return "the pieces were cut out before cut edges were removed"
     # Settings added since then had no effect.
@@ -724,23 +730,19 @@ def _write_crop(path: Path, img: np.ndarray, piece: Piece) -> None:
 
 def load(puzzle: Puzzle) -> list[Piece]:
     out = puzzle.pieces_dir
-    doc = json.loads((out / PIECES_FILE).read_text())
+    doc = store.read_json(out / PIECES_FILE, "segment")
     if "unfinished" in doc:
         raise PuzzleError("'segment' was interrupted, run it again")
-    if doc.get("version") != FORMAT_VERSION:
-        raise ValueError(f"{out / PIECES_FILE}: unsupported format version {doc.get('version')}")
-    with np.load(out / CONTOURS_FILE) as contours:
-        return [
-            Piece(
-                **{
-                    **entry,
-                    "bbox": tuple(entry["bbox"]),
-                    "centroid": tuple(entry["centroid"]),
-                },
-                contour=contours[entry["id"]],
-            )
-            for entry in doc["pieces"]
-        ]
+    doc = store.read_json(out / PIECES_FILE, "segment", (FORMAT_VERSION,))
+    store.check(puzzle, out / PIECES_FILE, doc)
+    contours = store.read_arrays(out / CONTOURS_FILE, "segment")
+    return [
+        Piece(
+            **{**entry, "bbox": tuple(entry["bbox"]), "centroid": tuple(entry["centroid"])},
+            contour=contours[entry["id"]],
+        )
+        for entry in doc["pieces"]
+    ]
 
 
 def write_debug(puzzle: Puzzle, result: ScanResult, img: np.ndarray) -> Path:
@@ -770,5 +772,5 @@ def write_debug(puzzle: Puzzle, result: ScanResult, img: np.ndarray) -> Path:
 def read_scan(scan: Scan) -> np.ndarray:
     img = cv2.imread(str(scan.path), cv2.IMREAD_COLOR)
     if img is None:
-        raise ValueError(f"cannot read {scan.path}")
+        raise PuzzleError(f"cannot read {scan.path}")
     return img

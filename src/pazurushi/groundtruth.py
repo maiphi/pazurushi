@@ -28,7 +28,6 @@ A pose maps crop coordinates p of a piece to assembled coordinates:
 convention) and center the mean of the piece's 4 refined corners.
 """
 
-import json
 import math
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -41,7 +40,7 @@ from scipy.spatial import cKDTree
 
 from pazurushi import images as images_mod
 from pazurushi import sides as sides_mod
-from pazurushi import workers
+from pazurushi import store, workers
 from pazurushi.assemble import Layout
 from pazurushi.board import Board
 from pazurushi.puzzle import IMAGE_SUFFIXES, Puzzle
@@ -659,8 +658,7 @@ def save(
         "interchangeable": solution.interchangeable,
     }
     path = puzzle.ground_truth_dir / SOLUTION_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(doc, indent=1))
+    store.write_json(path, doc, indent=1)
     return path
 
 
@@ -673,9 +671,7 @@ def _relative(puzzle: Puzzle, path: Path) -> str:
 
 def load(puzzle: Puzzle) -> Solution:
     path = puzzle.ground_truth_dir / SOLUTION_FILE
-    doc = json.loads(path.read_text())
-    if doc.get("version") not in READABLE_VERSIONS:
-        raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
+    doc = store.read_json(path, "groundtruth", READABLE_VERSIONS)
     poses = {
         pid: Pose(
             id=pid,
@@ -689,6 +685,21 @@ def load(puzzle: Puzzle) -> Solution:
     cells = {pid: tuple(e["cell"]) for pid, e in doc["pieces"].items() if e["cell"] is not None}
     pairs = [tuple(p) for p in doc["pairs"]]
     return Solution(poses, pairs, cells, [], doc.get("interchangeable", {}))
+
+
+def for_evaluation(puzzle: Puzzle, all_sides: list[PieceSides], say) -> Solution | None:
+    """The ground truth, if there is one that knows the pieces."""
+    if not (puzzle.ground_truth_dir / SOLUTION_FILE).exists():
+        return None
+    solution = load(puzzle)
+    unknown = solution.poses.keys() - {ps.id for ps in all_sides}
+    if unknown:
+        say(
+            f"warning   no evaluation: {len(unknown)} pieces of the ground truth do not exist "
+            f"(any more), e.g. {min(unknown)}; run 'pazurushi groundtruth' again"
+        )
+        return None
+    return solution
 
 
 # --- debug output ----------------------------------------------------------------------------
