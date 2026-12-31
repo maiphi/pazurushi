@@ -371,15 +371,15 @@ def cmd_match(args: argparse.Namespace) -> int:
     pieces = segment.load(pz)
     all_sides = sides.load(pz)
     params = geometry.MatchParams(prefilter=args.prefilter)
-    found = twins.find(pieces, all_sides)
+    found = twins.find(pieces, all_sides) if pz.matching.twins else twins.Twins()
     twins.save(pz, found)
     if found.of:
         print(f"twins     {len(found.of)} of {len(pieces)} pieces are cut by a repeated pattern")
     start = time.perf_counter()
-    curves = geometry.side_curves(pieces, all_sides, params)
+    curves = geometry.side_curves(*twins.average(pieces, all_sides, found), params)
     matches = geometry.match_all(curves, params, found.classes())
     elapsed = time.perf_counter() - start
-    geometry.save(pz, matches, params.keep)
+    geometry.save(pz, matches, params.keep, found.classes())
     tabs = sum(c.kind == sides.TAB for c in curves)
     print(
         f"matched   {tabs} tabs x {len(curves) - tabs} blanks: {len(matches)} pairs aligned "
@@ -445,12 +445,18 @@ def print_evaluation(ev, prefix: str = "", negate: bool = False) -> None:
         )
 
 
+# Longest list of misranked sides.
+MISRANKED = 50
+
+
 def print_misranked(ev, prefix: str = "") -> None:
     p = f"{prefix:<10}" if prefix else ""
     bad = sorted(((r or 999, key) for key, r in ev.ranks.items() if r != 1), reverse=True)
     if bad:
         print(
-            f"{p}not top-1 " + ", ".join(f"{key} (rank {r if r != 999 else '-'})" for r, key in bad)
+            f"{p}not top-1 "
+            + ", ".join(f"{key} (rank {r if r != 999 else '-'})" for r, key in bad[:MISRANKED])
+            + (f", and {len(bad) - MISRANKED} more" if len(bad) > MISRANKED else "")
         )
 
 
@@ -476,7 +482,17 @@ def cmd_score(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from pazurushi import calibrate, color, geometry, groundtruth, segment, sides
+    from pazurushi import (
+        calibrate,
+        color,
+        geometry,
+        groundtruth,
+        loops,
+        seam_profile,
+        segment,
+        sides,
+        twins,
+    )
 
     pz = puzzle.load(args.puzzle_dir)
     features = args.features or calibrate.DEFAULT_FEATURES
@@ -495,13 +511,18 @@ def cmd_score(args: argparse.Namespace) -> int:
     matches = geometry.load(pz)
     params = color.ColorParams()
     start = time.perf_counter()
-    strips = color.side_strips(pz, pieces, all_sides, params)
+    # The matches are in the frames of the averaged corners.
+    same = twins.load(pz)
+    shapes, shape_sides = twins.average(pieces, all_sides, same)
+    strips = color.side_strips(pz, pieces, shape_sides, params)
     scores = []
     skipped = []
+    kept = []
     for m, f in zip(matches, color.compare_all(strips, matches, params), strict=True):
         if f is None:
             skipped.append(f"{m.tab}+{m.blank}")
             continue
+        kept.append(m)
         scores.append(
             calibrate.PairScore(
                 tab=m.tab,
@@ -516,7 +537,8 @@ def cmd_score(args: argparse.Namespace) -> int:
     elapsed = time.perf_counter() - start
     print(f"colour    {len(strips)} sides, {len(scores)} pairs in {elapsed:.1f} s")
     if skipped:
-        print(f"warning   too little colour overlap, dropped: {', '.join(skipped)}")
+        listed = ", ".join(skipped[:10]) + (", ..." if len(skipped) > 10 else "")
+        print(f"warning   too little colour overlap, {len(skipped)} pairs dropped: {listed}")
 
     has_truth = (pz.ground_truth_dir / groundtruth.SOLUTION_FILE).exists()
     truth = groundtruth.load(pz).pairs if has_truth else []
@@ -529,6 +551,10 @@ def cmd_score(args: argparse.Namespace) -> int:
     blanks = [s.blank for s in scores]
     x = np.array([s.values(features) for s in scores])
     y = np.array([truth_map.get(s.tab) == s.blank for s in scores], float)
+    index = loops.SideIndex({ps.id: [s.kind for s in ps.sides] for ps in all_sides})
+    loop_params = loops.LoopParams(rounds=pz.matching.loops)
+    tab_numbers, blank_numbers = index.of(tabs), index.of(blanks)
+    learned = None
     model_path = pz.work_dir / calibrate.MODEL_FILE
     if args.model:
         # model.json always belongs to scores.json: solve recalibrates with its features.
@@ -559,16 +585,47 @@ def cmd_score(args: argparse.Namespace) -> int:
             print("pseudo    too few loop labels, model from clear pairs")
         if not result.converged:
             print("warning   pseudo-labels still changing after the last round")
+        if pz.matching.learn and pz.matching.loops and "geo" in features:
+            curves = geometry.side_curves(shapes, shape_sides, geometry.MatchParams())
+            profiles = seam_profile.measure(curves, kept, same.classes())
+            learned = calibrate.learn_profile(
+                x,
+                profiles,
+                model.llr(x),
+                tab_numbers,
+                blank_numbers,
+                index.kinds,
+                features,
+                args.reg,
+                loop_params=loop_params,
+            )
+        if learned is not None:
+            model = learned.model
+            x = np.column_stack([x, learned.rating])
+            for s, v in zip(scores, learned.rating, strict=True):
+                s.profile = float(v)
+            counts = " -> ".join(str(n) for n in learned.seams)
+            print(f"learned   profile of the seams from {counts} certain ones")
         calibrate.save_model(model_path, model)
         print(f"model     self-calibrated -> {model_path}")
     weights = ", ".join(f"{f} {w:.2f}" for f, w in zip(model.features, model.weights, strict=True))
     print(f"model     weights (standardized log inputs): {weights}, bias {model.bias:.2f}")
     llr = model.llr(x)
-    for s, v in zip(scores, llr, strict=True):
-        s.llr = float(v)
+    beliefs = (
+        learned.beliefs
+        if learned is not None
+        else loops.reinforce(llr, tab_numbers, blank_numbers, index.kinds, loop_params)
+    )
+    for s, v, e, p in zip(scores, llr, beliefs.evidence, beliefs.probability, strict=True):
+        s.llr, s.loops, s.probability = float(v), float(e), float(p)
     calibrate.save_scores(pz, scores, model)
     _, posterior, best = calibrate.rank1_posteriors(llr, tabs, blanks)
     print_calibration(posterior, y[best] if has_truth else None, "model")
+    if pz.matching.loops:
+        sure = beliefs.probability > calibrate.LearnParams.sure
+        right = f", {int(y[sure].sum())} of them right" if has_truth else ""
+        count = int((index.kinds == sides.TAB).sum())
+        print(f"loops     {int(sure.sum())} of {count} seams certain{right}")
 
     if args.show:
         by_pair = {(m.tab, m.blank): m for m in matches}
@@ -585,6 +642,11 @@ def cmd_score(args: argparse.Namespace) -> int:
     ev = geometry.evaluate(sorted(scores, key=lambda s: s.score), truth)
     print_evaluation(ev, "model", negate=True)
     print_misranked(ev, "model")
+    if pz.matching.loops:
+        with_loops = [calibrate.PairScore(**{**vars(s), "llr": s.llr + s.loops}) for s in scores]
+        ev = geometry.evaluate(sorted(with_loops, key=lambda s: s.score), truth)
+        print_evaluation(ev, "loops", negate=True)
+        print_misranked(ev, "loops")
     if model.labels != "truth" or args.model:
         reference = calibrate.fit(x, y, model.features, args.reg)
         _, posterior, best = calibrate.rank1_posteriors(reference.llr(x), tabs, blanks)

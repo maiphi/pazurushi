@@ -19,8 +19,8 @@ score combines:
   can slide a wrong blank along the chord until the curves fit fairly well; the corners then no
   longer coincide. The corners themselves are only known to a few px, hence the small weight.
 
-If the die pattern repeats (twins.py), every seam was cut and scanned several times. The residuals
-are then averaged over all pairs of corresponding sides, which get the same score.
+If the die pattern repeats (twins.py), every seam was cut and scanned several times. The outlines
+are then averaged over the twins, and corresponding sides get the same matches.
 
 Additional filters:
 
@@ -39,10 +39,9 @@ import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 
 import numpy as np
-from scipy.sparse import csr_array
 from scipy.spatial import cKDTree
 
 from pazurushi import sides as sides_mod
@@ -51,7 +50,7 @@ from pazurushi.segment import Piece
 from pazurushi.sides import PieceSides
 
 MATCHES_FILE = "matches.json"
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3  # 3: one list per field
 
 # Border position of a side: flat neighbour before it, after it, or none.
 BORDER_NONE, BORDER_PREV, BORDER_NEXT = 0, -1, 1
@@ -497,43 +496,20 @@ def _compatible_blanks(tabs: list[SideCurve], blanks: list[SideCurve]) -> list[n
     return [np.setdiff1d(by_border[-t.border], pieces.get(t.piece, [])) for t in tabs]
 
 
-def _class_labels(curves: list[SideCurve], classes: dict[str, str]) -> np.ndarray:
-    return np.unique([classes.get(c.key, c.key) for c in curves], return_inverse=True)[1]
-
-
-def _average_over_classes(scores: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
-    """Finite scores replaced by the mean over the finite ones with the same two labels."""
-    known = np.isfinite(scores)
-    by_row, by_col = (
-        csr_array((np.ones(len(v), np.float32), (v, np.arange(len(v))))) for v in (rows, cols)
-    )
-
-    def summed(values: np.ndarray) -> np.ndarray:
-        return (by_col @ (by_row @ values).T).T
-
-    mean = summed(np.where(known, scores, 0)) / np.maximum(summed(known.astype(np.float32)), 1)
-    return np.where(known, mean[rows][:, cols], np.inf).astype(np.float32)
-
-
-def _rate_by_classes(matches: list[Match], classes: dict[str, str], params: MatchParams) -> None:
-    """Final scores: residuals averaged over corresponding pairs, and the measured typical gap."""
-    matches.sort(key=lambda m: m.score)
-    if not matches:
-        return
-    keys = [(classes.get(m.tab, m.tab), classes.get(m.blank, m.blank)) for m in matches]
-    number: dict[tuple[str, str], int] = {}
-    label = np.array([number.setdefault(k, len(number)) for k in keys])
-    count = np.bincount(label)
-
-    def mean(values: list[float]) -> np.ndarray:
-        return (np.bincount(label, values) / count)[label]
-
-    rms = np.sqrt(mean([m.rms**2 for m in matches]))
-    corner = mean([m.corner_rms for m in matches])
-    scores = rate(rms, mean([m.gap for m in matches]), corner, typical_gap(matches), params)
-    for m, score in zip(matches, scores, strict=True):
-        m.score = float(score)
-    matches.sort(key=lambda m: m.score)
+def _for_all_twins(
+    matches: list[Match], curves: list[SideCurve], classes: dict[str, str]
+) -> list[Match]:
+    """The matches between the first pieces of every class, for all pairs of their twins."""
+    members: dict[str, list[SideCurve]] = {}
+    for c in curves:
+        members.setdefault(classes.get(c.key, c.key), []).append(c)
+    return [
+        replace(m, tab=t.key, blank=b.key)
+        for m in matches
+        for t in members[m.tab]
+        for b in members[m.blank]
+        if t.piece != b.piece
+    ]
 
 
 def match_all(
@@ -541,10 +517,12 @@ def match_all(
 ) -> list[Match]:
     """Compatible tab/blank pairs, best first: those preselected by the coarse passes, or by the
     features (``params.prefilter``), or all of them (``params.refine`` = 0). ``classes``: a common
-    name for the corresponding sides of twins, by side key (Twins.classes)."""
+    name for the corresponding sides of twins, by side key (Twins.classes). Their curves should be
+    averaged (twins.average); only one of them is matched, and all of them get the result."""
     classes = classes or {}
-    tabs = [c for c in curves if c.kind == sides_mod.TAB]
-    blanks = [c for c in curves if c.kind == sides_mod.BLANK]
+    first = [c for c in curves if classes.get(c.key, c.key) == c.key]
+    tabs = [c for c in first if c.kind == sides_mod.TAB]
+    blanks = [c for c in first if c.kind == sides_mod.BLANK]
     if not tabs or not blanks:
         return []
     if 0 < params.refine < params.keep:
@@ -553,7 +531,6 @@ def match_all(
         raise ValueError(
             f"preselect ({params.preselect}) must not be less than refine ({params.refine})"
         )
-    tab_labels, blank_labels = _class_labels(tabs, classes), _class_labels(blanks, classes)
     candidates = _compatible_blanks(tabs, blanks)
     if params.prefilter > 0:
         tree = cKDTree(np.array([b.features for b in blanks]))
@@ -584,8 +561,6 @@ def match_all(
             scores = np.full((len(tabs), len(blanks)), np.inf, np.float32)
             for (t, c, _, _), row in zip(jobs, run(_coarse_row, jobs), strict=True):
                 scores[t, c] = row
-            if classes:
-                scores = _average_over_classes(scores, tab_labels, blank_labels)
             return [np.flatnonzero(row) for row in _best_pairs(scores, keep)]
 
         # Spread over all tabs: pieces of a tray may have the same defects.
@@ -602,8 +577,13 @@ def match_all(
             for part in run(_match_tab, [(t, c, gap) for t, c in enumerate(candidates)])
             for m in part
         ]
-    _rate_by_classes(matches, classes, params)
-    return matches
+    if matches:
+        matches.sort(key=lambda m: m.score)
+        gap = typical_gap(matches)
+        for m in matches:
+            m.score = float(rate(m.rms, m.gap, m.corner_rms, gap, params))
+        matches.sort(key=lambda m: m.score)
+    return _for_all_twins(matches, curves, classes) if classes else matches
 
 
 def ranked(matches: list[Match]) -> dict[str, list[Match]]:
@@ -690,17 +670,40 @@ def feature_recall(curves: list[SideCurve], pairs, k: int) -> float:
 # --- persistence -----------------------------------------------------------------------------
 
 
-def save(puzzle: Puzzle, matches: list[Match], keep: int) -> None:
-    """Keeps the best ``keep`` candidates of every side."""
+def to_columns(items: list, cls: type) -> dict[str, list]:
+    """One list per field, numbers rounded: large puzzles have millions of pairs."""
+
+    def short(v):
+        if isinstance(v, tuple):
+            return [short(x) for x in v]
+        return float(f"{v:.6g}") if isinstance(v, float) else v
+
+    return {f.name: [short(getattr(x, f.name)) for x in items] for f in fields(cls)}
+
+
+def from_columns(columns: dict[str, list], cls: type) -> list:
+    names = [f.name for f in fields(cls)]
+    return [cls(*row) for row in zip(*(columns[n] for n in names), strict=True)]
+
+
+def save(
+    puzzle: Puzzle, matches: list[Match], keep: int, classes: dict[str, str] | None = None
+) -> None:
+    """Keeps the best ``keep`` candidates of every side; twins (``classes``) count as one."""
+    classes = classes or {}
     kept = set()
-    for cands in ranked(matches).values():
-        kept.update(id(m) for m in cands[:keep])
-    doc = {
-        "version": FORMAT_VERSION,
-        "matches": [vars(m) for m in matches if id(m) in kept],
-    }
+    for key, cands in ranked(matches).items():
+        shapes: set[str] = set()
+        for m in cands:
+            partner = other(m, key)
+            shapes.add(classes.get(partner, partner))
+            if len(shapes) > keep:
+                break
+            kept.add(id(m))
+    chosen = [m for m in matches if id(m) in kept]
+    doc = {"version": FORMAT_VERSION, "matches": to_columns(chosen, Match)}
     puzzle.work_dir.mkdir(parents=True, exist_ok=True)
-    (puzzle.work_dir / MATCHES_FILE).write_text(json.dumps(doc, indent=0))
+    (puzzle.work_dir / MATCHES_FILE).write_text(json.dumps(doc))
 
 
 def load(puzzle: Puzzle) -> list[Match]:
@@ -708,7 +711,9 @@ def load(puzzle: Puzzle) -> list[Match]:
     doc = json.loads(path.read_text())
     if doc.get("version") != FORMAT_VERSION:
         raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
-    return [Match(**{**m, "shift": tuple(m["shift"])}) for m in doc["matches"]]
+    columns = doc["matches"]
+    columns["shift"] = [tuple(v) for v in columns["shift"]]
+    return from_columns(columns, Match)
 
 
 # --- debug output ----------------------------------------------------------------------------

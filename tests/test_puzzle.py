@@ -69,6 +69,9 @@ def test_reference_excluded_from_scans(puzzle_dir: Path) -> None:
         ('reference = "missing.png"\n', "not found"),
         ("[rim]\ntapper_mm = 0.2\n", "unknown key 'tapper_mm'"),
         ("[rim]\nparallax = 0.006\n", "invalid value"),
+        ("[matching]\nloop = 3\n", "unknown key 'loop'"),
+        ("[matching]\nloops = -1\n", "invalid value"),
+        ("[matching]\nlearn = 1\n", "invalid value"),
     ],
 )
 def test_load_invalid(puzzle_dir: Path, extra: str, message: str) -> None:

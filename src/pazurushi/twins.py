@@ -3,7 +3,8 @@
 The die of a large puzzle may consist of several identical sections. Every piece then has a twin
 in each of the other sections whose outline differs only by the noise of cut and scan. That is a
 curse, because neighbours cannot be told from the twins of neighbours by shape, and a blessing:
-every seam has been cut and scanned several times, and averaging takes out frayed edges.
+every seam has been cut and scanned several times, and averaging takes out frayed edges
+(``average``).
 
 The outlines of all pieces are compared in all four orientations. The nearest pieces are twins up
 to the first jump of the distance: twins differ by noise only, all others by their shape. Only
@@ -12,9 +13,10 @@ have to agree, and all members of a group have to be twins of each other.
 """
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 from scipy.spatial import cKDTree
 
 from pazurushi import geometry, workers
@@ -179,6 +181,94 @@ def find(
     if len(out) < params.min_share * len(all_sides):
         return Twins()
     return Twins(out)
+
+
+# --- averaged outlines -----------------------------------------------------------------------
+
+# Points further apart than this share of the side length after alignment do not correspond: one of
+# the twins is damaged there.
+_MAX_APART = 0.04
+# Points on each side of a contour point for its normal, and smoothing (points) of the correction:
+# the nearest points jump a little along the outline.
+_NORMAL_REACH = 2
+_SMOOTH = 1.0
+
+
+def _rigid(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Rotation and translation that bring the source points onto the target points."""
+    cs, ct = source.mean(axis=0), target.mean(axis=0)
+    h = (source - cs).T @ (target - ct)
+    angle = np.arctan2(h[0, 1] - h[1, 0], h[0, 0] + h[1, 1])
+    rot = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+    return rot, ct - rot @ cs
+
+
+class _Shapes:
+    """Contours and corners of all pieces, once per worker process."""
+
+    def __init__(self, contours: dict, corners: dict, params: TwinParams):
+        self.contours, self.corners, self.params = contours, corners, params
+
+
+def _averaged(state: _Shapes, job: tuple[str, dict[str, int]]) -> tuple[np.ndarray, np.ndarray]:
+    """Contour (same points, moved along their normals) and corners of a piece, averaged with
+    those of its twins."""
+    pid, others = job
+    contour, corners = state.contours[pid], state.corners[pid]
+    tangent = np.roll(contour, -_NORMAL_REACH, 0) - np.roll(contour, _NORMAL_REACH, 0)
+    normals = np.column_stack([tangent[:, 1], -tangent[:, 0]])
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
+    apart = _MAX_APART * float(np.linalg.norm(corners - np.roll(corners, -1, 0), axis=1).mean())
+    tree = cKDTree(contour)
+    offsets, all_corners = [np.zeros(len(contour))], [corners]
+    for twin, turn in others.items():
+        # Side i of the piece is side i + turn of the twin, and so are the corners.
+        own = np.roll(state.corners[twin], -turn, axis=0)
+        points = state.contours[twin]
+        rot, shift = _rigid(own, corners)
+        for _ in range(state.params.iterations):
+            distance, at = tree.query(points @ rot.T + shift)
+            used = distance <= np.quantile(distance, state.params.trim)
+            rot, shift = _rigid(points[used], contour[at[used]])
+        moved = points @ rot.T + shift
+        distance, at = cKDTree(moved).query(contour)
+        off = np.einsum("ij,ij->i", moved[at] - contour, normals)
+        offsets.append(np.where(distance < apart, off, 0.0))
+        all_corners.append(own @ rot.T + shift)
+    mean = gaussian_filter1d(np.mean(offsets, axis=0), _SMOOTH, mode="wrap")
+    return contour + mean[:, None] * normals, np.mean(all_corners, axis=0)
+
+
+def average(
+    pieces: list[Piece],
+    all_sides: list[PieceSides],
+    twins: Twins,
+    params: TwinParams | None = None,
+) -> tuple[list[Piece], list[PieceSides]]:
+    """The pieces with the outlines and corners averaged over their twins, for matching. Ragged
+    edges and fluff differ from cut to cut, the shape does not. Everything stays in the
+    coordinates of the piece, and the points of a contour keep their order."""
+    if not twins.of:
+        return pieces, all_sides
+    contours = {p.id: p.contour for p in pieces}
+    corners = {ps.id: ps.corners for ps in all_sides}
+    jobs = list(twins.of.items())
+    args = (contours, corners, params or TwinParams())
+    found = workers.in_workers(_averaged, jobs, _Shapes, args, PARALLEL_MIN_PIECES)
+    new = {pid: shape for (pid, _), shape in zip(jobs, found, strict=True)}
+    out_sides = []
+    for ps in all_sides:
+        if ps.id in new:
+            c = new[ps.id][1]
+            lengths = np.linalg.norm(np.roll(c, -1, axis=0) - c, axis=1)
+            moved = [replace(s, length=float(n)) for s, n in zip(ps.sides, lengths, strict=True)]
+            ps = replace(ps, corners=c, sides=moved)
+        out_sides.append(ps)
+    out = [replace(p, contour=new[p.id][0]) if p.id in new else p for p in pieces]
+    return out, out_sides
+
+
+# --- persistence -----------------------------------------------------------------------------
 
 
 def save(puzzle: Puzzle, twins: Twins) -> None:

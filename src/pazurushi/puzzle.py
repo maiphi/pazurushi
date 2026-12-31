@@ -50,6 +50,18 @@ class RimSettings:
 
 
 @dataclass(frozen=True)
+class MatchingSettings:
+    """Table ``[matching]``: what ``match`` and ``score`` learn from the puzzle itself."""
+
+    # Average the outlines of pieces cut by a repeated die pattern (``twins``).
+    twins: bool = True
+    # Learn from certain seams what differences along a seam are normal (``seam_profile``).
+    learn: bool = True
+    # Rounds in which closed loops of four pieces confirm their seams (``loops``). 0: off.
+    loops: int = 8
+
+
+@dataclass(frozen=True)
 class Puzzle:
     root: Path
     name: str
@@ -65,6 +77,7 @@ class Puzzle:
     # a neighbouring segment.
     border: frozenset[int] = frozenset(range(4))
     rim: RimSettings = RimSettings()
+    matching: MatchingSettings = MatchingSettings()
 
     @property
     def pieces_dir(self) -> Path:
@@ -163,6 +176,9 @@ def load(root: Path) -> Puzzle:
         height_mm=None if height_mm is None else float(height_mm),
         border=border,
         rim=_rim_settings(get("rim", dict, required=False) or {}, toml_path),
+        matching=_settings(
+            get("matching", dict, required=False) or {}, "matching", MatchingSettings, toml_path
+        ),
     )
 
 
@@ -191,6 +207,24 @@ def _rim_settings(table: dict, toml_path: Path) -> RimSettings:
             raise PuzzleError(f"{toml_path}: [rim] '{key}' has invalid value {value!r}")
         values[key] = value
     return RimSettings(**values)
+
+
+def _settings(table: dict, name: str, cls: type, toml_path: Path):
+    """A table of switches and numbers (>= 0); the type of each default says which one it is."""
+    defaults = {f.name: f.default for f in fields(cls)}
+    for key, value in table.items():
+        if key not in defaults:
+            known = ", ".join(sorted(defaults))
+            raise PuzzleError(f"{toml_path}: [{name}] has unknown key '{key}' (known: {known})")
+        kind = type(defaults[key])
+        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if kind is bool:
+            valid = isinstance(value, bool)
+        else:
+            valid = number and value >= 0 and (kind is float or isinstance(value, int))
+        if not valid:
+            raise PuzzleError(f"{toml_path}: [{name}] '{key}' has invalid value {value!r}")
+    return cls(**table)
 
 
 def _resolve_scans(
@@ -255,6 +289,12 @@ scans = [{scan_list}]
 # [rim]
 # margin_mm = 0.1  # cut this much more off the motif in the piece images
 # remove = false   # keep the cut edges
+
+# What 'match' and 'score' learn from the puzzle itself. The defaults suit all puzzles so far.
+# [matching]
+# twins = true  # average pieces cut by a repeated die pattern
+# learn = true  # learn from certain seams how the outlines differ
+# loops = 8     # rounds in which closed loops of four pieces confirm their seams, 0: off
 """
     toml_path.write_text(text)
     return toml_path

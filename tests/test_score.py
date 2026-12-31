@@ -45,7 +45,8 @@ def test_score_with_geometry_only(matched_dir: Path) -> None:
     # The LLR follows from the geometry score alone.
     scores = calibrate.load_scores(pz)
     expected = model.llr(np.array([[s.geo] for s in scores]))
-    np.testing.assert_allclose([s.llr for s in scores], expected)
+    # The file has rounded numbers.
+    np.testing.assert_allclose([s.llr for s in scores], expected, atol=1e-3)
 
 
 def test_features_of_a_given_model(matched_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:

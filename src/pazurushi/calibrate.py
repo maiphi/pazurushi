@@ -28,11 +28,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from pazurushi import loops, seam_profile
+from pazurushi.geometry import from_columns, to_columns
 from pazurushi.puzzle import Puzzle
 
 SCORES_FILE = "scores.json"
 MODEL_FILE = "model.json"
-FORMAT_VERSION = 2  # 2: geometry score in mm
+# 2: geometry score in mm, 3: learned profile and loops, one list per field
+FORMAT_VERSION = 3
 
 # Features used by the model. Geometry score and MGC were the best pair on 3x24_1 (leave-one-
 # tab-out: all true pairs ranked first, true and wrong pairs separated by a global threshold);
@@ -40,6 +43,8 @@ FORMAT_VERSION = 2  # 2: geometry score in mm
 DEFAULT_FEATURES = ("geo", "mgc")
 # Scores that can serve as features (PairScore attributes; lower is better for all of them).
 FEATURES = ("geo", "mgc", "diff")
+# Used together with "geo" once it has been learned (``learn_profile``).
+PROFILE = "profile"
 
 
 def parse_features(text: str) -> tuple[str, ...]:
@@ -62,6 +67,12 @@ class PairScore:
     mgc: float  # Mahalanobis gradient compatibility (lower is better)
     overlap: int  # number of colour correspondences
     llr: float  # calibrated log-likelihood ratio (higher is better)
+    # Rating of the differences along the seam (``seam_profile``), 0 if not learned.
+    profile: float = 0.0
+    # Evidence of the closed loops the seam belongs to, and the probability that it is a true one
+    # (``loops``).
+    loops: float = 0.0
+    probability: float = 0.0
 
     @property
     def score(self) -> float:
@@ -458,6 +469,60 @@ def self_calibrate(
     return SelfCalibration(model, rounds, converged, loop_margin is not None, loop_margin)
 
 
+# --- learning from closed loops ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LearnParams:
+    rounds: int = 2
+    # Probability from which a seam counts as certain.
+    sure: float = 0.95
+    # Fewer certain seams do not suffice for the covariances of a profile.
+    min_seams: int = 200
+
+
+@dataclass
+class Learned:
+    model: Model
+    llr: np.ndarray
+    rating: np.ndarray  # of the profiles
+    beliefs: loops.Beliefs
+    seams: list[int]  # number of certain seams per round
+
+
+def learn_profile(
+    x: np.ndarray,
+    profiles: np.ndarray,
+    llr: np.ndarray,
+    tabs: np.ndarray,
+    blanks: np.ndarray,
+    kinds: np.ndarray,
+    features: tuple[str, ...],
+    reg: float = 1.0,
+    params: LearnParams | None = None,
+    loop_params: loops.LoopParams | None = None,
+) -> Learned | None:
+    """Add a rating of the whole seam (``seam_profile``) to the features, learned from the seams
+    the loops confirm. Those come from ``llr`` first, then from the learned scores. ``x``: raw
+    scores of ``features``; ``tabs``, ``blanks``, ``kinds`` as in ``loops``. None if there are too
+    few certain seams."""
+    params = params or LearnParams()
+    beliefs = loops.reinforce(llr, tabs, blanks, kinds, loop_params)
+    count = []
+    for _ in range(params.rounds):
+        sure = beliefs.probability > params.sure
+        count.append(int(sure.sum()))
+        if count[-1] < params.min_seams:
+            return None
+        rating = seam_profile.learn(profiles, sure).rate(profiles)
+        more = np.column_stack([x, rating])
+        model = fit(more, sure.astype(float), (*features, PROFILE), reg)
+        model.labels = "pseudo"
+        llr = model.llr(more)
+        beliefs = loops.reinforce(llr, tabs, blanks, kinds, loop_params)
+    return Learned(model, llr, rating, beliefs, count)
+
+
 def rank1_posteriors(
     llr: np.ndarray, tabs: list[str], blanks: list[str]
 ) -> tuple[list[str], np.ndarray, np.ndarray]:
@@ -520,10 +585,10 @@ def save_scores(puzzle: Puzzle, scores: list[PairScore], model: Model) -> None:
     doc = {
         "version": FORMAT_VERSION,
         "model": model.to_dict(),
-        "scores": [vars(s) for s in sorted(scores, key=lambda s: -s.llr)],
+        "scores": to_columns(sorted(scores, key=lambda s: -s.llr), PairScore),
     }
     puzzle.work_dir.mkdir(parents=True, exist_ok=True)
-    (puzzle.work_dir / SCORES_FILE).write_text(json.dumps(doc, indent=0))
+    (puzzle.work_dir / SCORES_FILE).write_text(json.dumps(doc))
 
 
 def load_scores(puzzle: Puzzle) -> list[PairScore]:
@@ -531,4 +596,4 @@ def load_scores(puzzle: Puzzle) -> list[PairScore]:
     doc = json.loads(path.read_text())
     if doc.get("version") != FORMAT_VERSION:
         raise ValueError(f"{path}: unsupported format version {doc.get('version')}")
-    return [PairScore(**s) for s in doc["scores"]]
+    return from_columns(doc["scores"], PairScore)

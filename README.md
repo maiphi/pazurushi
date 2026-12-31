@@ -17,6 +17,13 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   gradient compatibility).
 - **Probabilities instead of scores:** shape and colour are combined into likelihood ratios (logistic
   regression that calibrates itself on the clearest pairs of the puzzle).
+- **Repeated die patterns:** large puzzles are often cut several times with the same die. Pieces of the
+  same shape are found, and their outlines are averaged, which removes frayed edges and fluff.
+- **Closed loops:** four pieces meet at every inner corner. A true seam closes the loop with three other
+  good seams, a wrong one hardly ever does, so the true ones confirm each other (Sinkhorn normalization,
+  loop propagation).
+- **Learning from the puzzle:** the seams that are certain by then show which differences along a seam are
+  normal for this cut and scanner, and all pairs are rated again (Mahalanobis distance of the profile).
 - **Locating pieces in the reference image,** if there is a picture of the finished puzzle: by features
   (SIFT, RANSAC), and for pieces with little texture by comparison with every cell (normalized cross-correlation).
 - **Checking the picture after the shape:** a piece that fits its neighbours by shape is also rated by how
@@ -96,6 +103,15 @@ them out of `scans`. Paths are relative to the puzzle directory.
 | `border` | Optional. Sides with a straight edge, for a section of a larger puzzle, such as `["top", "right"]`. Needs `rows` and `cols`. |
 | `width_mm`, `height_mm` | Optional. Finished size, only shown by `info`. |
 | `[rim]` | Optional. See [Cut edges](#cut-edges). |
+| `[matching]` | Optional. See below. |
+
+`match` and `score` adapt to the puzzle on their own. The parts can be switched off or tuned:
+
+| Key in `[matching]` | Meaning |
+|---|---|
+| `twins` | `false`: do not look for pieces cut by a repeated die pattern. |
+| `learn` | `false`: do not learn from certain seams how the outlines differ. |
+| `loops` | Rounds in which closed loops of four pieces confirm their seams. Default: 8, `0` is off. |
 
 ## Commands
 
@@ -109,8 +125,8 @@ All of them are called as `uv run pazurushi <command> data/<puzzle>`. `--help` l
 | `segment` | Cuts out the pieces and removes their visible cut edges. | `--threshold`, `--debug` |
 | `rim` | Previews the removal of the cut edges. Changes no pieces. | |
 | `sides` | Finds the corners and tells tabs, blanks and straight edges apart. | `--debug` |
-| `match` | Finds the best partners for every side by shape. | `--show SIDE` |
-| `score` | Adds colours and turns both into probabilities. | `--features geo` for shape only, `--show SIDE` |
+| `match` | Finds the best partners for every side by shape. Pieces cut by the same part of a repeated die pattern share their results. | `--show SIDE` |
+| `score` | Adds colours, learns from the certain seams and turns everything into probabilities. | `--features geo` for shape only, `--show SIDE` |
 | `locate` | Finds the pieces in the reference image. Pieces without clear features are compared with every cell, and `solve` uses that to check whether a piece that fits by shape also fits the picture there. | `--debug` |
 | `solve` | Assembles the puzzle. | `--no-reference`, `--threshold`, `--debug` |
 | `gui` | Opens the graphical interface. | `--no-reference` if `solve` was run with it |
