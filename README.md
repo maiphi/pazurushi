@@ -10,9 +10,9 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   squares).
 - **Removing the cut edges:** a scan also shows the slanted edge of the cardboard. Its width is measured,
   whatever the scanner, and removed from outlines and images (geometric model of slant and parallax).
-- **Frayed cuts:** fibres and flakes that stick out of a piece are cut off (morphological opening). If the
-  cut is frayed all around, the edge of the print can be found by its colour instead (colour histograms,
-  dynamic programming).
+- **Frayed cuts:** fibres and flakes that stick out of a piece are cut off (morphological opening). The
+  edge of the print is also found by its colour (colour histograms, dynamic programming). Whether it or
+  the cut gives the better outlines is tried out on a sample of the seams: frayed cuts need the print.
 - **Recognizing the sides:** corners, tabs, blanks and straight edges.
 - **Matching the shapes:** every tab is compared with every blank (shape descriptors for a
   pre-selection, then ICP).
@@ -21,7 +21,8 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
 - **Probabilities instead of scores:** shape and colour are combined into likelihood ratios (logistic
   regression that calibrates itself on the clearest pairs of the puzzle).
 - **Repeated die patterns:** large puzzles are often cut several times with the same die. Pieces of the
-  same shape are found, and their outlines are averaged, which removes frayed edges and fluff.
+  same shape are found, and their outlines are averaged, which removes frayed edges and fluff. Pieces that
+  differ clearly at one side only are kept apart.
 - **Closed loops:** four pieces meet at every inner corner. A true seam closes the loop with three other
   good seams, a wrong one hardly ever does, so the true ones confirm each other (Sinkhorn normalization,
   loop propagation).
@@ -100,12 +101,12 @@ too.
 
 ## Scanning
 
-- Lay the pieces with the picture towards the glass and make the background dark, for example with
+- Lay the pieces with the picture towards on the glass and make the background dark, for example with
   something black on top.
-- Leave a gap of 1–2 mm between them, and keep them off the edge of the scan. Pieces that touch in
+- Leave a gap of at least 1–2 mm between them, and keep them off the edge of the scan. Pieces that touch in
   one spot are separated, pieces cut off by the edge are reported and left out.
-- Use one resolution for the whole puzzle, about 150–200 px per piece: 100 dpi for a children's
-  puzzle, 200 dpi for 1000 pieces, 300 dpi for pieces of 18 × 16 mm.
+- Use one resolution for the whole puzzle, about 150–200 px per piece (base rectangle only):
+  100 dpi for a children's puzzle, 200 dpi for 1000 pieces, 300 dpi for pieces of 18 × 16 mm.
 - Save as PNG or TIFF, one file per tray. The file name is the name of the tray, so keep the
   physical trays apart and labelled: the interface tells you which tray to take a piece from.
 - Do not move, rotate or crop single scans afterwards. All scans of a puzzle should come from the
@@ -169,7 +170,7 @@ All of them are called as `uv run pazurushi <command> data/<puzzle>`. `--help` l
 | `locate` | Finds the pieces in the reference image. Pieces without clear features are compared with every cell, and `solve` uses that to check whether a piece that fits by shape also fits the picture there. | `--debug` |
 | `solve` | Assembles the puzzle. | `--no-reference`, `--no-islands`, `--threshold`, `--debug` |
 | `gui` | Opens the graphical interface. | `--no-reference` if `solve` was run with it |
-| `groundtruth` | For tests: finds the pieces in scans of the finished puzzle, so that the other commands can report how often they are right. A solution of `solve` that you have checked by eye serves as well, if the puzzle is too large to be scanned in one piece. | `--image`, `--image-dpi`, `--solution FILE`, `--debug` |
+| `groundtruth` | For tests: finds the pieces in scans of the finished puzzle, so that the other commands can report how often they are right. A solution of `solve` that you have checked by eye serves as well. | `--image`, `--image-dpi`, `--solution FILE`, `--debug` |
 
 `--debug` writes pictures for checking a step. A side is written as piece and number (0 to 3),
 for example `1-04/0`.
@@ -223,11 +224,7 @@ comparing shapes, magenta the edge of the picture.
 
 - **Grey is left at the edge of the pieces:** increase `margin_mm`.
 - **Too much of the picture is missing:** decrease `margin_mm`. Negative values are allowed.
-- **Grey flakes or fibres are left in some places only:** the cut is frayed. Set `edge = "print"`: the
-  edge of the picture is then found by its colour instead of removing a strip of regular width. This
-  needs a picture that differs in colour from the bare cardboard. With grey or dark pictures the
-  shapes become less accurate, so compare the results of `match` if you know the solution. The preview
-  does not show this edge; look at the pieces in `pieces/` after `segment`.
+- **Grey flakes or fibres are left in some places only:** the cut is frayed, see below.
 
 Put only the values you want to change into `puzzle.toml`. The others are measured to go with them.
 Look at the preview again, then run `segment` and all later steps.
@@ -239,13 +236,29 @@ margin_mm = 0.15
 
 | Key | Meaning |
 |---|---|
-| `edge` | `"cut"` (default) or `"print"`, see above. |
+| `edge` | `"auto"` (default), `"cut"` or `"print"`, see [Frayed cuts](#frayed-cuts). |
 | `margin_mm` | How much of the picture is cut off in addition, because the edge is blurred. Default: 1 px. |
 | `taper_mm` | How far the bottom of the cardboard sticks out all around. |
 | `shift_mm` | `[x, y]`: apparent shift of the bottom in the middle of the scan. |
 | `parallax` | `[x, y]`: how much this shift grows per distance from the middle. |
 | `remove` | `false` keeps the cut edges. |
 | `remove_fluff` | `false` keeps fibres and flakes of cardboard that stick out of a piece. Normally `segment` cuts them off and lists the pieces. |
+
+### Frayed cuts
+
+If the cut is frayed, removing a strip of regular width is not enough. The edge of the picture is then
+better found by its colour. For clean cuts, and for grey or dark pictures, this is less accurate.
+`segment` tries both and keeps what suits the puzzle:
+
+```
+outline   by the edge of the print: best partners fit to 0.048 mm by the cut, 0.030 mm by the print, which tells them apart about as well (t -1.0)
+```
+
+It compares some tabs with all blanks and prefers the outlines with which the best partner stands out
+more from the others. If that makes no clear difference, the print is used only if the best partners
+fit much more closely with it. If you disagree, set `edge = "cut"` or `edge = "print"`; this also saves
+the time for the comparison. The preview of `rim` does not show the edge of the print; look at the
+pieces in `pieces/` after `segment`.
 
 ### If the measurement fails
 

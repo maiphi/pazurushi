@@ -64,3 +64,16 @@ def test_save_and_load(tmp_path: Path) -> None:
     twins.save(pz, found)
     assert twins.load(pz) == found
     assert found.classes()["b/3"] == found.classes()["a/0"] == "a/0"
+
+
+def test_groups_with_false_twins_are_taken_apart() -> None:
+    usual = [frozenset((2 * n, 2 * n + 1)) for n in range(9)]
+    worst = {(2 * n, 2 * n + 1): 1.0 for n in range(9)}
+    # Two pairs of true twins that differ in one tab, and three pieces that are no twins at all.
+    worst |= {(a, b): 1.6 for a in (50, 51) for b in (52, 53)} | {(50, 51): 1.1, (52, 53): 0.9}
+    worst |= {(60, 61): 2.4, (60, 62): 2.3, (61, 62): 2.8}
+    # A damaged side in a group of the usual size.
+    worst[70, 71] = 5.0
+    groups = [*usual, frozenset((50, 51, 52, 53)), frozenset((60, 61, 62)), frozenset((70, 71))]
+    genuine = {frozenset((50, 51)), frozenset((52, 53)), frozenset((70, 71))}
+    assert set(twins._genuine(groups, worst, 1.75)) == {*usual, *genuine}

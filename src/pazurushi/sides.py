@@ -30,11 +30,14 @@ from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 
+from pazurushi import workers
 from pazurushi.puzzle import Puzzle
 from pazurushi.segment import DEBUG_DIR, Piece
 
 SIDES_FILE = "sides.json"
 FORMAT_VERSION = 1
+# From this many pieces on, starting processes is worth it.
+PARALLEL_MIN_PIECES = 200
 
 FLAT, TAB, BLANK = "flat", "tab", "blank"
 CORNER, EDGE, INTERIOR, INVALID = "corner", "edge", "interior", "invalid"
@@ -324,6 +327,18 @@ def analyze_piece(piece: Piece, params: SidesParams, min_body: float = 0.0) -> P
     )
 
 
+def _same(params: SidesParams) -> SidesParams:
+    return params
+
+
+def _analyze_job(params: SidesParams, piece: Piece) -> PieceSides | str:
+    """The sides of a piece, or why they were not found."""
+    try:
+        return analyze_piece(piece, params)
+    except SidesError as e:
+        return str(e)
+
+
 def analyze_pieces(
     pieces: list[Piece], params: SidesParams
 ) -> tuple[list[PieceSides], dict[str, str]]:
@@ -336,11 +351,12 @@ def analyze_pieces(
     wider = replace(params, max_candidates=2 * params.max_candidates)
     results: list[PieceSides] = []
     failed: dict[str, str] = {}
-    for piece in pieces:
-        try:
-            results.append(analyze_piece(piece, params))
-        except SidesError as e:
-            failed[piece.id] = str(e)
+    found = workers.in_workers(_analyze_job, pieces, _same, (params,), PARALLEL_MIN_PIECES)
+    for piece, result in zip(pieces, found, strict=True):
+        if isinstance(result, str):
+            failed[piece.id] = result
+        else:
+            results.append(result)
     if not results:
         return results, failed
     bodies = [polygon_area(r.corners) for r in results]

@@ -85,9 +85,10 @@ def cmd_segment(args: argparse.Namespace) -> int:
 
     pz = puzzle.load(args.puzzle_dir)
     params = segment.SegmentParams(threshold=args.threshold)
-    results, rim = segment.segment_scans(pz, params)
+    done = segment.segment_scans(pz, params)
+    results, rim = done.scans, done.rim
     images = {scan.tray: segment.read_scan(scan) for scan in pz.scans}
-    segment.save(pz, results, images, rim)
+    segment.save(pz, results, images, rim, done.edge)
 
     total = 0
     for result in results:
@@ -103,6 +104,14 @@ def cmd_segment(args: argparse.Namespace) -> int:
         for warning in result.warnings:
             print(f"warning   {warning}")
     print_rim(rim)
+    if done.choice is not None:
+        c = done.choice
+        print(
+            f"outline   by the {'edge of the print' if c.edge == 'print' else 'cut'}: best "
+            f"partners fit to {pz.px_to_mm(c.cut_fit):.3f} mm by the cut, "
+            f"{pz.px_to_mm(c.print_fit):.3f} mm by the print, which tells them apart "
+            f"{c.telling()} (t {c.lead:+.1f})"
+        )
     fluffy = [pid for result in results for pid in result.fluffy]
     if fluffy:
         more = ", ..." if len(fluffy) > 10 else ""
@@ -876,6 +885,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
         assemble,
         board,
         calibrate,
+        geometry,
         groundtruth,
         islands,
         margin,
@@ -922,7 +932,15 @@ def cmd_solve(args: argparse.Namespace) -> int:
     params = solver.SolverParams(lookahead=args.method != "greedy")
     start = time.perf_counter()
     plain = frozenset() if prior is None else margin.find(pz, all_sides)
-    built = islands.build(b, scores) if pz.solve.islands and not args.no_islands else None
+    built = None
+    if pz.solve.islands and not args.no_islands:
+        # A sample of the certain seams shows how closely neighbours usually fit.
+        sure = [(s.tab, s.blank) for s in scores if s.probability > calibrate.LearnParams.sure]
+        closeness = None
+        if sure:
+            sample = sure[:: max(1, len(sure) // 500)]
+            closeness = geometry.Closeness(segment.load(pz), all_sides, sample)
+        built = islands.build(b, scores, closeness=closeness)
     if built is not None:
         print(
             f"islands   {len(built.cores)} from closed loops ({sum(built.cores)} pieces), "

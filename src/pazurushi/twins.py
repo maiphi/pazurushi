@@ -10,10 +10,18 @@ The outlines of all pieces are compared in all four orientations. The nearest pi
 to the first jump of the distance: twins differ by noise only, all others by their shape. Only
 relative distances count, so neither the scanner nor the size of the pieces matters. Both pieces
 have to agree, and all members of a group have to be twins of each other.
+
+A die often repeats parts of itself with small changes, and then pieces that differ in a single tab
+look like twins. Most of them have true twins as well, so that their groups are larger than there
+are sections. Such groups are taken apart by the worst side (``_genuine``). The few that remain are
+recognized once the pieces lie on the board (``twin_choice.unusual``).
 """
 
 import json
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from itertools import combinations
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -29,6 +37,8 @@ TWINS_FILE = "twins.json"
 FORMAT_VERSION = 1
 # Below this number of pieces, starting worker processes does not pay off.
 PARALLEL_MIN_PIECES = 300
+# Share of the points of a side that counts for its distance, the closest first.
+_SIDE_TRIM = 0.8
 
 
 @dataclass(frozen=True)
@@ -47,6 +57,9 @@ class TwinParams:
     # Share of the pieces that must have a twin. If only some shapes were reused, the copies still
     # differ a little, and treating them as equal does harm (150: 27 %, top-1 92 -> 74 %).
     min_share: float = 0.5
+    # In groups that are too large, twins may differ on their worst side by this multiple of what is
+    # usual. Not in the others: there it is mostly a damaged side, and averaging repairs it.
+    worst_side: float = 1.75
 
 
 @dataclass
@@ -173,14 +186,88 @@ def find(
         else {}
         for i, k in enumerate(last)
     ]
-    out: dict[str, dict[str, int]] = {}
-    for i, twins in enumerate(near):
-        group = {i, *twins}
-        if twins and all({j, *near[j]} == group for j in twins):
-            out[all_sides[i].id] = {all_sides[j].id: t for j, t in sorted(twins.items())}
-    if len(out) < params.min_share * len(all_sides):
+    groups = {
+        frozenset((i, *twins))
+        for i, twins in enumerate(near)
+        if twins and all({j, *near[j]} == {i, *twins} for j in twins)
+    }
+    if sum(map(len, groups)) < params.min_share * len(all_sides):
         return Twins()
-    return Twins(out)
+    pairs = [(i, j, near[i][j]) for g in sorted(map(sorted, groups)) for i, j in combinations(g, 2)]
+    sides = [_side_points(by_id[ps.id], ps, params.step_px) for ps in all_sides]
+    chunks = [pairs[k : k + 50] for k in range(0, len(pairs), 50)]
+    parts = workers.in_workers(_worst_sides, chunks, _state, (sides, all_sides, params), 10)
+    worst = {(i, j): w for (i, j, _), w in zip(pairs, (w for p in parts for w in p), strict=True)}
+    out: dict[str, dict[str, int]] = {}
+    for group in _genuine(groups, worst, params.worst_side):
+        for i in group:
+            others = sorted(group - {i})
+            out[all_sides[i].id] = {all_sides[j].id: near[i][j] for j in others}
+    return Twins(dict(sorted(out.items())))
+
+
+def _genuine(
+    groups: Iterable[frozenset[int]], worst: dict[tuple[int, int], float], limit: float
+) -> list[frozenset[int]]:
+    """The groups without false twins. ``worst``: difference on the worst side per pair (i < j).
+    Groups larger than usual are put together again from their closest pairs, up to the usual size
+    and without pairs that differ by more than ``limit`` times the usual difference."""
+    groups = list(groups)
+    usual = Counter(map(len, groups)).most_common(1)[0][0]
+    most = limit * float(np.median(list(worst.values())))
+    out = []
+    for group in groups:
+        if len(group) <= usual:
+            out.append(group)
+            continue
+        parts = {i: frozenset([i]) for i in group}
+        for _, i, j in sorted((worst[i, j], i, j) for i, j in combinations(sorted(group), 2)):
+            a, b = parts[i], parts[j]
+            if a is b or len(a) + len(b) > usual:
+                continue
+            if all(worst[min(p, q), max(p, q)] <= most for p in a for q in b):
+                parts |= dict.fromkeys(a | b, a | b)
+        out += [part for part in set(parts.values()) if len(part) > 1]
+    return out
+
+
+def _state(*args) -> tuple:
+    return args
+
+
+def _side_points(piece: Piece, ps: PieceSides, step: float) -> list[np.ndarray]:
+    return [
+        geometry.resample_open(sides_mod.side_points(piece.contour, s.start, s.end), step)
+        for s in ps.sides
+    ]
+
+
+def _worst_sides(state: tuple, pairs: list[tuple[int, int, int]]) -> list[float]:
+    """Trimmed RMS distance on the worst side of supposed twins (first, second, turn)."""
+    points, all_sides, params = state
+
+    def trimmed(distance: np.ndarray) -> float:
+        # More than for the whole outline: a fibre is a larger part of a single side.
+        kept = np.sort(distance)[: int(_SIDE_TRIM * len(distance))]
+        return float(np.sqrt(np.mean(kept**2)))
+
+    out = []
+    for i, j, turn in pairs:
+        target = np.concatenate(points[i])
+        tree = cKDTree(target)
+        parts = [points[j][(k + turn) % 4] for k in range(4)]
+        corners = np.array([all_sides[j].corners[(k + turn) % 4] for k in range(4)])
+        rot, shift = _rigid(corners, np.asarray(all_sides[i].corners))
+        moved = np.concatenate(parts) @ rot.T + shift
+        for _ in range(params.iterations):
+            distance, at = tree.query(moved)
+            used = distance <= np.quantile(distance, params.trim)
+            rot, shift = _rigid(moved[used], target[at[used]])
+            moved = moved @ rot.T + shift
+        distance = tree.query(moved)[0]
+        ends = np.cumsum([len(p) for p in parts])[:-1]
+        out.append(max(trimmed(d) for d in np.split(distance, ends)))
+    return out
 
 
 # --- averaged outlines -----------------------------------------------------------------------

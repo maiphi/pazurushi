@@ -415,11 +415,12 @@ class CoarseTab:
         return np.where(count < inner.shape[1] / 2, FAILED, score)
 
 
-def _best_pairs(scores: np.ndarray, keep: int) -> np.ndarray:
-    """Mask of the finite entries among the ``keep`` lowest of their row or their column."""
+def _best_pairs(scores: np.ndarray, keep: int, rows_only: bool = False) -> np.ndarray:
+    """Mask of the finite entries among the ``keep`` lowest of their row or, unless ``rows_only``,
+    their column."""
     mask = np.zeros(scores.shape, bool)
     # In slices: argpartition needs twice the memory of the scores.
-    for values, marks in ((scores, mask), (scores.T, mask.T)):
+    for values, marks in ((scores, mask), (scores.T, mask.T))[: 1 if rows_only else 2]:
         k = min(keep, values.shape[1])
         for start in range(0, len(values), 256):
             part = values[start : start + 256]
@@ -513,12 +514,16 @@ def _for_all_twins(
 
 
 def match_all(
-    curves: list[SideCurve], params: MatchParams, classes: dict[str, str] | None = None
+    curves: list[SideCurve],
+    params: MatchParams,
+    classes: dict[str, str] | None = None,
+    for_tabs: bool = False,
 ) -> list[Match]:
     """Compatible tab/blank pairs, best first: those preselected by the coarse passes, or by the
     features (``params.prefilter``), or all of them (``params.refine`` = 0). ``classes``: a common
     name for the corresponding sides of twins, by side key (Twins.classes). Their curves should be
-    averaged (twins.average); only one of them is matched, and all of them get the result."""
+    averaged (twins.average); only one of them is matched, and all of them get the result.
+    ``for_tabs``: partners are wanted for the tabs only, which may be a few of many."""
     classes = classes or {}
     first = [c for c in curves if classes.get(c.key, c.key) == c.key]
     tabs = [c for c in first if c.kind == sides_mod.TAB]
@@ -561,7 +566,7 @@ def match_all(
             scores = np.full((len(tabs), len(blanks)), np.inf, np.float32)
             for (t, c, _, _), row in zip(jobs, run(_coarse_row, jobs), strict=True):
                 scores[t, c] = row
-            return [np.flatnonzero(row) for row in _best_pairs(scores, keep)]
+            return [np.flatnonzero(row) for row in _best_pairs(scores, keep, for_tabs)]
 
         # Spread over all tabs: pieces of a tray may have the same defects.
         sample = np.unique(np.linspace(0, len(tabs) - 1, min(len(tabs), params.gap_samples)))
@@ -584,6 +589,30 @@ def match_all(
             m.score = float(rate(m.rms, m.gap, m.corner_rms, gap, params))
         matches.sort(key=lambda m: m.score)
     return _for_all_twins(matches, curves, classes) if classes else matches
+
+
+class Closeness:
+    """How closely any two sides fit, stored as candidates or not: the residual of their outlines
+    in multiples of what is usual for true neighbours. Every pair is aligned once."""
+
+    def __init__(
+        self, pieces: list[Piece], all_sides: list[PieceSides], usual: list[tuple[str, str]]
+    ):
+        """``usual``: seams (tab key, blank key) of which nearly all are true."""
+        self._params = MatchParams()
+        self._curves = {c.key: c for c in side_curves(pieces, all_sides, self._params)}
+        self._residuals: dict[tuple[str, str], float] = {}
+        self.usual = max(float(np.median([self._residual(*s) for s in usual])), 1e-6)
+
+    def _residual(self, tab: str, blank: str) -> float:
+        if (tab, blank) not in self._residuals:
+            a, b = self._curves[tab], self._curves[blank]
+            m = match_pair(a, b, cKDTree(a.points), self._params)
+            self._residuals[tab, blank] = m.rms
+        return self._residuals[tab, blank]
+
+    def __call__(self, tab: str, blank: str) -> float:
+        return self._residual(tab, blank) / self.usual
 
 
 def ranked(matches: list[Match]) -> dict[str, list[Match]]:

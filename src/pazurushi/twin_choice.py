@@ -22,7 +22,6 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-import numpy as np
 from scipy.spatial import cKDTree
 
 from pazurushi import color, geometry, workers
@@ -331,18 +330,12 @@ def shape_costs(
 ) -> dict[Seam, float]:
     """How badly the outlines of the seams fit, in nats: half the squared residual, relative to the
     median of the ``usual`` seams."""
-    used = {key.split("/")[0] for seam in [*seams, *usual] for key in seam}
-    some = [ps for ps in all_sides if ps.id in used]
-    curves = {c.key: c for c in geometry.side_curves(pieces, some, MatchParams())}
-
-    def residual(seam: Seam) -> float:
-        tab, blank = (curves[key] for key in seam)
-        return geometry.match_pair(tab, blank, cKDTree(tab.points), MatchParams()).rms
-
     if not seams or not usual:
         return {}
-    typical = max(float(np.median([residual(s) for s in usual])), 1e-6)
-    return {s: min(residual(s) / typical, WORST_FIT) ** 2 / 2 for s in seams}
+    used = {key.split("/")[0] for seam in [*seams, *usual] for key in seam}
+    some = [ps for ps in all_sides if ps.id in used]
+    closeness = geometry.Closeness(pieces, some, usual)
+    return {s: min(closeness(*s), WORST_FIT) ** 2 / 2 for s in seams}
 
 
 def _state(*args) -> tuple:

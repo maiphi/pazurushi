@@ -15,7 +15,8 @@ places at once. The same is done here:
    an island has to reach two borders that meet in a corner.
 4. **Docking:** islands that touch the anchored part only along seams that are hard to compare, for
    example where two stamps of the die meet, are tried in every position. That tabs meet blanks
-   along a whole coast says a lot by itself.
+   along a whole coast says a lot by itself. The reference has a say, and the outlines along the
+   coast are measured for the best positions, as the pattern of tabs may repeat after a few rows.
 5. **Growing:** the rest is joined to the anchored part, down to single pieces, as long as the best
    choice is clear.
 
@@ -25,6 +26,7 @@ random pair of sides.
 
 import math
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -64,6 +66,11 @@ class IslandParams:
     # Pieces of the island that do not fit there or of the anchored part that are in the way are
     # taken out: at most this share of the island, and the evidence each one costs.
     dock_clash: float = 0.03
+    # Positions whose outlines are measured.
+    dock_measured: int = 8
+    # Evidence of a seam by its outlines: this much minus half the squared residual, relative to
+    # the usual one, and at least ``worst``.
+    dock_fit: float = 3.0
     clash_cost: float = 5.0
     # Only seams with this probability suggest a position.
     suggest: float = 0.02
@@ -98,9 +105,13 @@ class Islands:
         scores: list[PairScore],
         frame: Frame,
         params: IslandParams | None = None,
+        closeness: Callable[[str, str], float] | None = None,
     ):
+        """``closeness``: residual of tab and blank relative to the usual one
+        (``geometry.Closeness``)."""
         self.params = params or IslandParams()
         self.frame = frame
+        self.closeness = closeness
         self.index = SideIndex(kinds)
         self.tabs = self.index.of([s.tab for s in scores])
         self.blanks = self.index.of([s.blank for s in scores])
@@ -268,9 +279,13 @@ class Islands:
             a, b = self.island[s // 4], self.island[t // 4]
             if a == b:
                 continue
+            # Large groups may fit displaced by a few cells as well. They are left to ``merge``,
+            # which compares the possible positions.
+            if min(len(self.members[a]), len(self.members[b])) >= self.params.large:
+                continue
             by = self.movement(s, t)
             found = self.touching(a, b, by)
-            if found is None or found[0] < 0 or not self._strong(a, b, *found):
+            if found is None or found[0] < 0:
                 continue
             if self.allowed(a, b, by):
                 self.join(a, b, by)
@@ -375,8 +390,30 @@ class Islands:
                     evidence = self._coast(n, (r, c, turn), bad[0])
                     evidence -= (len(bad[0]) + len(bad[1])) * self.params.clash_cost
                     if evidence > 0:
-                        out.append((evidence, (r, c, turn)))
-        return out
+                        out.append(
+                            (evidence + self._by_reference(n, (r, c, turn), bad[0]), (r, c, turn))
+                        )
+        if self.closeness is None:
+            return out
+        best = sorted(out, reverse=True)[: self.params.dock_measured]
+        return [(evidence + self._by_outlines(n, by, spare), by) for evidence, by in best]
+
+    def _by_reference(self, n: int, by: Pose, without: list[int]) -> float:
+        if self.prior is None:
+            return 0.0
+        poses = [(p, moved(self.pose[p], by)) for p in self.members[n] if p not in without]
+        return sum(
+            max(self.prior.llr(q[:2], Placement(self.index.pieces[p], q[2])), self.params.worst)
+            for p, q in poses
+        )
+
+    def _by_outlines(self, n: int, by: Pose, spare: int) -> float:
+        without = self._misfits(n, by, spare)[0]
+        p = self.params
+        return sum(
+            max(p.dock_fit - self.closeness(self.index.key(a), self.index.key(b)) ** 2 / 2, p.worst)
+            for a, b in self._coast_seams(n, by, without)
+        )
 
     def _spare(self, n: int) -> int:
         """How many pieces may be wrong when an island is docked."""
@@ -405,10 +442,26 @@ class Islands:
     def _coast(self, n: int, by: Pose, without: list[int]) -> float:
         """Evidence of all seams between the anchored part and an island moved next to it, for a
         coast that is easy or hard to compare, whichever explains it better."""
-        occupied = self.cells[self.anchor]
         p = self.params
+        seams = self._coast_seams(n, by, without)
+        if seams is None:
+            return -math.inf
+        width = len(self.kinds)
+        found = [self._seams.get(a * width + b) for a, b in seams]
+        stored = [v for v in found if v is not None]
+        listed, missing = len(stored), len(found) - len(stored)
+        # Every other random seam would join two tabs or two blanks.
+        total = sum(stored) + len(found) * math.log(2)
+        easy = total + missing * p.unlisted
+        hard = total + listed * math.log(1 - p.dock_unlisted) + missing * math.log(p.dock_unlisted)
+        return max(easy, hard)
+
+    def _coast_seams(self, n: int, by: Pose, without: list[int]) -> list[tuple[int, int]] | None:
+        """Tab and blank of all seams between the anchored part and an island moved next to it;
+        None if one of them joins other kinds of sides."""
+        occupied = self.cells[self.anchor]
         new = {moved(self.pose[q], by)[:2]: q for q in self.members[n] if q not in without}
-        listed, missing, total = 0, 0, 0.0
+        out = []
         for (r, c), piece in new.items():
             rotation = self.pose[piece][2] + by[2]
             for d, (dr, dc) in STEP.items():
@@ -420,19 +473,9 @@ class Islands:
                 b = 4 * other + (d + 2 - self.pose[other][2]) % 4
                 ka, kb = self.kinds[a], self.kinds[b]
                 if ka == 0 or kb == 0 or ka == kb:
-                    return -math.inf
-                width = len(self.kinds)
-                found = self._seams.get(a * width + b if ka == 1 else b * width + a)
-                if found is None:
-                    missing += 1
-                else:
-                    listed += 1
-                    total += found
-        # Every other random seam would join two tabs or two blanks.
-        total += (listed + missing) * math.log(2)
-        easy = total + missing * p.unlisted
-        hard = total + listed * math.log(1 - p.dock_unlisted) + missing * math.log(p.dock_unlisted)
-        return max(easy, hard)
+                    return None
+                out.append((a, b) if ka == 1 else (b, a))
+        return out
 
     def _take_out(self, p: int) -> None:
         """Make a piece an island of its own again."""
@@ -576,10 +619,15 @@ class Built:
     anchored: int = 0
 
 
-def build(board: Board, scores: list[PairScore], params: IslandParams | None = None) -> Built:
+def build(
+    board: Board,
+    scores: list[PairScore],
+    params: IslandParams | None = None,
+    closeness: Callable[[str, str], float] | None = None,
+) -> Built:
     """Islands of the puzzle on the grid of ``board``, whose cells are not used."""
     params = params or IslandParams()
-    islands = Islands(board.kinds, scores, board.frame, params)
+    islands = Islands(board.kinds, scores, board.frame, params, closeness)
     islands.build_cores()
     cores = islands.sizes()
     islands.merge(params.steps)

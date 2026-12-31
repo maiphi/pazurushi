@@ -180,3 +180,11 @@ def test_coarse_pass_keeps_the_best_candidates() -> None:
         geometry.match_all(curves, replace(PARAMS, refine=5, keep=20))
     with pytest.raises(ValueError):
         geometry.match_all(curves, replace(PARAMS, preselect=30, refine=40))
+
+
+def test_best_pairs_of_rows_only():
+    scores = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], np.float32)
+    # Otherwise the best row of every column is kept, too.
+    assert geometry._best_pairs(scores, 1).tolist() == [[True] * 3, [True, False, False]]
+    only = geometry._best_pairs(scores, 1, rows_only=True)
+    assert only.tolist() == [[True, False, False]] * 2

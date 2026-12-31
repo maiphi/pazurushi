@@ -15,9 +15,10 @@ Pieces lie on a dark background. Per scan:
    The search is restricted to a narrow band around the binary outline so that motif features
    inside the piece and neighbouring pieces cannot affect it.
 
-4. The visible cut edges are removed (``rim``, ``remove_rims``). They are measured on all scans
-   together. The stored contour is then the cut contour, and the alpha channel of the crops covers
-   the motif only.
+4. The visible cut edges are removed (``rim``, ``remove_rims``), by default in both possible ways,
+   and the better one is kept (``edge_choice``). They are measured on all scans together. The
+   stored contour is then the cut contour, and the alpha channel of the crops covers the motif
+   only.
 
 Contours are stored in pixel coordinates of the piece's crop (x right, y down), closed implicitly
 (first point not repeated), oriented so that the shoelace area in these coordinates is positive.
@@ -28,6 +29,7 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -38,6 +40,9 @@ from skimage.segmentation import watershed
 from pazurushi import fluff, print_edge, workers
 from pazurushi import rim as rim_mod
 from pazurushi.puzzle import Puzzle, PuzzleError, RimSettings, Scan
+
+if TYPE_CHECKING:
+    from pazurushi import edge_choice
 
 PIECES_FILE = "pieces.json"
 CONTOURS_FILE = "contours.npz"
@@ -103,16 +108,33 @@ class ScanResult:
     fluffy: list[str] = field(default_factory=list)
 
 
-def segment_scans(
-    puzzle: Puzzle, params: SegmentParams
-) -> tuple[list[ScanResult], rim_mod.Rim | None]:
+@dataclass(frozen=True)
+class Segmentation:
+    scans: list[ScanResult]
+    rim: rim_mod.Rim | None = None  # None: the cut edges were kept
+    # Kind of the outlines ("cut" or "print"), and why if both were compared.
+    edge: str = "cut"
+    choice: "edge_choice.Choice | None" = None
+
+
+def segment_scans(puzzle: Puzzle, params: SegmentParams) -> Segmentation:
     """Segment all scans and remove the visible cut edges, unless switched off for the puzzle."""
+    from pazurushi import edge_choice  # it needs the pieces of this module
+
     results, rim = measure_rim(puzzle, params)
     if rim is None:
-        return results, None
-    if puzzle.rim.edge == "print":
-        return find_print_edges(puzzle, results, rim), rim
-    return workers.in_workers(_rim_job, results, _job_state, (rim,), 4), rim
+        return Segmentation(results)
+    edge = puzzle.rim.edge
+    found = {}
+    if edge != edge_choice.PRINT:
+        found[edge_choice.CUT] = workers.in_workers(_rim_job, results, _job_state, (rim,), 4)
+    if edge != edge_choice.CUT:
+        found[edge_choice.PRINT] = find_print_edges(puzzle, results, rim)
+    if edge != "auto":
+        return Segmentation(found[edge], rim, edge)
+    cut, print_ = ([p for r in found[k] for p in r.pieces] for k in ("cut", "print"))
+    choice = edge_choice.choose(cut, print_)
+    return Segmentation(found[choice.edge], rim, choice.edge, choice)
 
 
 def find_print_edges(
@@ -542,6 +564,7 @@ def save(
     results: list[ScanResult],
     images: dict[str, np.ndarray],
     rim: rim_mod.Rim | None = None,
+    edge: str = "cut",
 ) -> None:
     """Write piece crops, contours and metadata to the puzzle's pieces directory.
 
@@ -585,6 +608,7 @@ def save(
         "scans": {r.tray: {"background": r.background, "threshold": r.threshold} for r in results},
         "rim": asdict(rim) if rim else None,
         "rim_settings": _settings_doc(puzzle),
+        "edge": edge,
         "pieces": meta,
     }
     (out / PIECES_FILE).write_text(json.dumps(doc, indent=1))
@@ -604,7 +628,12 @@ def outdated(puzzle: Puzzle) -> str | None:
     if "rim_settings" not in doc:
         return "the pieces were cut out before cut edges were removed"
     # Settings added since then had no effect.
-    if {**asdict(RimSettings()), **doc["rim_settings"]} != _settings_doc(puzzle):
+    stored, now = {**asdict(RimSettings()), **doc["rim_settings"]}, _settings_doc(puzzle)
+    # What counts is the outline that was used, whoever chose it.
+    stored["edge"] = doc.get("edge", stored["edge"])
+    if now["edge"] == "auto":
+        now["edge"] = stored["edge"]
+    if stored != now:
         return "[rim] in puzzle.toml has changed since the pieces were cut out"
     return None
 
