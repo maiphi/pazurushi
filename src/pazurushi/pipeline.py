@@ -317,6 +317,11 @@ def solve(pz: Puzzle, options: SolveOptions | None = None, say: Say = silent) ->
         )
         if built.shift != (0, 0):
             say(f"shift     {built.shift} (rows, columns) from the reference, by the border")
+        if prior is not None and prior.located and not built.placements:
+            say(
+                "warning   the reference does not tell where the islands lie; if 'locate' was not "
+                "sure about the grid, compare with 'solve --no-reference'"
+            )
     if built is not None and len(built.placements) >= pz.solve.min_share * len(all_sides):
         around = replace(params, lookahead=options.method == "lookahead")
         result = solver.solve_from(b, built.placements, built.shift, around)

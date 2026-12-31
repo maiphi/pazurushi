@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from test_board import truth_prior
 from test_loops import random_puzzle
 
@@ -49,6 +50,17 @@ def test_border_corrects_a_reference_that_is_off_by_a_row() -> None:
     board = bd.Board(frame, kinds, bd.PairTable(scores), prior=prior.shifted(1, 0, frame))
     built = islands.build(board, scores)
     assert built.shift == (-1, 0)
+    assert len(built.placements) > 0.9 * len(truth)
+    assert not wrong_cells(built, truth)
+
+
+@pytest.mark.parametrize("shift", [(2, 0), (0, -2), (5, 0), (-4, 3)])
+def test_border_corrects_a_reference_that_is_off_by_many_rows(shift) -> None:
+    frame, kinds, scores, truth = scored_puzzle(14, 18, seed=2)
+    prior = truth_prior(frame, truth).shifted(*shift, frame)
+    board = bd.Board(frame, kinds, bd.PairTable(scores), prior=prior)
+    built = islands.build(board, scores)
+    assert built.shift == (-shift[0], -shift[1])
     assert len(built.placements) > 0.9 * len(truth)
     assert not wrong_cells(built, truth)
 

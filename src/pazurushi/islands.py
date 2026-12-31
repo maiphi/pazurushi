@@ -26,7 +26,7 @@ random pair of sides.
 
 import math
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -79,8 +79,8 @@ class IslandParams:
     unlisted: float = -3.0
     # Lower limit for the evidence of a stored one.
     worst: float = -6.0
-    # Positions of the grid tried around the one the reference suggests, and the lead a moved one
-    # needs.
+    # Positions of the grid tried around the one the reference suggests, in addition to those that
+    # follow from the border, and the lead a moved one needs.
     max_shift: int = 2
     shift_lead: float = 10.0
     # An island is anchored if the reference prefers its position by this much.
@@ -542,7 +542,8 @@ class Islands:
             return False
         reach = range(-self.params.max_shift, self.params.max_shift + 1)
         rated = []
-        for shift in ((r, c) for r in reach for c in reach):
+        near = {(r, c) for r in reach for c in reach}
+        for shift in sorted(near | self._shifts_by_border(order, prior)):
             there = prior.shifted(*shift, self.frame) if shift != (0, 0) else prior
             best = [self._best_position(n, there) for n in order]
             total = sum(max(b[0], 0.0) for b in best if b is not None)
@@ -565,15 +566,40 @@ class Islands:
                 self.join(self.anchor, n, best[1])
         return self.anchor is not None
 
+    def _shifts_by_border(self, order: list[int], prior: Prior) -> set[Cell]:
+        """How far the reference is off according to the islands whose straight sides fix their
+        position. If the picture is cropped, its rows and columns are counted wrong."""
+        out = set()
+        for n in order[:10]:
+            located = [
+                (p, prior.located[self.index.pieces[p]])
+                for p in self.members[n]
+                if self.index.pieces[p] in prior.located
+            ]
+            if not located:
+                continue
+            turns = Counter((there.rotation - self.pose[p][2]) % 4 for p, there in located)
+            turn = turns.most_common(1)[0][0]
+            by = self._position_by_border(n, (turn,))
+            if by is None:
+                continue
+            votes: Counter[Cell] = Counter()
+            for p, there in located:
+                r, c, rotation = moved(self.pose[p], by)
+                if rotation == there.rotation:
+                    votes[r - there.cell[0], c - there.cell[1]] += 1
+            out.add(votes.most_common(1)[0][0])
+        return out
+
     def _move(self, n: int, by: Pose) -> None:
         self.cells[n] = {}
         for p in self.members[n]:
             self.pose[p] = moved(self.pose[p], by)
             self.cells[n][self.pose[p][:2]] = p
 
-    def _position_by_border(self, n: int) -> Pose | None:
+    def _position_by_border(self, n: int, turns: Iterable[int] = range(4)) -> Pose | None:
         """The first movement onto the grid, if straight sides leave no other in its rotation."""
-        for turn in range(4):
+        for turn in turns:
             poses = [(p, moved(self.pose[p], (0, 0, turn))) for p in self.members[n]]
             lines: dict[int, int] = {}
             for p, (r, c, rotation) in poses:
