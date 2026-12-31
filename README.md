@@ -59,9 +59,12 @@ The rest of this page is the user guide:
 
 ## Limitations
 
-- **Calibrated with only a few puzzles:** five so far, from 24 pieces up to a part of the Ravensburger
+- **Calibrated with only a few puzzles,** from small children's puzzles up to a part of the Ravensburger
   *Historical World Maps* with 18000 pieces. Other pictures, cuts, cardboards or scanners may need
   different settings, see [puzzle.toml](#puzzletoml) and [Cut edges](#cut-edges).
+- **A flatbed scanner is needed:** the shapes are compared to within a few hundredths of a millimetre, so the
+  scans have to be largely free of distortion. Photos are not: perspective and lens change the shapes
+  depending on where a piece lies.
 - **The graphical interface is largely untested.**
 
 We recommend leaving the configuration to an AI coding agent: let it read this page, run the steps, look
