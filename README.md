@@ -204,6 +204,7 @@ margin_mm = 0.15
 | `shift_mm` | `[x, y]`: apparent shift of the bottom in the middle of the scan. |
 | `parallax` | `[x, y]`: how much this shift grows per distance from the middle. |
 | `remove` | `false` keeps the cut edges. |
+| `remove_fluff` | `false` keeps fibres and flakes of cardboard that stick out of a piece. Normally `segment` cuts them off and lists the pieces. |
 
 ### If the measurement fails
 

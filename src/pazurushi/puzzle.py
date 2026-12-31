@@ -47,6 +47,8 @@ class RimSettings:
     # Contours for matching: "cut" (outline minus the regular rim) or "print" (edge of the printed
     # surface, found by colour; for frayed cuts, see ``print_edge``).
     edge: str = "cut"
+    # Cut off fibres and flakes that stick out of the outlines (``fluff``).
+    remove_fluff: bool = True
 
 
 @dataclass(frozen=True)
@@ -210,7 +212,7 @@ def _rim_settings(table: dict, toml_path: Path) -> RimSettings:
             raise PuzzleError(
                 f"{toml_path}: [rim] has unknown key '{key}' (known: {', '.join(sorted(known))})"
             )
-        if key == "remove":
+        if key in ("remove", "remove_fluff"):
             valid = isinstance(value, bool)
         elif key == "edge":
             valid = value in ("cut", "print")

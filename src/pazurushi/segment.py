@@ -35,7 +35,7 @@ from scipy import ndimage
 from skimage import measure
 from skimage.segmentation import watershed
 
-from pazurushi import print_edge, workers
+from pazurushi import fluff, print_edge, workers
 from pazurushi import rim as rim_mod
 from pazurushi.puzzle import Puzzle, PuzzleError, RimSettings, Scan
 
@@ -99,6 +99,8 @@ class ScanResult:
     threshold: float
     pieces: list[Piece]
     warnings: list[str]
+    # Pieces from which fluff was cut off.
+    fluffy: list[str] = field(default_factory=list)
 
 
 def segment_scans(
@@ -125,7 +127,7 @@ def find_print_edges(
     jobs = [(scan, r, edges) for (scan, r), (_, edges) in zip(jobs, counted, strict=True)]
 
     # The usual depth from every tenth piece, then all pieces.
-    state = (rim, puzzle.dpi, params, colours, 0.0)
+    state = (rim, puzzle.dpi, params, colours, puzzle.rim.remove_fluff, 0.0)
     sample = [(scan, replace(r, pieces=r.pieces[::10]), edges[::10]) for scan, r, edges in jobs]
     found = workers.in_workers(_print_edge_job, sample, _job_state, state, 2)
     depths = np.concatenate([depth for _, depth in found])
@@ -149,15 +151,21 @@ def _count_job(state: tuple, job: tuple[Scan, ScanResult]) -> tuple[np.ndarray, 
 def _print_edge_job(
     state: tuple, job: tuple[Scan, ScanResult, list[np.ndarray]]
 ) -> tuple[ScanResult, np.ndarray]:
-    rim, dpi, params, colours, usual_depth = state
+    rim, dpi, params, colours, without_fluff, usual_depth = state
     scan, result, edges = job
     img = read_scan(scan)
-    pieces, depths = [], [np.zeros(0)]
+    size = _typical_size(result.pieces)
+    pieces, depths, fluffy = [], [np.zeros(0)], list(result.fluffy)
     for piece, edge in zip(result.pieces, edges, strict=True):
         contour, depth = print_edge.find(img, edge, colours, dpi, params, usual_depth)
+        if without_fluff:
+            # Some lumps stand out only now that the rim around them is gone.
+            contour, parts = fluff.remove(contour, size)
+            if parts and piece.id not in fluffy:
+                fluffy.append(piece.id)
         pieces.append(_with_contour(piece, contour, print_edge.inset(contour, rim.margin)))
         depths.append(depth)
-    return replace(result, pieces=pieces), np.concatenate(depths)
+    return replace(result, pieces=pieces, fluffy=fluffy), np.concatenate(depths)
 
 
 def measure_rim(
@@ -166,7 +174,11 @@ def measure_rim(
     """Segment all scans and measure the cut edges, without removing them."""
     rim_params = rim_mod.RimParams()
     parts = workers.in_workers(
-        _segment_job, list(puzzle.scans), _job_state, (params, rim_params, puzzle.dpi), 4
+        _segment_job,
+        list(puzzle.scans),
+        _job_state,
+        (params, rim_params, puzzle.dpi, not puzzle.rim.remove_fluff),
+        4,
     )
     results = [result for result, _, _ in parts]
     if not puzzle.rim.remove:
@@ -188,9 +200,11 @@ def _job_state(*args) -> tuple:
 
 
 def _segment_job(state: tuple, scan: Scan) -> tuple[ScanResult, list[tuple], tuple[int, int]]:
-    params, rim_params, dpi = state
+    params, rim_params, dpi, keep_fluff = state
     img = read_scan(scan)
     result = segment_scan(img, scan.tray, params)
+    if not keep_fluff:
+        result = remove_fluff(result)
     v = max_channel(img).astype(np.float32)
     edges = [
         edge
@@ -211,6 +225,24 @@ def remove_rims(result: ScanResult, rim: rim_mod.Rim) -> ScanResult:
         origin = np.array(piece.bbox[:2])
         pieces.append(_with_contour(piece, *rim_mod.correct(piece.contour + origin, rim)))
     return replace(result, pieces=pieces)
+
+
+def _typical_size(pieces: list[Piece]) -> float:
+    return float(np.sqrt(np.median([piece.area_px for piece in pieces]))) if pieces else 0.0
+
+
+def remove_fluff(result: ScanResult) -> ScanResult:
+    """Cut fibres and flakes off the outlines."""
+    size = _typical_size(result.pieces)
+    pieces, fluffy = [], []
+    for piece in result.pieces:
+        contour, parts = fluff.remove(piece.contour, size)
+        if parts:
+            fluffy.append(piece.id)
+            origin = np.array(piece.bbox[:2])
+            piece = replace(_with_contour(piece, contour + origin, contour), motif=piece.motif)
+        pieces.append(piece)
+    return replace(result, pieces=pieces, fluffy=fluffy)
 
 
 def _with_contour(piece: Piece, contour: np.ndarray, motif: np.ndarray) -> Piece:

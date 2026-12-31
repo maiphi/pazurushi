@@ -103,6 +103,10 @@ def cmd_segment(args: argparse.Namespace) -> int:
         for warning in result.warnings:
             print(f"warning   {warning}")
     print_rim(rim)
+    fluffy = [pid for result in results for pid in result.fluffy]
+    if fluffy:
+        more = ", ..." if len(fluffy) > 10 else ""
+        print(f"fluff     cut off {len(fluffy)} pieces: {', '.join(fluffy[:10])}{more}")
     print(f"total     {total} of {pz.piece_count} pieces -> {pz.pieces_dir}")
     if total != pz.piece_count:
         print(f"warning   expected {pz.piece_count} pieces, found {total}")
@@ -823,7 +827,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
         kinds = {2: "corner", 1: "border", 0: "interior"}
         parts = ", ".join(f"{n} {kinds.get(f, f)}" for f, n in sorted(b.missing.items()) if n)
         print(f"missing   {missing} of {rows * cols} pieces ({parts})")
-    params = solver.SolverParams(lookahead=args.method == "lookahead")
+    params = solver.SolverParams(lookahead=args.method != "greedy")
     start = time.perf_counter()
     plain = frozenset() if prior is None else margin.find(pz, all_sides)
     built = islands.build(b, scores) if pz.solve.islands and not args.no_islands else None
@@ -837,7 +841,8 @@ def cmd_solve(args: argparse.Namespace) -> int:
         if built.shift != (0, 0):
             print(f"shift     {built.shift} (rows, columns) from the reference, by the border")
     if built is not None and len(built.placements) >= pz.solve.min_share * len(all_sides):
-        result = solver.solve_from(b, built.placements, built.shift, params)
+        around = replace(params, lookahead=args.method == "lookahead")
+        result = solver.solve_from(b, built.placements, built.shift, around)
         result = replace(result, margin=plain)
     elif plain:
         model = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE)
@@ -1079,7 +1084,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--threshold", type=float, default=0.99, help="confidence of a 'confident' placement"
     )
     p.add_argument(
-        "--method", choices=("lookahead", "greedy"), default="lookahead", help="solver variant"
+        "--method",
+        choices=("auto", "lookahead", "greedy"),
+        default="auto",
+        help="solver variant; auto: greedy around islands, where the gaps have many neighbours, "
+        "otherwise with lookahead, which is slower",
     )
     p.add_argument(
         "--simulate-user",
