@@ -217,6 +217,7 @@ def adopt_solution(pz: puzzle.Puzzle, path: Path) -> int:
         for pid, others in same.items()
         if pid in blank and (kept := {q: turn for q, turn in others.items() if q in blank})
     }
+    same = without_border_twins(pz, pieces, all_sides, b, same)
     solution = groundtruth.from_layout(b, layout, all_sides, same)
     out = groundtruth.save(pz, solution, [], [])
     residuals = sorted(pz.px_to_mm(r) for r in layout.residuals.values())
@@ -230,6 +231,24 @@ def adopt_solution(pz: puzzle.Puzzle, path: Path) -> int:
         print(f"twins     {len(same)} plain pieces cannot be told apart from their twins")
     print(f"written   {out}")
     return 0
+
+
+def without_border_twins(pz, pieces, all_sides, b, same):
+    """Interchangeable pieces (``Solution.interchangeable``) without the pairs that the straight
+    border tells apart: if one of them is right, the border has a step with the other."""
+    from pazurushi import twin_choice, twins
+
+    at_border = {p: q for p, q in same.items() if b.classes[p]}
+    possible = twin_choice.possible(b, twins.Twins(at_border))
+    straight = straightness(pz, pieces, all_sides, b, twin_choice.seams_needed(b, possible))
+    out = {p: dict(q) for p, q in same.items()}
+    for e in possible:
+        new = {e.first: e.on_first, e.second: e.on_second}
+        if twin_choice.gain(b, b.cells, new, lambda s: -straight.get(s, 0.0)) < -twin_choice.CLEAR:
+            p, q = e.on_first.piece, e.on_second.piece
+            out[p].pop(q, None)
+            out[q].pop(p, None)
+    return {p: q for p, q in out.items() if q}
 
 
 def cmd_groundtruth(args: argparse.Namespace) -> int:
@@ -488,6 +507,7 @@ def cmd_score(args: argparse.Namespace) -> int:
     import numpy as np
 
     from pazurushi import (
+        border,
         calibrate,
         color,
         geometry,
@@ -621,6 +641,29 @@ def cmd_score(args: argparse.Namespace) -> int:
         if learned is not None
         else loops.reinforce(llr, tab_numbers, blank_numbers, index.kinds, loop_params)
     )
+    if pz.matching.border and pz.matching.loops:
+        # With the pieces' own outlines: twins differ here.
+        measured = border.measure(pieces, all_sides, list(zip(tabs, blanks, strict=True)))
+        rated, beliefs = calibrate.add_border(
+            measured,
+            llr,
+            beliefs,
+            tab_numbers,
+            blank_numbers,
+            index.kinds,
+            loop_params=loop_params,
+        )
+        if rated.any():
+            llr = llr + rated
+            for s, v in zip(scores, rated, strict=True):
+                s.border = float(v)
+            known = ~np.isnan(measured).any(axis=1)
+            sure = known & (beliefs.probability > calibrate.LearnParams.sure)
+            step = pz.px_to_mm(float(np.median(np.abs(measured[sure, 0]))))
+            print(
+                f"border    {int(known.sum())} pairs of border pieces compared, median step "
+                f"{step:.3f} mm at {int(sure.sum())} certain seams"
+            )
     for s, v, e, p in zip(scores, llr, beliefs.evidence, beliefs.probability, strict=True):
         s.llr, s.loops, s.probability = float(v), float(e), float(p)
     calibrate.save_scores(pz, scores, model)
@@ -757,6 +800,15 @@ def cmd_locate(args: argparse.Namespace) -> int:
     return 0
 
 
+def straightness(pz, pieces, all_sides, b, seams):
+    """``border.evidence`` for seams, learned from those of a board; nothing if switched off."""
+    from pazurushi import border
+
+    if not pz.matching.border:
+        return {}
+    return border.evidence(pieces, all_sides, seams, b.pairs())
+
+
 def settle_twins(pz, all_sides, result, params):
     """The solution with twins exchanged where that is clearly better."""
     from pazurushi import margin, segment, solver, twin_choice, twins
@@ -766,12 +818,24 @@ def settle_twins(pz, all_sides, result, params):
     found = twins.load(pz)
     if not found.of:
         return result
+    # Without any motif only the straight border can tell them apart.
     blank = margin.find(pz, all_sides, margin.BLANK_SHARE)
+    blank -= {pid for pid, flats in result.board.classes.items() if flats}
     possible = twin_choice.possible(result.board, found, blank)
+    count = len(possible)
+    possible += twin_choice.alike(result.board, possible)
     seams = twin_choice.seams_needed(result.board, possible)
-    costs = twin_choice.step_costs(pz, segment.load(pz), all_sides, seams)
-    new = twin_choice.choose(result.board, possible, costs.get)
-    print(f"twins     {len(possible)} pairs compared, {len(new)} pieces exchanged")
+    pieces = segment.load(pz)
+    costs = twin_choice.step_costs(pz, pieces, all_sides, seams)
+    straight = straightness(pz, pieces, all_sides, result.board, seams)
+
+    def cost(seam):
+        known = costs.get(seam)
+        line = straight.get(seam, 0.0)
+        return None if known is None and not line else (known or 0.0) - line
+
+    new = twin_choice.choose(result.board, possible, cost)
+    print(f"twins     {count} pairs compared, {len(new)} pieces exchanged")
     return solver.exchanged(result, new, params)
 
 

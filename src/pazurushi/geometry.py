@@ -39,7 +39,7 @@ import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass, fields, replace
+from dataclasses import MISSING, dataclass, fields, replace
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -682,7 +682,8 @@ def to_columns(items: list, cls: type) -> dict[str, list]:
 
 
 def from_columns(columns: dict[str, list], cls: type) -> list:
-    names = [f.name for f in fields(cls)]
+    # Fields added since then have defaults and come last.
+    names = [f.name for f in fields(cls) if f.name in columns or f.default is MISSING]
     return [cls(*row) for row in zip(*(columns[n] for n in names), strict=True)]
 
 

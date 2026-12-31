@@ -61,6 +61,8 @@ class MatchingSettings:
     learn: bool = True
     # Rounds in which closed loops of four pieces confirm their seams (``loops``). 0: off.
     loops: int = 8
+    # The straight sides of neighbouring border pieces have to be on one line (``border``).
+    border: bool = True
 
 
 @dataclass(frozen=True)
@@ -314,6 +316,7 @@ scans = [{scan_list}]
 # twins = true  # average pieces cut by a repeated die pattern
 # learn = true  # learn from certain seams how the outlines differ
 # loops = 8     # rounds in which closed loops of four pieces confirm their seams, 0: off
+# border = true # straight sides of neighbouring border pieces have to be on one line
 # [solve]
 # islands = true   # start from groups of pieces that certainly belong together
 # min_share = 0.5  # share of the pieces these must place, otherwise start over from a corner

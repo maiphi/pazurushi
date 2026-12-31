@@ -31,14 +31,18 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   (SIFT, RANSAC), and for pieces with little texture by comparison with every cell (normalized cross-correlation).
 - **Checking the picture after the shape:** a piece that fits its neighbours by shape is also rated by how
   well it fits the reference at that very place.
+- **Straight borders:** the straight sides of two neighbouring border pieces have to lie on one line. How
+  straight a border normally is, is learned from the certain seams.
 - **Building islands:** certain seams that form closed loops give the first groups of pieces. Two islands are
   joined if all seams between them together speak for it, and laid on the grid with the help of the
-  reference image and the straight sides.
+  straight sides and, if there is one, the reference image.
 - **Filling the gaps:** always the most certain cell next. Doubtful regions are taken out and filled again,
   and pieces are exchanged or moved if that fits better. If the islands do not cover enough of the puzzle,
   it is solved from the reference image or a corner, with lookahead.
-- **Telling pieces of the same shape apart:** at the end they are compared directly, by the reference image
-  and by the colour step across their seams. Without any picture on them nobody can tell, and either way fits.
+- **Telling pieces of the same shape apart:** at the end they are compared directly, by the reference image,
+  the colour step across their seams and the straightness of the border. Whole regions can change places with
+  their copies (greedy additive edge contraction). Without any picture on them, pieces inside the puzzle cannot
+  be told apart, and either way fits.
 - **Missing pieces are allowed:** their cells stay empty instead of being filled with wrong pieces.
 - **Special cases:** plain margins without any picture, and sections of a puzzle that is built in parts.
 - **Building together:** you confirm or reject proposals in a graphical interface, and the solver takes
@@ -135,6 +139,7 @@ them out of `scans`. Paths are relative to the puzzle directory.
 | `twins` | `false`: do not look for pieces cut by a repeated die pattern. |
 | `learn` | `false`: do not learn from certain seams how the outlines differ. |
 | `loops` | Rounds in which closed loops of four pieces confirm their seams. Default: 8, `0` is off. |
+| `border` | `false`: do not check whether the straight sides of neighbouring border pieces are on one line. |
 
 `solve` first builds islands, groups of pieces that certainly belong together, joins them and lays them
 on the grid. Straight sides have to end up on the border, so it also notices if the reference image is

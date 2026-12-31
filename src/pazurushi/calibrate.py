@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from pazurushi import loops, seam_profile
+from pazurushi import border, loops, seam_profile
 from pazurushi.geometry import from_columns, to_columns
 from pazurushi.puzzle import Puzzle
 
@@ -73,6 +73,9 @@ class PairScore:
     # (``loops``).
     loops: float = 0.0
     probability: float = 0.0
+    # Evidence of the straight border, for seams between border pieces (``border``). ``llr``
+    # contains it.
+    border: float = 0.0
 
     @property
     def score(self) -> float:
@@ -300,6 +303,7 @@ class Recalibrator:
         self.tabs = [s.tab for s in scores]
         self.blanks = [s.blank for s in scores]
         self.x = np.array([s.values(features) for s in scores])
+        self.border = np.array([s.border for s in scores])
 
     def __call__(self, confirmed: list[tuple[str, str]]) -> dict[tuple[str, str], float] | None:
         labels = confirmed_labels(self.tabs, self.blanks, confirmed)
@@ -307,7 +311,7 @@ class Recalibrator:
             return None
         used = labels >= 0
         y = labels[used].astype(float)
-        llr = fit(self.x[used], y, self.features, self.reg).llr(self.x)
+        llr = fit(self.x[used], y, self.features, self.reg).llr(self.x) + self.border
         return dict(zip(zip(self.tabs, self.blanks, strict=True), llr.tolist(), strict=True))
 
 
@@ -521,6 +525,29 @@ def learn_profile(
         llr = model.llr(more)
         beliefs = loops.reinforce(llr, tabs, blanks, kinds, loop_params)
     return Learned(model, llr, rating, beliefs, count)
+
+
+def add_border(
+    measured: np.ndarray,
+    llr: np.ndarray,
+    beliefs: loops.Beliefs,
+    tabs: np.ndarray,
+    blanks: np.ndarray,
+    kinds: np.ndarray,
+    params: LearnParams | None = None,
+    loop_params: loops.LoopParams | None = None,
+) -> tuple[np.ndarray, loops.Beliefs]:
+    """Evidence of the straight border per pair, and the beliefs with it. ``measured``:
+    ``border.measure``. Learned from the certain seams, among which are fewer wrong ones each
+    round."""
+    params = params or LearnParams()
+    rated = np.zeros(len(llr))
+    for _ in range(params.rounds + 1):
+        rated = border.rate(measured, beliefs.probability > params.sure)
+        if not rated.any():
+            break
+        beliefs = loops.reinforce(llr + rated, tabs, blanks, kinds, loop_params)
+    return rated, beliefs
 
 
 def rank1_posteriors(

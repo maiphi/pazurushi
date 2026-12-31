@@ -6,11 +6,15 @@ Pieces of a plain margin with only a trace of motif, say on one tab, slip throug
 four seams the difference is lost. Here the twins of a solution are compared directly, by the
 reference and by how much the colours jump along the seams (``color.step_cost``).
 
+Twins at the border are told apart by its straightness (``border``).
+
 Neighbours often are twins of neighbours, and exchanged together they still fit each other. Such
-groups are exchanged as a whole as well.
+groups are exchanged as a whole as well: pairs of neighbours, runs of any length along the border,
+and whole regions, which happen without a reference.
 """
 
-from collections import defaultdict
+import heapq
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -30,6 +34,8 @@ Seam = tuple[str, str]  # side keys of tab and blank
 # Seams per job, and the number of jobs from which worker processes pay off.
 CHUNK = 50
 PARALLEL_MIN_JOBS = 20
+# From this lead on, one of two twins belongs to a place without doubt.
+CLEAR = 6.0
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,8 @@ class ChoiceParams:
     step_weight: float = 1.0
     # An exchange has to be better by this much.
     margin: float = 2.0
+    # An exchange of pieces not known as twins costs this much.
+    assumed: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -48,6 +56,8 @@ class Exchange:
     second: Cell
     on_first: Placement
     on_second: Placement
+    # Not known as twins, but in the same place of the repeated pattern (``alike``).
+    assumed: bool = False
 
     @property
     def offset(self) -> Cell:
@@ -68,6 +78,28 @@ def possible(board: Board, twins: Twins, skip: frozenset[str] = frozenset()) -> 
             if a > b:
                 a, b, on_a, on_b = b, a, on_b, on_a
             out.append(Exchange(a, b, on_a, on_b))
+    return sorted(out, key=lambda e: (e.first, e.second))
+
+
+def alike(board: Board, exchanges: list[Exchange], share: float = 0.2) -> list[Exchange]:
+    """Further exchanges between cells that lie as far apart as many twins do, if the pieces have
+    tabs and blanks on the same sides. Some twins are not recognized, as one of them is damaged;
+    left where they are, they would keep the region around them from being exchanged."""
+    offsets = Counter(e.offset for e in exchanges)
+    taken = {(e.first, e.second) for e in exchanges}
+    out = []
+    for (rows, cols), count in offsets.items():
+        if count < share * len(exchanges):
+            continue
+        for a, p in board.cells.items():
+            b = a[0] + rows, a[1] + cols
+            q = board.cells.get(b)
+            if q is None or (a, b) in taken:
+                continue
+            if all(
+                board.kinds[p.piece][p.side(d)] == board.kinds[q.piece][q.side(d)] for d in STEP
+            ):
+                out.append(Exchange(a, b, q, p, assumed=True))
     return sorted(out, key=lambda e: (e.first, e.second))
 
 
@@ -99,6 +131,31 @@ def seams_needed(board: Board, exchanges: Iterable[Exchange]) -> list[Seam]:
     return list(out)
 
 
+def gain(
+    board: Board,
+    now: dict[Cell, Placement],
+    new: dict[Cell, Placement],
+    cost: Callable[[Seam], float | None],
+    weight: float = 1.0,
+) -> float:
+    """How much better the solution ``now`` gets with ``new`` placements."""
+    total = 0.0
+    for cell, p in new.items():
+        total += board.prior_llr(cell, p) - board.prior_llr(cell, now[cell])
+        for d in STEP:
+            n = neighbour(cell, d)
+            if n not in now or (n in new and n < cell):
+                continue
+            before = _seam(board, now[cell], d, now[n])
+            after = _seam(board, p, d, new.get(n, now[n]))
+            if before is None or after is None:
+                continue
+            old, changed = cost(before), cost(after)
+            if old is not None and changed is not None:
+                total += weight * (old - changed)
+    return total
+
+
 def choose(
     board: Board,
     exchanges: list[Exchange],
@@ -113,6 +170,7 @@ def choose(
     for n, e in enumerate(exchanges):
         by_cell[e.first].append(n)
         by_cell[e.second].append(n)
+    by_pair = {(e.first, e.second): n for n, e in enumerate(exchanges)}
     # Exchanges that share a cell exclude each other: once one is made, the others are stale.
     made: set[int] = set()
 
@@ -122,42 +180,48 @@ def choose(
             return {e.first: board.cells[e.first], e.second: board.cells[e.second]}
         return {e.first: e.on_first, e.second: e.on_second}
 
+    def cells_of(n: int) -> tuple[Cell, Cell]:
+        return exchanges[n].first, exchanges[n].second
+
+    def on_border(cell: Cell) -> bool:
+        return board.classes[board.cells[cell].piece] > 0
+
     def usable(n: int) -> bool:
         e = exchanges[n]
         return not any(k in made and k != n for c in (e.first, e.second) for k in by_cell[c])
 
-    def gain(new: dict[Cell, Placement]) -> float:
-        total = 0.0
-        for cell, p in new.items():
-            total += board.prior_llr(cell, p) - board.prior_llr(cell, now[cell])
-            for d in STEP:
-                n = neighbour(cell, d)
-                if n not in now or (n in new and n < cell):
-                    continue
-                before = _seam(board, now[cell], d, now[n])
-                after = _seam(board, p, d, new.get(n, now[n]))
-                if before is None or after is None:
-                    continue
-                old, changed = cost(before), cost(after)
-                if old is not None and changed is not None:
-                    total += params.step_weight * (old - changed)
-        return total
+    def better_by(state: dict[Cell, Placement], group: list[int], new: dict) -> float:
+        """``gain`` with the price of assumed twins."""
+        price = sum(
+            -params.assumed if k in made else params.assumed for k in group if exchanges[k].assumed
+        )
+        return gain(board, state, new, cost, params.step_weight) - price
 
     def groups(n: int) -> list[list[int]]:
         """The exchange alone, and with each one next to it."""
-        e = exchanges[n]
         out = [[n]]
         for d in STEP:
-            a, b = neighbour(e.first, d), neighbour(e.second, d)
-            for k in by_cell.get(a, []):
-                other = exchanges[k]
-                if (other.first, other.second) == (a, b) and not {a, b} & {e.first, e.second}:
-                    out.append([n, k])
+            group, e = [n], exchanges[n]
+            while True:
+                pair = neighbour(e.first, d), neighbour(e.second, d)
+                k = by_pair.get(pair)
+                if k is None or set(pair) & {c for m in group for c in cells_of(m)}:
+                    break
+                group = [*group, k]
+                out.append(group)
+                e = exchanges[k]
+                if not (on_border(e.first) and on_border(e.second)):
+                    break
         return out
 
     queue = dict.fromkeys(range(len(exchanges)))
-    # Every step makes the solution better by the margin, so this ends.
-    while queue:
+
+    def settle() -> None:
+        # Every step makes the solution better by the margin, so this ends.
+        while queue:
+            step()
+
+    def step() -> None:
         n = next(iter(queue))
         del queue[n]
         best, chosen = params.margin, None
@@ -165,16 +229,66 @@ def choose(
             if not all(usable(k) for k in group):
                 continue
             new = {c: p for k in group for c, p in moves(k).items()}
-            if (g := gain(new)) > best:
+            if (g := better_by(now, group, new)) > best:
                 best, chosen = g, (group, new)
-        if chosen is None:
-            continue
-        group, new = chosen
+        if chosen is not None:
+            apply(*chosen)
+
+    def apply(group: list[int], new: dict[Cell, Placement]) -> None:
+        nonlocal made
         now.update(new)
         made ^= set(group)
         for cell in new:
             for c in [cell, *(neighbour(cell, d) for d in STEP)]:
                 queue.update(dict.fromkeys(by_cell.get(c, [])))
+
+    def best_region() -> tuple[float, list[int]]:
+        """The region whose exchange gains most. Neighbours are merged, the strongest bond first,
+        with the bonds between the same two regions added up (greedy additive edge contraction).
+        Where exchanging only one side would be better, the bond is negative and stays a border."""
+        nodes = [n for n in by_pair.values() if usable(n)]
+        single = {n: better_by(now, [n], moves(n)) for n in nodes}
+        bonds: dict[int, dict[int, float]] = {n: {} for n in nodes}
+        for n in nodes:
+            e = exchanges[n]
+            for d in (1, 2):
+                k = by_pair.get((neighbour(e.first, d), neighbour(e.second, d)))
+                if k is None or k not in single or set(cells_of(n)) & set(cells_of(k)):
+                    continue
+                both = better_by(now, [n, k], moves(n) | moves(k))
+                bonds[n][k] = bonds[k][n] = both - single[n] - single[k]
+        gains, members = dict(single), {n: [n] for n in nodes}
+        best, chosen = 0.0, []
+        heap = [(-v, n, k) for n in nodes for k, v in bonds[n].items() if n < k and v > 0]
+        heapq.heapify(heap)
+        while heap:
+            v, n, k = heapq.heappop(heap)
+            if n not in bonds or bonds[n].get(k) != -v:
+                continue  # changed since then
+            if len(bonds[n]) < len(bonds[k]):
+                n, k = k, n
+            gains[n] += gains.pop(k) - v
+            members[n] += members.pop(k)
+            for m, bond in bonds.pop(k).items():
+                del bonds[m][k]
+                if m == n:
+                    continue
+                bonds[n][m] = bonds[m][n] = bonds[n].get(m, 0.0) + bond
+                if bonds[n][m] > 0:
+                    heapq.heappush(heap, (-bonds[n][m], min(n, m), max(n, m)))
+            if gains[n] > best:
+                best, chosen = gains[n], list(members[n])
+        return best, chosen
+
+    settle()
+    while True:
+        _, group = best_region()
+        new = {c: p for k in group for c, p in moves(k).items()}
+        # Exchanges of a region must not share a cell.
+        if len(new) < 2 * len(group) or better_by(now, group, new) <= params.margin:
+            break
+        apply(group, new)
+        settle()
     return {c: p for c, p in now.items() if p != board.cells[c]}
 
 

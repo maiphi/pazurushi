@@ -66,3 +66,14 @@ def test_features_of_a_given_model(matched_dir: Path, capsys: pytest.CaptureFixt
     # The model's features apply, and model.json matches the scores written with it.
     assert main(args) == 0
     assert calibrate.load_model(model_path).features == ("geo",)
+
+
+def test_scores_of_before_the_border_was_measured_can_be_read() -> None:
+    from pazurushi.calibrate import PairScore
+    from pazurushi.geometry import from_columns, to_columns
+
+    score = PairScore("a/0", "b/1", 1.0, 2.0, 3.0, 40, 5.0, border=1.5)
+    columns = to_columns([score], PairScore)
+    assert from_columns(columns, PairScore) == [score]
+    del columns["border"]
+    assert from_columns(columns, PairScore)[0].border == 0.0

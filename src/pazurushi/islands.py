@@ -11,8 +11,12 @@ places at once. The same is done here:
    one would glue whole quarters of the puzzle together.
 3. **Anchoring:** the islands are laid on the grid. The reference says where, and straight sides
    have to end up exactly on the border. If the reference is cut off, its rows and columns may be
-   counted wrong, so nearby positions of the whole grid are compared as well.
-4. **Growing:** the rest is joined to the anchored part, down to single pieces, as long as the best
+   counted wrong, so nearby positions of the whole grid are compared as well. Without a reference
+   an island has to reach two borders that meet in a corner.
+4. **Docking:** islands that touch the anchored part only along seams that are hard to compare, for
+   example where two stamps of the die meet, are tried in every position. That tabs meet blanks
+   along a whole coast says a lot by itself.
+5. **Growing:** the rest is joined to the anchored part, down to single pieces, as long as the best
    choice is clear.
 
 What stays open is left to the solver. Evidence is measured in log-likelihood ratios against a
@@ -42,12 +46,25 @@ class IslandParams:
     steps: tuple[tuple[float, float], ...] = ((30, 10), (20, 8), (14, 6), (9, 5))
     # The same for joining to the anchored part, where the grid and the reference help.
     anchored_steps: tuple[tuple[float, float], ...] = ((20, 8), (12, 6), (8, 5), (6, 4))
+    # Further steps for joining if there is no reference, so that the islands reach the borders.
+    free_steps: tuple[tuple[float, float], ...] = ((8, 5), (6, 4), (5, 3), (4, 2.5))
     # Islands from this size on are only joined with this evidence in total and per seam, and with
     # so many touching seams.
     large: int = 9
     large_evidence: float = 30.0
     large_per_seam: float = 3.0
     large_seams: int = 5
+    # Docking: smallest islands, step by step, as small ones could take the place of a large one
+    # that has no contact yet. Least evidence and its lead over any other position.
+    dock_sizes: tuple[int, ...] = (100, 30, 8)
+    dock_evidence: float = 12.0
+    dock_lead: float = 6.0
+    # Share of the true seams that are not stored along a coast that is hard to compare.
+    dock_unlisted: float = 0.5
+    # Pieces of the island that do not fit there or of the anchored part that are in the way are
+    # taken out: at most this share of the island, and the evidence each one costs.
+    dock_clash: float = 0.03
+    clash_cost: float = 5.0
     # Only seams with this probability suggest a position.
     suggest: float = 0.02
     # Evidence of a seam that is not among the stored candidates: the share of true ones that are
@@ -318,6 +335,117 @@ class Islands:
                 touched.add(a)
         return joined
 
+    # --- docking ---
+
+    def dock(self, size: int) -> int:
+        """Join whole islands of at least this size to the anchored part, the largest first. Returns
+        how many."""
+        joined = 0
+        for n in sorted(self.members, key=lambda n: (-len(self.members[n]), n)):
+            if len(self.members[n]) < size:
+                break
+            if n == self.anchor:
+                continue
+            rated = sorted(self._docking_places(n), reverse=True)
+            if not rated or rated[0][0] < self.params.dock_evidence:
+                continue
+            if len(rated) > 1 and rated[0][0] - rated[1][0] < self.params.dock_lead:
+                continue
+            by = rated[0][1]
+            for group in self._misfits(n, by, self._spare(n)):
+                for p in group:
+                    self._take_out(p)
+            self.join(self.anchor, n, by)
+            joined += 1
+        return joined
+
+    def _docking_places(self, n: int) -> list[tuple[float, Pose]]:
+        """Movements that bring an island next to the anchored part, with their evidence."""
+        spare = self._spare(n)
+        out = []
+        for turn in range(4):
+            poses = [moved(self.pose[p], (0, 0, turn)) for p in self.members[n]]
+            # A few wrong pieces may stick out.
+            rows, cols = (sorted(q[k] for q in poses)[spare : -spare or None] for k in (0, 1))
+            for r in range(-rows[0], self.frame.rows - rows[-1]):
+                for c in range(-cols[0], self.frame.cols - cols[-1]):
+                    bad = self._misfits(n, (r, c, turn), spare)
+                    if bad is None:
+                        continue
+                    evidence = self._coast(n, (r, c, turn), bad[0])
+                    evidence -= (len(bad[0]) + len(bad[1])) * self.params.clash_cost
+                    if evidence > 0:
+                        out.append((evidence, (r, c, turn)))
+        return out
+
+    def _spare(self, n: int) -> int:
+        """How many pieces may be wrong when an island is docked."""
+        return max(1, int(self.params.dock_clash * len(self.members[n])))
+
+    def _misfits(self, n: int, by: Pose, limit: int) -> tuple[list[int], list[int]] | None:
+        """Pieces of an island that cannot be where the movement puts them, and pieces of the
+        anchored part in its way; None if these are more than ``limit``."""
+        occupied = self.cells[self.anchor]
+        own, others = [], []
+        for p in self.members[n]:
+            r, c, rotation = self.pose[p]
+            for _ in range(by[2]):
+                r, c = c, -r
+            r, c = r + by[0], c + by[1]
+            if (r, c) in occupied:
+                others.append(occupied[r, c])
+            elif not self._on_grid([(p, (r, c, (rotation + by[2]) % 4))]):
+                own.append(p)
+            else:
+                continue
+            if len(own) + len(others) > limit:
+                return None
+        return own, others
+
+    def _coast(self, n: int, by: Pose, without: list[int]) -> float:
+        """Evidence of all seams between the anchored part and an island moved next to it, for a
+        coast that is easy or hard to compare, whichever explains it better."""
+        occupied = self.cells[self.anchor]
+        p = self.params
+        new = {moved(self.pose[q], by)[:2]: q for q in self.members[n] if q not in without}
+        listed, missing, total = 0, 0, 0.0
+        for (r, c), piece in new.items():
+            rotation = self.pose[piece][2] + by[2]
+            for d, (dr, dc) in STEP.items():
+                cell = (r + dr, c + dc)
+                other = occupied.get(cell)
+                if other is None or cell in new:
+                    continue
+                a = 4 * piece + (d - rotation) % 4
+                b = 4 * other + (d + 2 - self.pose[other][2]) % 4
+                ka, kb = self.kinds[a], self.kinds[b]
+                if ka == 0 or kb == 0 or ka == kb:
+                    return -math.inf
+                width = len(self.kinds)
+                found = self._seams.get(a * width + b if ka == 1 else b * width + a)
+                if found is None:
+                    missing += 1
+                else:
+                    listed += 1
+                    total += found
+        # Every other random seam would join two tabs or two blanks.
+        total += (listed + missing) * math.log(2)
+        easy = total + missing * p.unlisted
+        hard = total + listed * math.log(1 - p.dock_unlisted) + missing * math.log(p.dock_unlisted)
+        return max(easy, hard)
+
+    def _take_out(self, p: int) -> None:
+        """Make a piece an island of its own again."""
+        n = self.island[p]
+        self.members[n].remove(p)
+        del self.cells[n][self.pose[p][:2]]
+        # Islands are named after one of their pieces; the name may still be in use.
+        name = p if p not in self.members else max(self.members) + self.count
+        self.island[p] = name
+        self.pose[p] = (0, 0, 0)
+        self.members[name] = [p]
+        self.cells[name] = {(0, 0): p}
+
     # --- anchoring ---
 
     def _positions(self, n: int, prior: Prior) -> list[Pose]:
@@ -455,9 +583,14 @@ def build(board: Board, scores: list[PairScore], params: IslandParams | None = N
     islands.build_cores()
     cores = islands.sizes()
     islands.merge(params.steps)
+    if board.prior is None or not board.prior.located:
+        islands.merge(params.free_steps)
     joined = islands.sizes()
     if not islands.lay_on_grid(board.prior):
         return Built({}, (0, 0), cores, joined)
     anchored = len(islands.members[islands.anchor])
     islands.merge(params.anchored_steps, anchored_only=True)
+    for size in params.dock_sizes:
+        while islands.dock(size):
+            islands.merge(params.anchored_steps, anchored_only=True)
     return Built(islands.placements(), islands.shift, cores, joined, anchored)

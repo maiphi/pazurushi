@@ -82,3 +82,32 @@ def test_contradicting_straight_sides_keep_islands_apart() -> None:
     turned = {"a": kinds["a"], "b": ["tab", "blank", "flat", "blank"]}
     group = islands.Islands(turned, [score], bd.Frame(4, 4))
     assert not group.allowed(0, 1, by)
+
+
+def test_island_docks_along_a_coast_with_unlisted_seams() -> None:
+    frame, kinds, scores, truth = scored_puzzle(10, 12, seed=5)
+    index = loops.SideIndex(kinds)
+    # The seams between columns 6 and 7: only every other one is among the candidates.
+    coast = {
+        frozenset((f"{r}-5/{truth[r, 5].side(1)}", f"{r}-6/{truth[r, 6].side(3)}")): r
+        for r in range(10)
+    }
+    kept = [s for s in scores if coast.get(frozenset((s.tab, s.blank)), 1) % 2]
+    group = islands.Islands(kinds, kept, frame)
+
+    def gather(cells, by=(0, 0, 0)):
+        numbers = [index.number[truth[c].piece] for c in cells]
+        first = numbers[0]
+        group.pose[first] = islands.moved((*cells[0], truth[cells[0]].rotation), by)
+        group.cells[first] = {group.pose[first][:2]: first}
+        for n, c in zip(numbers[1:], cells[1:], strict=True):
+            group.pose[n] = (*c, truth[c].rotation)
+            group.join(first, n, by)
+        return first
+
+    left = gather([(r, c) for r in range(10) for c in range(6)])
+    right = gather([(r, c) for r in range(1, 9) for c in range(6, 11)], by=(3, 4, 1))
+    group.anchor = left
+    assert group.dock(8) == 1
+    assert group.anchor == left and right not in group.members
+    assert not [c for c, p in group.placements().items() if truth[c] != p]

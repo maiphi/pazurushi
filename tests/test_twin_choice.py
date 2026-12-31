@@ -89,3 +89,38 @@ def test_turned_twins_keep_their_outline() -> None:
         old = board.cells[cell]
         for d in range(4):
             assert kinds[old.piece][old.side(d)] == kinds[new.piece][new.side(d)]
+
+
+def test_a_whole_region_is_exchanged_with_an_unknown_twin_in_it() -> None:
+    rows, cols, offset = 8, 8, 8
+    frame = bd.Frame(rows, 2 * cols, frozenset())
+    kinds = {
+        f"{r}-{c}": ["tab", "blank"] * 2 if (r + c) % 2 else ["blank", "tab"] * 2
+        for r in range(rows)
+        for c in range(2 * cols)
+    }
+    twins = {f"{r}-{c}": {f"{r}-{(c + offset) % 16}": 0} for r in range(rows) for c in range(16)}
+    for unknown in ("3-3", "3-11"):
+        twins[unknown] = {}
+    wrong = {(r, c) for r in range(2, 6) for c in range(1, 6)}
+    board = bd.Board(frame, kinds, bd.PairTable([]))
+    for r in range(rows):
+        for c in range(16):
+            source = (c + offset) % 16 if (r, c % offset) in wrong else c
+            board.place((r, c), bd.Placement(f"{r}-{source}", 0))
+    exchanges = twin_choice.possible(board, Twins(twins))
+    more = twin_choice.alike(board, exchanges)
+    assert [(e.first, e.second) for e in more] == [((3, 3), (3, 11))]
+    new = twin_choice.choose(board, exchanges + more, cost)
+    assert len(new) == 2 * len(wrong) and solved(board, new)
+
+
+def test_run_along_the_border_is_exchanged_as_a_whole() -> None:
+    frame = bd.Frame(1, 12, frozenset({0}))
+    kinds = {f"0-{c}": ["flat", "tab", "tab", "blank"] for c in range(12)}
+    twins = {f"0-{c}": {f"0-{(c + 6) % 12}": 0} for c in range(12)}
+    board = bd.Board(frame, kinds, bd.PairTable([]))
+    for c in range(12):
+        board.place((0, c), bd.Placement(f"0-{(c + 6) % 12 if c % 6 in (2, 3, 4) else c}", 0))
+    new = twin_choice.choose(board, twin_choice.possible(board, Twins(twins)), cost)
+    assert len(new) == 6 and solved(board, new)
