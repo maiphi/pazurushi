@@ -63,7 +63,6 @@ class Box:
     stitched: mosaic.Mosaic
     angle_deg: float
     # Median colour (BGR) and mean width per side (px, order SIDES) of a plain margin, if any.
-    margin_color: np.ndarray | None = None
     margin_px: tuple[float, ...] | None = None
     # Share of the image without a scan.
     uncovered: float = 0.0
@@ -298,7 +297,6 @@ def compose(tiles: list[np.ndarray], params: mosaic.MosaicParams = STITCH_PARAMS
         image=np.dstack([level, alpha]),
         stitched=stitched,
         angle_deg=angle,
-        margin_color=None if color is None else np.asarray(fill),
         margin_px=margin_px,
         uncovered=uncovered,
         warnings=warnings,

@@ -112,7 +112,7 @@ def transform(points: np.ndarray, center: np.ndarray, angle_deg: float, position
     return (points - center) @ rotation(angle_deg).T + np.asarray(position)
 
 
-def _template(
+def rotated_template(
     crop_bgra: np.ndarray, center: np.ndarray, angle_deg: float, erode_px: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Rotated piece image and mask on a square canvas; returns (bgr, mask, canvas centre).
@@ -170,7 +170,7 @@ def locate_piece(
     best = None
     for k in range(4):
         angle = ps.angle_deg + 90.0 * k
-        templ, mask, _ = _template(crop_bgra, center, angle, params.mask_erode_px)
+        templ, mask, _ = rotated_template(crop_bgra, center, angle, params.mask_erode_px)
         small_t = cv2.resize(templ, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
         small_m = cv2.resize(mask, small_t.shape[1::-1], interpolation=cv2.INTER_AREA) > 0.99
         if (
@@ -206,7 +206,7 @@ def refine_pose(
     steps = int(round(params.angle_range_deg / params.angle_step_deg))
     for i in range(-steps, steps + 1):
         angle = coarse_angle + i * params.angle_step_deg
-        templ, mask, tcenter = _template(crop_bgra, center, angle, params.mask_erode_px)
+        templ, mask, tcenter = rotated_template(crop_bgra, center, angle, params.mask_erode_px)
         th, tw = mask.shape
         x0 = int(max(coarse_loc[0] - margin, 0))
         y0 = int(max(coarse_loc[1] - margin, 0))
@@ -489,7 +489,7 @@ def _poses_at_cells(locator: _Locator, job: tuple) -> dict[int, Pose]:
         # Turned by angle_deg, side 0 is on top; 90 degrees more move it to the left.
         angle = ps.angle_deg + 90.0 * k
         facing = {d: ps.sides[(d + k) % 4].kind for d in range(4)}
-        _, _, tcenter = _template(crop, ps.corners.mean(axis=0), angle, params.mask_erode_px)
+        _, _, tcenter = rotated_template(crop, ps.corners.mean(axis=0), angle, params.mask_erode_px)
         for m, (center, kinds) in enumerate(zip(expected, required, strict=True)):
             fits = all(
                 facing[d] == kind if kind else facing[d] != sides_mod.FLAT

@@ -62,6 +62,13 @@ def _bins(lab: np.ndarray) -> np.ndarray:
     return np.ravel_multi_index(np.moveaxis(at, -1, 0), BINS)
 
 
+def _inward_normals(outline: np.ndarray) -> np.ndarray:
+    """Unit normals of a closed outline, which runs clockwise on screen."""
+    tangent = np.roll(outline, -2, axis=0) - np.roll(outline, 2, axis=0)
+    normals = np.column_stack([-tangent[:, 1], tangent[:, 0]])
+    return normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
+
+
 class _Band:
     """Colours across an edge: one row per point of the edge, from outside to inside."""
 
@@ -72,10 +79,7 @@ class _Band:
         t = np.linspace(0.0, s[-1], n, endpoint=False)
         points = np.column_stack([np.interp(t, s, closed[:, k]) for k in (0, 1)])
         self.points = gaussian_filter1d(points, 1.5, axis=0, mode="wrap")
-        tangent = np.roll(self.points, -2, axis=0) - np.roll(self.points, 2, axis=0)
-        # The contours run clockwise on screen: this points into the piece.
-        normals = np.column_stack([-tangent[:, 1], tangent[:, 0]])
-        self.normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
+        self.normals = _inward_normals(self.points)
         reach = params.reach_mm * dpi / MM_PER_INCH
         k = int(np.ceil(reach / params.step_px))
         self.depth = np.arange(-k, k + 1) * params.step_px
@@ -171,9 +175,7 @@ def find(
 
 def inset(contour: np.ndarray, distance: float) -> np.ndarray:
     """The contour moved into the piece."""
-    tangent = np.roll(contour, -2, axis=0) - np.roll(contour, 2, axis=0)
-    normals = np.column_stack([-tangent[:, 1], tangent[:, 0]])
-    return contour + distance * normals / np.maximum(np.hypot(*normals.T)[:, None], 1e-9)
+    return contour + distance * _inward_normals(contour)
 
 
 def _smooth_path(cost: np.ndarray, params: PrintEdgeParams) -> np.ndarray:

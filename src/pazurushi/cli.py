@@ -86,11 +86,11 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 def cmd_segment(args: argparse.Namespace) -> int:
     # Imported here so that light commands do not pay for loading OpenCV.
-    from pazurushi import segment
+    from pazurushi import extraction, segment
 
     pz = puzzle.load(args.puzzle_dir)
     params = segment.SegmentParams(threshold=args.threshold)
-    done = segment.segment_scans(pz, params)
+    done = extraction.segment_scans(pz, params)
     results, rim = done.scans, done.rim
     images = {scan.tray: segment.read_scan(scan) for scan in pz.scans}
     segment.save(pz, results, images, rim, done.edge)
@@ -148,14 +148,14 @@ def print_rim(rim) -> None:
 
 
 def cmd_rim(args: argparse.Namespace) -> int:
-    from pazurushi import segment
+    from pazurushi import extraction, segment
 
     pz = puzzle.load(args.puzzle_dir)
-    results, rim = segment.measure_rim(pz, segment.SegmentParams())
+    results, rim = extraction.measure_rim(pz, segment.SegmentParams())
     print_rim(rim)
     if rim is None:
         return 0
-    path = segment.write_rim_preview(pz, results, rim)
+    path = extraction.write_rim_preview(pz, results, rim)
     print("values in use; to change one, copy it to puzzle.toml, then run 'segment':")
     print("[rim]")
     print(f"taper_mm = {pz.px_to_mm(rim.taper):.3f}")
@@ -373,7 +373,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     pz = puzzle.load(args.puzzle_dir)
     pieces = segment.load(pz)
     all_sides = sides.load(pz)
-    params = geometry.MatchParams(prefilter=args.prefilter)
+    params = geometry.MatchParams()
     found = twins.find(pieces, all_sides) if pz.matching.twins else twins.Twins()
     twins.save(pz, found)
     if found.of:
@@ -406,8 +406,6 @@ def cmd_match(args: argparse.Namespace) -> int:
     ev = geometry.evaluate(matches, truth)
     print(f"truth     {ev.pairs} pairs, {ev.sides} sides")
     print_evaluation(ev)
-    for k in (5, 10):
-        print(f"features  recall@{k} {geometry.feature_recall(curves, truth, k):.1%}")
     print_misranked(ev)
     return 0
 
@@ -827,9 +825,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("match", help="geometric side matching, evaluated if ground truth exists")
     p.add_argument("puzzle_dir", type=Path)
-    p.add_argument(
-        "--prefilter", type=int, default=0, help="only match the k nearest blanks in feature space"
-    )
     p.add_argument(
         "--show", action="append", metavar="SIDE", help="write candidates of a side, e.g. 1-04/0"
     )

@@ -56,7 +56,6 @@ FORMAT_VERSION = 3  # 3: one list per field
 BORDER_NONE, BORDER_PREV, BORDER_NEXT = 0, -1, 1
 # Below this number of pairs, starting worker processes does not pay off.
 PARALLEL_MIN_PAIRS = 5000
-FEATURE_LEVELS = (0.2, 0.4, 0.6, 0.8)
 # Coarse score of pairs that cannot be aligned: worse than any other, but finite.
 FAILED = 1e6
 
@@ -72,8 +71,6 @@ class MatchParams:
     # Candidates kept per side. Long, because ragged cuts hide the true neighbour among many similar
     # ones: of the seams of an 18000 piece puzzle, 20 list two thirds, 60 about 85 %.
     keep: int = 60
-    # Pre-selection by feature distance (0 = disabled; evaluate all compatible pairs).
-    prefilter: int = 0
     # Correspondences within this distance of the target curve's ends are ignored by ICP (px).
     end_trim_px: float = 3.0
     # Coarse pass: every compatible pair is aligned with ``coarse_points`` points of the blank;
@@ -106,8 +103,6 @@ class SideCurve:
     border: int
     # Curve in the side frame (centred chord, y outwards), uniformly resampled.
     points: np.ndarray
-    # Shape descriptor of the tab-like profile (blanks are mirrored), see features().
-    features: np.ndarray
 
     @property
     def key(self) -> str:
@@ -147,34 +142,6 @@ def border_position(ps: PieceSides, i: int) -> int:
     return BORDER_NONE
 
 
-def features(points: np.ndarray, length: float, kind: str) -> np.ndarray:
-    """Descriptor of the side shape as a tab seen from the tab's piece.
-
-    Blanks are mirrored into their partner's frame first, so that a tab and its true blank get
-    similar descriptors. Contains: chord length, depth, and the width and centre of the profile
-    at several fractions of the depth.
-    """
-    p = points if kind == sides_mod.TAB else -points[::-1]
-    y = p[:, 1]
-    depth = float(y.max())
-    out = [length, depth]
-    for level in FEATURE_LEVELS:
-        h = level * depth
-        xs = _crossings(p, h)
-        if len(xs) >= 2:
-            out += [xs.max() - xs.min(), (xs.max() + xs.min()) / 2]
-        else:
-            out += [0.0, 0.0]
-    return np.array(out)
-
-
-def _crossings(p: np.ndarray, h: float) -> np.ndarray:
-    y = p[:, 1] - h
-    idx = np.flatnonzero(np.sign(y[:-1]) != np.sign(y[1:]))
-    t = y[idx] / (y[idx] - y[idx + 1])
-    return p[idx, 0] + t * (p[idx + 1, 0] - p[idx, 0])
-
-
 def side_curves(
     pieces: list[Piece], all_sides: list[PieceSides], params: MatchParams
 ) -> list[SideCurve]:
@@ -199,7 +166,6 @@ def side_curves(
                     length=side.length,
                     border=border_position(ps, i),
                     points=pts,
-                    features=features(pts, side.length, side.kind),
                 )
             )
     return curves
@@ -217,7 +183,8 @@ def compatible(tab: SideCurve, blank: SideCurve) -> bool:
 # --- alignment -------------------------------------------------------------------------------
 
 
-def _normals(points: np.ndarray) -> np.ndarray:
+def normals_of(points: np.ndarray) -> np.ndarray:
+    """Unit normals of an open curve, (-t_y, t_x) for the direction of travel t."""
     tangent = np.gradient(points, axis=0)
     tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-12)
     return np.column_stack([-tangent[:, 1], tangent[:, 0]])
@@ -274,7 +241,7 @@ def match_pair(
     moved = -blank.points[::-1][::2]
     rot = np.eye(2)
     trans = np.zeros(2)
-    normals = _normals(target)
+    normals = normals_of(target)
     # Correspondences on the ends of the target are ignored: where one curve extends beyond the
     # other, they would pull the alignment back along the chord.
     end = max(1, int(round(params.end_trim_px / params.step_px)))
@@ -368,7 +335,7 @@ class CoarseTab:
         self.params = params
         self.half = tab.length / 2
         self.target = tab.points.astype(np.float32)
-        self.normals = _normals(tab.points).astype(np.float32)
+        self.normals = normals_of(tab.points).astype(np.float32)
         self.nearest = NearestPoints(tab.points)
 
     def scores(
@@ -519,11 +486,11 @@ def match_all(
     classes: dict[str, str] | None = None,
     for_tabs: bool = False,
 ) -> list[Match]:
-    """Compatible tab/blank pairs, best first: those preselected by the coarse passes, or by the
-    features (``params.prefilter``), or all of them (``params.refine`` = 0). ``classes``: a common
-    name for the corresponding sides of twins, by side key (Twins.classes). Their curves should be
-    averaged (twins.average); only one of them is matched, and all of them get the result.
-    ``for_tabs``: partners are wanted for the tabs only, which may be a few of many."""
+    """Compatible tab/blank pairs, best first: those preselected by the coarse passes, or all of
+    them (``params.refine`` = 0). ``classes``: a common name for the corresponding sides of twins,
+    by side key (Twins.classes). Their curves should be averaged (twins.average); only one of them
+    is matched, and all of them get the result. ``for_tabs``: partners are wanted for the tabs
+    only, which may be a few of many."""
     classes = classes or {}
     first = [c for c in curves if classes.get(c.key, c.key) == c.key]
     tabs = [c for c in first if c.kind == sides_mod.TAB]
@@ -537,13 +504,6 @@ def match_all(
             f"preselect ({params.preselect}) must not be less than refine ({params.refine})"
         )
     candidates = _compatible_blanks(tabs, blanks)
-    if params.prefilter > 0:
-        tree = cKDTree(np.array([b.features for b in blanks]))
-        k = min(params.prefilter, len(blanks))
-        candidates = [
-            np.intersect1d(c, tree.query(t.features, k=k)[1])
-            for t, c in zip(tabs, candidates, strict=True)
-        ]
 
     workers = max(1, (os.cpu_count() or 1) - 2)
     parallel = workers > 1 and sum(map(len, candidates)) >= PARALLEL_MIN_PAIRS
@@ -573,7 +533,7 @@ def match_all(
         gaps = run(_estimate_gap, [(int(t), candidates[int(t)]) for t in sample])
         gaps = [g for g in gaps if g is not None]
         gap = float(np.median(gaps)) if gaps else 0.0
-        if params.prefilter <= 0 and 0 < params.refine < size:
+        if 0 < params.refine < size:
             if params.preselect < size:
                 candidates = best(candidates, True, params.preselect)
             candidates = best(candidates, False, params.refine)
@@ -677,23 +637,6 @@ def evaluate(matches: list[Match], pairs: list[tuple[str, int, str, int]]) -> Ev
         true_scores=true_scores,
         best_false_scores=best_false,
     )
-
-
-def feature_recall(curves: list[SideCurve], pairs, k: int) -> float:
-    """Fraction of true pairs whose blank is among the k nearest blanks (feature space) of the
-    tab; measures whether the feature pre-selection is safe."""
-    blanks = [c for c in curves if c.kind == sides_mod.BLANK]
-    by_key = {c.key: c for c in curves}
-    tree = cKDTree(np.array([b.features for b in blanks]))
-    k = min(k, len(blanks))
-    hits = total = 0
-    for a, i, b, j in pairs:
-        ka, kb = f"{a}/{i}", f"{b}/{j}"
-        tab, blank = (ka, kb) if by_key[ka].kind == sides_mod.TAB else (kb, ka)
-        _, idx = tree.query(by_key[tab].features, k=k)
-        total += 1
-        hits += blank in {blanks[n].key for n in np.atleast_1d(idx)}
-    return hits / total if total else 0.0
 
 
 # --- persistence -----------------------------------------------------------------------------

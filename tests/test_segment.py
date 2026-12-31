@@ -7,7 +7,7 @@ import pytest
 import synth
 from PIL import Image
 
-from pazurushi import images, puzzle, segment
+from pazurushi import extraction, images, puzzle, segment
 
 PARAMS = segment.SegmentParams()
 
@@ -279,7 +279,7 @@ def rectangles(root: Path, places, name: str = "A") -> puzzle.Puzzle:
     return puzzle.load(root)
 
 
-def cut_out(pz: puzzle.Puzzle, drop: int | None = None) -> segment.Numbers | None:
+def cut_out(pz: puzzle.Puzzle, drop: int | None = None) -> extraction.Numbers | None:
     """Run ``segment``, as if the piece at index ``drop`` was not found."""
     images = {scan.tray: segment.read_scan(scan) for scan in pz.scans}
     results = [segment.segment_scan(images[s.tray], s.tray, PARAMS) for s in pz.scans]
@@ -289,7 +289,7 @@ def cut_out(pz: puzzle.Puzzle, drop: int | None = None) -> segment.Numbers | Non
         results[0].pieces = [
             replace(p, id=f"A-{i:02d}", index=i) for i, p in enumerate(kept, start=1)
         ]
-    results, numbers = segment.keep_numbers(pz, results)
+    results, numbers = extraction.keep_numbers(pz, results)
     segment.save(pz, results, images)
     return numbers
 
@@ -327,3 +327,12 @@ def test_a_replaced_scan_starts_again(tmp_path: Path) -> None:
     assert places_by_id(pz) == {"A-01": (230, 100), "A-02": (380, 100)}
     cut_out(pz)
     assert len(places_by_id(pz)) == 2
+
+
+def test_a_bright_background_is_reported_as_such(tmp_path: Path) -> None:
+    cv2.imwrite(str(tmp_path / "A.png"), np.full((400, 500, 3), 240, np.uint8))
+    (tmp_path / puzzle.PUZZLE_FILE).write_text(
+        'name = "t"\npiece_count = 3\ndpi = 100\nscans = ["A.png"]\n'
+    )
+    with pytest.raises(puzzle.PuzzleError, match="background has to be darker"):
+        extraction.segment_scans(puzzle.load(tmp_path), segment.SegmentParams())

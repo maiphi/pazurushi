@@ -145,7 +145,7 @@ def test_shape_costs_tell_a_slightly_smaller_tab_from_the_right_one(monkeypatch)
         points = np.column_stack([x, height * np.exp(-((x / 12) ** 2))])
         if kind == "blank":
             points = -points[::-1]
-        return geometry.SideCurve(piece, 0, kind, 100.0, 0, points, np.zeros(1))
+        return geometry.SideCurve(piece, 0, kind, 100.0, 0, points)
 
     curves = [curve("hole", "blank", 30.0), curve("right", "tab", 30.0), curve("small", "tab", 24)]
     # Cuts are never perfect.

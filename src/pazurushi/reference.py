@@ -586,7 +586,8 @@ def _piece_patches(
         # A counter-clockwise quarter turn makes side 0 face left.
         rot = -k % 4
         angle = ps.angle_deg + 90.0 * k
-        templ, mask, center = groundtruth._template(crop, ps.corners.mean(axis=0), angle, erode)
+        middle = ps.corners.mean(axis=0)
+        templ, mask, center = groundtruth.rotated_template(crop, middle, angle, erode)
         if contrast == 0.0:
             smooth = cv2.GaussianBlur(templ, (0, 0), CONTRAST_BLUR_PX)[mask > 0]
             contrast = float(np.sqrt(smooth.var(axis=0).mean()))

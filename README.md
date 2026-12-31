@@ -14,8 +14,8 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   edge of the print is also found by its colour (colour histograms, dynamic programming). Whether it or
   the cut gives the better outlines is tried out on a sample of the seams: frayed cuts need the print.
 - **Recognizing the sides:** corners, tabs, blanks and straight edges.
-- **Matching the shapes:** every tab is compared with every blank (shape descriptors for a
-  pre-selection, then ICP).
+- **Matching the shapes:** every tab is compared with every blank (coarse
+  alignment for a pre-selection, then exact ICP).
 - **Matching the colours:** the picture has to continue across the seam (colour difference, Mahalanobis
   gradient compatibility).
 - **Probabilities instead of scores:** shape and colour are combined into likelihood ratios (logistic
@@ -105,7 +105,7 @@ too.
 
 ## Scanning
 
-- Lay the pieces with the picture towards on the glass and make the background dark, for example with
+- Lay the pieces with the picture side down on the glass and make the background dark, for example with
   something black on top.
 - Leave a gap of at least 1–2 mm between them, and keep them off the edge of the scan. Pieces that touch in
   one spot are separated, pieces cut off by the edge are reported and left out.

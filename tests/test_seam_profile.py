@@ -9,9 +9,8 @@ def test_profile_shows_where_the_outlines_differ() -> None:
     line = np.column_stack([x, np.zeros_like(x)])
     # The blank is traversed the other way round and seen from the other side.
     bump = np.column_stack([x, np.where(np.abs(x - 20.0) < 5.0, 0.8, 0.0)])
-    zero = np.zeros(4)
-    tab = geometry.SideCurve("a", 0, "tab", 100.0, 0, line, zero)
-    blank = geometry.SideCurve("b", 0, "blank", 100.0, 0, bump, zero)
+    tab = geometry.SideCurve("a", 0, "tab", 100.0, 0, line)
+    blank = geometry.SideCurve("b", 0, "blank", 100.0, 0, bump)
     m = geometry.Match("a/0", "b/0", 0, 0, 0, 0, 0, 0.0, (0.0, 0.0))
     profile = seam_profile.measure([tab, blank], [m])[0]
     sections = np.abs(profile[: seam_profile.SECTIONS])

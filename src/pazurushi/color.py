@@ -33,7 +33,7 @@ from scipy.spatial import cKDTree
 
 from pazurushi import images, workers
 from pazurushi import sides as sides_mod
-from pazurushi.geometry import Match, resample_open
+from pazurushi.geometry import Match, normals_of, resample_open
 from pazurushi.puzzle import Puzzle
 from pazurushi.segment import Piece
 from pazurushi.sides import PieceSides
@@ -95,14 +95,6 @@ def read_lab(puzzle: Puzzle, piece_id: str) -> np.ndarray:
     return cv2.cvtColor(bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2Lab)
 
 
-def _inward_normals(points: np.ndarray) -> np.ndarray:
-    tangent = np.gradient(points, axis=0)
-    tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-12)
-    # Contours run clockwise on screen: the interior is to the right of the direction of
-    # travel, i.e. (-t_y, t_x) in image coordinates (opposite of sides.to_side_frame's normal).
-    return np.column_stack([-tangent[:, 1], tangent[:, 0]])
-
-
 def sample_side(
     lab: np.ndarray,
     contour: np.ndarray,
@@ -115,7 +107,9 @@ def sample_side(
     side = ps.sides[index]
     a, b = ps.corners[index], ps.corners[(index + 1) % 4]
     pts = resample_open(sides_mod.side_points(contour, side.start, side.end), params.step_px)
-    inward = _inward_normals(pts)
+    # Contours run clockwise on screen: the interior is to the right of the direction of travel
+    # (opposite of sides.to_side_frame's normal).
+    inward = normals_of(pts)
     frame = sides_mod.to_side_frame(pts, a, b)
     # Trim by arc length from both ends.
     arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])

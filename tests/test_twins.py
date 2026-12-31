@@ -21,7 +21,7 @@ def cut_pieces(sections: int, seed: int = 5, noise: float = 0.15):
             contour = sides.resample(contour, 1.0)
             contour = contour + rng.normal(0, noise, contour.shape)
             pid = f"{section}-{cell[0]}{cell[1]}"
-            pieces.append(segment.Piece(pid, "T", 1, (0, 0, 200, 200), (100, 100), 1, 1, contour))
+            pieces.append(segment.Piece(pid, "T", 1, (0, 0, 200, 200), (100, 100), 1, contour))
             place[pid] = cell
     return pieces, [sides.analyze_piece(p, sides.SidesParams()) for p in pieces], place
 

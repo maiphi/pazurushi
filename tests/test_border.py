@@ -29,7 +29,7 @@ def test_true_neighbours_continue_the_border_and_others_do_not() -> None:
             # Trimmed differently: this piece is higher than its neighbours.
             points[points[:, 1] < 1.0, 1] -= 4.0
         contour = sides.resample(points, 1.0)
-        pieces.append(Piece(f"{r}-{c}", "t", 0, (0, 0, 0, 0), (0, 0), 0.0, 0.0, contour))
+        pieces.append(Piece(f"{r}-{c}", "t", 0, (0, 0, 0, 0), (0, 0), 0.0, contour))
     found, _ = sides.analyze_pieces(pieces, sides.SidesParams())
     kinds = {f"{ps.id}/{i}": s.kind for ps in found for i, s in enumerate(ps.sides)}
 

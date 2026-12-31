@@ -60,7 +60,7 @@ from pazurushi.board import (
     neighbour,
     piece_class,
 )
-from pazurushi.puzzle import Puzzle
+from pazurushi.puzzle import Puzzle, PuzzleError
 
 SOLUTION_FILE = "solution.json"
 FORMAT_VERSION = 1
@@ -1221,7 +1221,7 @@ def solve(board: Board, params: SolverParams | None = None) -> Result:
         return improve(greedy_from(board, None, params), params)
     starts = corner_starts(board)
     if not starts:
-        raise ValueError("no corner piece to start from (without a corner a reference is needed)")
+        raise PuzzleError("no corner piece to start from (without a corner a reference is needed)")
     workers = min(len(starts), max(1, (os.cpu_count() or 1) - 2))
     parallel = workers > 1 and len(board.kinds) >= PARALLEL_MIN_PIECES
     with _process_pool(workers) if parallel else nullcontext() as pool:
@@ -1359,7 +1359,7 @@ def solve_in_stages(
     """
     core = solve_core(board, margin, params)
     if not core.steps:
-        raise ValueError("no piece of the motif could be placed with the reference")
+        raise PuzzleError("no piece of the motif could be placed with the reference")
     if refit is not None:
         llr = refit(sure_seams(core.board, _moved(core.steps, MAX_SHIFT, MAX_SHIFT)))
         if llr is not None:
@@ -1440,7 +1440,7 @@ def assist(
         turns.append(turns[-1].rotated())
     truth = next((t for t in turns if t.frame == board.frame and start in t.cells), None)
     if truth is None:
-        raise ValueError("no corner piece to start from")
+        raise PuzzleError("no corner piece to start from")
     work = board.empty_copy()
     work.table = board.table.copy()
     search = Search(work, params)

@@ -23,7 +23,6 @@ def curve(kind: str, shape: synth.TabShape, length=150.0, border=0, piece="A", i
         length=length,
         border=border,
         points=pts,
-        features=geometry.features(pts, length, kind),
     )
 
 
@@ -35,7 +34,6 @@ def test_exact_counterpart_matches_perfectly() -> None:
     assert m.rms < 0.05
     assert m.corner_rms < 0.05
     assert abs(m.angle_deg) < 0.05
-    np.testing.assert_allclose(tab.features, blank.features, atol=0.5)
 
 
 def test_mirrored_offset_does_not_match() -> None:
@@ -50,7 +48,7 @@ def test_mirrored_offset_does_not_match() -> None:
 
 def grown(c: geometry.SideCurve, by: float) -> geometry.SideCurve:
     """The curve of a piece whose outline is too large by ``by`` px all around."""
-    return replace(c, points=c.points + by * geometry._normals(c.points))
+    return replace(c, points=c.points + by * geometry.normals_of(c.points))
 
 
 def test_constant_gap_is_told_from_a_wrong_shape() -> None:
@@ -71,7 +69,7 @@ def test_fibre_does_not_spoil_a_seam() -> None:
     blank = curve("blank", shape, piece="B")
     points = blank.points.copy()
     start = len(points) // 3
-    points[start : start + 15] += 5.0 * geometry._normals(points)[start : start + 15]
+    points[start : start + 15] += 5.0 * geometry.normals_of(points)[start : start + 15]
     m = geometry.match_pair(tab, replace(blank, points=points), cKDTree(tab.points), PARAMS)
     assert m.rms < 0.1
     assert abs(m.angle_deg) < 0.1
