@@ -9,8 +9,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Local Claude settings
-.claude/settings.local.json
+# Local Claude Code files
+.claude/
 
 # Private notes (a symlink to a place outside the repository)
 /scratch
