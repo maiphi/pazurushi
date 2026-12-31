@@ -32,10 +32,16 @@ def _read_reduced(path: Path, scale: float) -> QImage:
     return QImage(image.data, w, h, image.strides[0], fmt).copy()
 
 
+# By how much the drawn outline may be off, px of the scan. A tenth of the points is enough for it.
+OUTLINE_ERROR = 0.5
+
+
 def outline(piece: Piece) -> QPainterPath:
     """Closed contour in crop coordinates."""
+    contour = np.asarray(piece.contour, np.float32)
+    points = cv2.approxPolyDP(contour[:, None], OUTLINE_ERROR, True)[:, 0].tolist()
     path = QPainterPath()
-    path.addPolygon(QPolygonF([QPointF(x, y) for x, y in piece.contour]))
+    path.addPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
     path.closeSubpath()
     return path
 

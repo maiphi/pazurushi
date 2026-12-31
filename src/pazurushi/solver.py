@@ -151,23 +151,26 @@ PARTNER_KIND = {sides_mod.TAB: sides_mod.BLANK, sides_mod.BLANK: sides_mod.TAB}
 
 class Candidates:
     """Partner sides per side key from the board's pair table, best first, and which pieces fit
-    the side kinds of a cell in which rotations."""
+    the side kinds of a cell in which rotations. Looked up when needed: a session gets new LLR
+    after every few decisions, but only looks at some cells."""
 
     def __init__(self, board: Board):
-        by_side: dict[str, list[tuple[float, str]]] = defaultdict(list)
-        for (tab, blank), llr in board.table.llr.items():
-            by_side[tab].append((llr, blank))
-            by_side[blank].append((llr, tab))
-        self.partners = {k: [key for _, key in sorted(v, reverse=True)] for k, v in by_side.items()}
-        # LLR per side key and partner.
-        self.llr = {k: {key: llr for llr, key in v} for k, v in by_side.items()}
-        # Pieces of the partners, without repetition.
-        self.pieces = {
-            k: dict.fromkeys(key.split("/")[0] for key in v) for k, v in self.partners.items()
-        }
+        self._table = board.table
+        self._partners: dict[str, tuple[dict[str, float], dict[str, None]]] = {}
         self.keys = {pid: [f"{pid}/{i}" for i in range(4)] for pid in board.kinds}
         self._kinds = board.kinds
         self._turns: dict[tuple[str | None, ...], dict[str, list[int]]] = {}
+
+    def partners(self, side: str) -> tuple[dict[str, float], dict[str, None]]:
+        """LLR per partner of a side, and the pieces of the partners without repetition."""
+        found = self._partners.get(side)
+        if found is None:
+            stored = self._table.partners(side)
+            found = self._partners[side] = (
+                {key: llr for llr, key in stored},
+                dict.fromkeys(key.split("/")[0] for _, key in stored),
+            )
+        return found
 
     @staticmethod
     def of(board: Board) -> "Candidates":
@@ -181,8 +184,9 @@ class Candidates:
         """Rotations of every piece whose sides have the needed kinds (per direction; None: any
         kind but flat)."""
         if need not in self._turns:
-            self._turns[need] = {
-                pid: [
+            # Thousands of pieces share a few dozen combinations of kinds.
+            fits = {
+                kinds: [
                     r
                     for r in range(4)
                     if all(
@@ -192,8 +196,9 @@ class Candidates:
                         for d, kind in enumerate(need)
                     )
                 ]
-                for pid, kinds in self._kinds.items()
+                for kinds in set(map(tuple, self._kinds.values()))
             }
+            self._turns[need] = {pid: fits[tuple(kinds)] for pid, kinds in self._kinds.items()}
         return self._turns[need]
 
 
@@ -284,9 +289,9 @@ def placement_scores(
         i = other.side((d + 2) % 4)
         key = candidates.keys[other.piece][i]
         need[d] = PARTNER_KIND.get(board.kinds[other.piece][i], "none")
-        partners = candidates.llr.get(key, {})
+        partners, pieces = candidates.partners(key)
         seams.append((d, partners, table.lowest.get(key, math.inf)))
-        explicit.update(candidates.pieces.get(key, {}))
+        explicit.update(pieces)
         floor += table.lowest.get(key, table.global_lowest) - table.floor_margin
     where = board.where
     explicit = {pid: None for pid in explicit if pid not in where}
@@ -947,8 +952,10 @@ def improve(
     If neither helps, pieces are exchanged directly (``best_exchanges``), and finally larger and
     larger surroundings are taken out as well. Pieces on locked cells stay.
 
-    ``previous``: an already improved solution that ``result`` was derived from. The larger
-    surroundings, by far the slowest step, are then only taken out near cells that differ from it.
+    ``previous``: an already improved solution that ``result`` was derived from. Then only the
+    pieces near empty cells and near cells that differ from it are touched. Elsewhere there is
+    nothing to gain, and what was settled by evidence that is not part of the LLR
+    (``twin_choice``) would be undone.
     """
     fillers = [params]
     if params.lookahead:
@@ -957,14 +964,17 @@ def improve(
     # Cells left empty on purpose say nothing about the pieces around them.
     gaps = params.min_confidence == 0
 
+    def near_changes(cells: set[Cell]) -> set[Cell]:
+        if previous is None:
+            return cells
+        now, every = result.board.cells, result.board.frame.cells()
+        changed = {c for c in every if c not in now or now[c] != previous.get(c)}
+        return cells & grown(result.board, changed, CHANGE_REACH)
+
     def refill(reach: int) -> Result | None:
         # Around every slightly bad seam it would be half the puzzle: only around the worst.
         for below in params.improve_below[: 1 if reach else None]:
-            doubtful = doubtful_cells(result.board, below, gaps)
-            if reach and previous is not None:
-                now = result.board.cells
-                changed = {c for c in now.keys() | previous if now.get(c) != previous.get(c)}
-                doubtful &= grown(result.board, changed, CHANGE_REACH)
+            doubtful = near_changes(doubtful_cells(result.board, below, gaps))
             cells = grown(result.board, doubtful, reach)
             cells -= constraints.locked
             for filler in fillers:
@@ -979,7 +989,7 @@ def improve(
 
     def exchange() -> Result | None:
         doubtful = doubtful_cells(result.board, params.improve_below[0], gaps)
-        doubtful |= disputed_cells(result.board)
+        doubtful = near_changes(doubtful | disputed_cells(result.board))
         new = best_exchanges(result.board, doubtful, constraints)
         return _apply_exchange(result, new, params, constraints) if new else None
 

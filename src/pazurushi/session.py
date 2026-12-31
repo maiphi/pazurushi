@@ -33,6 +33,8 @@ from datetime import datetime
 from multiprocessing.connection import Connection
 from pathlib import Path
 
+import numpy as np
+
 from pazurushi import assemble, calibrate, reference, segment, sides, solver
 from pazurushi.board import STEP, Board, Cell, Frame, Placement, Prior, neighbour
 from pazurushi.puzzle import Puzzle, PuzzleError
@@ -220,26 +222,33 @@ class Request:
 class Update:
     steps: list[Step]
     layout: assemble.Layout
-    llr: dict[tuple[str, str], float] | None  # refitted pair LLR, None: as loaded
+    # Refitted pair LLR in the order of the pair table, None: as loaded. Only the numbers: millions
+    # of side keys would block the interface while they are received.
+    llr: np.ndarray | None
 
 
 class Resolver:
     """Adapts the solution to the decisions and fits the poses of the pieces."""
 
-    def __init__(self, board: Board, pieces, all_sides, recalibrate):
-        """``recalibrate``: from confirmed seams to new pair LLR (``calibrate.Recalibrator``)."""
+    def __init__(
+        self,
+        board: Board,
+        fitter: assemble.SeamFitter,
+        all_sides,
+        recalibrate: calibrate.Recalibrator,
+    ):
         self._board = board
         self._sides = all_sides
-        self._llr = dict(board.table.llr)
-        self._fitter = assemble.SeamFitter(pieces, all_sides)
+        self._llr = board.table.values
+        self._fitter = fitter
         self._recalibrate = recalibrate
 
     def resolve(self, request: Request) -> Update:
         confirmed = self._board.empty_copy()
         for cell, placement in request.confirmed.items():
             confirmed.place(cell, placement)
-        llr = self._recalibrate(confirmed.pairs())
-        self._board.table.set_llr(self._llr if llr is None else llr)
+        llr = self._recalibrate.values(confirmed.pairs())
+        self._board.table.set_values(self._llr if llr is None else llr)
         result = solver.resolve(
             self._board, request.steps, request.confirmed, request.rejected, PARAMS
         )
@@ -387,7 +396,7 @@ class Session:
             raise SessionError(f"{log.path}: unknown pieces: {', '.join(sorted(unknown)[:5])}")
         self.steps: dict[Cell, Step] = {s.cell: s for s in steps}
         self.layout = assemble.layout(self.base, [], all_sides)
-        self._llr = dict(board.table.llr)
+        self._llr = board.table.values
         self._refitted = False
         # Alternatives are judged by the confirmed pieces only.
         live = self.base.empty_copy()
@@ -608,10 +617,20 @@ class Session:
         self.layout = update.layout
         return True
 
-    def _use_llr(self, llr: dict[tuple[str, str], float] | None) -> None:
+    def fit(self, fitter: assemble.SeamFitter) -> None:
+        """Fit the poses at the start. Without any decision nothing is left for the resolver."""
+        board = self.base.empty_copy()
+        for cell, placement in self.placements().items():
+            board.place(cell, placement)
+        fitter.fit_ahead(board)
+        self.layout = assemble.layout(board, fitter.seams(board), list(self.sides.values()))
+        if not self.confirmed and not self.decisions.rejected:
+            self._outdated = False
+
+    def _use_llr(self, llr: np.ndarray | None) -> None:
         if llr is None and not self._refitted:
             return
-        self._search.board.table.set_llr(self._llr if llr is None else llr)
+        self._search.board.table.set_values(self._llr if llr is None else llr)
         self._search.reset()
         self._refitted = llr is not None
 
@@ -660,9 +679,11 @@ def open_workspace(puzzle: Puzzle, use_reference: bool = True) -> Workspace:
             board.table.set_llr(llr)
     log = EventLog(puzzle.root / SESSION_FILE, frame)
     session = Session(board, steps, log, all_sides, stored.margin)
+    fitter = assemble.SeamFitter(pieces, all_sides)
+    session.fit(fitter)
     return Workspace(
         puzzle,
         session,
         {p.id: p for p in pieces},
-        (session.base, pieces, all_sides, recalibrate),
+        (session.base, fitter, all_sides, recalibrate),
     )

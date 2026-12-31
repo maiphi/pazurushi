@@ -205,7 +205,7 @@ def test_refitted_llr_are_used_for_alternatives(tmp_path) -> None:
     s.confirm([(2, 1)])
     old = s.alternatives((2, 2))[0].llr
     update = resolve(s, setup)
-    llr = {k: 2 * v for k, v in s.base.table.llr.items()}
+    llr = 2 * s.base.table.values
     s.accept(session.Update(update.steps, update.layout, llr))
     assert s.alternatives((2, 2))[0].llr == pytest.approx(2 * old)
     s.accept(update)

@@ -272,11 +272,16 @@ def pseudo_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: f
 
 
 def confirmed_labels(
-    tabs: list[str], blanks: list[str], confirmed: list[tuple[str, str]]
+    tabs: list[str],
+    blanks: list[str],
+    confirmed: list[tuple[str, str]],
+    index: dict[tuple[str, str], int] | None = None,
 ) -> np.ndarray:
     """Labels from seams confirmed by the user (true pairs): the confirmed pairs that are
-    stored candidates are positives, all other candidates of their sides negatives."""
-    index = {(t, b): k for k, (t, b) in enumerate(zip(tabs, blanks, strict=True))}
+    stored candidates are positives, all other candidates of their sides negatives. ``index``:
+    the number of every pair, if known already."""
+    if index is None:
+        index = {(t, b): k for k, (t, b) in enumerate(zip(tabs, blanks, strict=True))}
     return labels_from_positives(sorted(index[p] for p in confirmed if p in index), tabs, blanks)
 
 
@@ -304,15 +309,30 @@ class Recalibrator:
         self.blanks = [s.blank for s in scores]
         self.x = np.array([s.values(features) for s in scores])
         self.border = np.array([s.border for s in scores])
+        self._number_pairs()
+
+    def _number_pairs(self) -> None:
+        self._index = {pair: k for k, pair in enumerate(zip(self.tabs, self.blanks, strict=True))}
+
+    def __getstate__(self) -> dict:
+        return {k: v for k, v in self.__dict__.items() if k != "_index"}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._number_pairs()
 
     def __call__(self, confirmed: list[tuple[str, str]]) -> dict[tuple[str, str], float] | None:
-        labels = confirmed_labels(self.tabs, self.blanks, confirmed)
+        llr = self.values(confirmed)
+        return None if llr is None else dict(zip(self._index, llr.tolist(), strict=True))
+
+    def values(self, confirmed: list[tuple[str, str]]) -> np.ndarray | None:
+        """The new LLR only, in the order of the scores."""
+        labels = confirmed_labels(self.tabs, self.blanks, confirmed, self._index)
         if (labels == 1).sum() < self.min_positives or not (labels == 0).any():
             return None
         used = labels >= 0
         y = labels[used].astype(float)
-        llr = fit(self.x[used], y, self.features, self.reg).llr(self.x) + self.border
-        return dict(zip(zip(self.tabs, self.blanks, strict=True), llr.tolist(), strict=True))
+        return fit(self.x[used], y, self.features, self.reg).llr(self.x) + self.border
 
 
 def loop_labels(llr: np.ndarray, tabs: list[str], blanks: list[str], margin: float) -> np.ndarray:

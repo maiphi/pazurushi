@@ -31,7 +31,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import lsqr
 from scipy.spatial import cKDTree
 
-from pazurushi import geometry
+from pazurushi import geometry, workers
 from pazurushi import sides as sides_mod
 from pazurushi.board import STEP, Board, Cell, Placement, neighbour
 from pazurushi.segment import Piece
@@ -88,6 +88,14 @@ def seam_transform(tab: PieceSides, i: int, blank: PieceSides, j: int, m: geomet
     return np.linalg.inv(side_frame(tab, i)) @ icp @ flip @ side_frame(blank, j)
 
 
+def _match_params(params: geometry.MatchParams) -> geometry.MatchParams:
+    return params
+
+
+def _match_seams(params: geometry.MatchParams, pairs: list) -> list[geometry.Match]:
+    return [geometry.match_pair(a, b, cKDTree(a.points), params) for a, b in pairs]
+
+
 class SeamFitter:
     """ICP alignment of tab/blank seams (recomputed, so that seams outside the stored candidates
     work as well), kept per pair of sides: an interactive session asks again after every change."""
@@ -100,6 +108,13 @@ class SeamFitter:
 
     def seams(self, board: Board) -> list[Seam]:
         """All tab/blank seams of the board."""
+        for ka, kb in (pairs := self._pairs(board)):
+            if (ka, kb) not in self._fitted:
+                self._fitted[ka, kb] = self._fit(self._curves[ka], self._curves[kb])
+        return [self._fitted[pair] for pair in pairs]
+
+    def _pairs(self, board: Board) -> list[tuple[str, str]]:
+        """Side keys of tab and blank of the seams."""
         out = []
         for cell, p in board.cells.items():
             for d in STEP:
@@ -113,13 +128,23 @@ class SeamFitter:
                     continue
                 if blank is None or blank.kind != sides_mod.BLANK:
                     continue
-                if (ka, kb) not in self._fitted:
-                    self._fitted[ka, kb] = self._fit(tab, blank)
-                out.append(self._fitted[ka, kb])
+                out.append((ka, kb))
         return out
+
+    def fit_ahead(self, board: Board) -> None:
+        """Fit all seams of the board that are not known yet, on all cores."""
+        keys = [pair for pair in self._pairs(board) if pair not in self._fitted]
+        chunks = [keys[i : i + 100] for i in range(0, len(keys), 100)]
+        jobs = [[(self._curves[a], self._curves[b]) for a, b in chunk] for chunk in chunks]
+        found = workers.in_workers(_match_seams, jobs, _match_params, (self._params,), 10)
+        for (a, b), m in zip(keys, (m for part in found for m in part), strict=True):
+            self._fitted[a, b] = self._seam(self._curves[a], self._curves[b], m)
 
     def _fit(self, tab: geometry.SideCurve, blank: geometry.SideCurve) -> Seam:
         m = geometry.match_pair(tab, blank, cKDTree(tab.points), self._params)
+        return self._seam(tab, blank, m)
+
+    def _seam(self, tab: geometry.SideCurve, blank: geometry.SideCurve, m) -> Seam:
         ps_t, ps_b = self._sides[tab.piece], self._sides[blank.piece]
         j = blank.index
         ends = np.array([ps_b.corners[j], ps_b.corners[(j + 1) % 4]])

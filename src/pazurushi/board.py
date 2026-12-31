@@ -255,30 +255,78 @@ class BoardParams:
     floor_margin: float = 1.0
 
 
+class _PairIndex:
+    """Which pairs a side is part of. Stays the same when only the LLR change, and with millions
+    of pairs it takes much longer to build than new LLR take to fill in."""
+
+    def __init__(self, pairs: list[tuple[str, str]]):
+        self.pairs = pairs
+        # Per side the partners, and where the LLR of the pairs are.
+        self.of_side: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        for n, (tab, blank) in enumerate(pairs):
+            self.of_side[tab].append((n, blank))
+            self.of_side[blank].append((n, tab))
+        self._members = np.array([n for v in self.of_side.values() for n, _ in v], int)
+        sizes = [len(v) for v in self.of_side.values()]
+        self._starts = np.cumsum([0, *sizes[:-1]]) if sizes else np.zeros(0, int)
+
+    def lowest(self, values: np.ndarray) -> dict[str, float]:
+        """The lowest LLR per side."""
+        if not self.pairs:
+            return {}
+        low = np.minimum.reduceat(values[self._members], self._starts)
+        return dict(zip(self.of_side, low.tolist(), strict=True))
+
+
 class PairTable:
     """Calibrated LLR of every pair of sides (tab key, blank key)."""
 
     def __init__(self, scores: list[PairScore], floor_margin: float = 1.0):
         self.floor_margin = floor_margin
+        self._index = _PairIndex([])
         self.set_llr({(s.tab, s.blank): s.llr for s in scores})
 
-    def __getstate__(self) -> dict:
-        return {**self.__dict__, "cached": None}
+    def __getstate__(self) -> tuple:
+        # The rest is faster to build again than to send to another process.
+        return self.floor_margin, self.llr
+
+    def __setstate__(self, state: tuple) -> None:
+        self.floor_margin, llr = state
+        self._index = _PairIndex([])
+        self.set_llr(llr)
 
     def set_llr(self, llr: dict[tuple[str, str], float]) -> None:
-        """Replace all LLR (e.g. after recalibration); the floor follows."""
+        """Replace all pairs and their LLR; the floor follows."""
+        pairs = list(llr)
+        if pairs != self._index.pairs:
+            self._index = _PairIndex(pairs)
+        self._use(dict(llr), np.array(list(llr.values()), float))
+
+    @property
+    def values(self) -> np.ndarray:
+        """The LLR of all pairs, in the order of ``llr``."""
+        return np.array(list(self.llr.values()), float)
+
+    def set_values(self, values: np.ndarray) -> None:
+        """New LLR for the same pairs (e.g. after recalibration), in the order of ``values``."""
+        self._use(dict(zip(self._index.pairs, values.tolist(), strict=True)), values)
+
+    def _use(self, llr: dict[tuple[str, str], float], values: np.ndarray) -> None:
         # Place for data derived from the LLR (solver.Candidates).
         self.cached = None
-        self.llr = dict(llr)
-        lowest: dict[str, float] = defaultdict(lambda: math.inf)
-        for (tab, blank), v in self.llr.items():
-            lowest[tab] = min(lowest[tab], v)
-            lowest[blank] = min(lowest[blank], v)
-        self.lowest = dict(lowest)
-        self.global_lowest = min(self.lowest.values(), default=0.0)
+        self.llr = llr
+        self.lowest = self._index.lowest(values)
+        self.global_lowest = float(values.min()) if len(values) else 0.0
+
+    def partners(self, side: str) -> list[tuple[float, str]]:
+        """The stored partners of a side with their LLR, best first."""
+        found = self._index.of_side.get(side, [])
+        pairs = self._index.pairs
+        return sorted(((self.llr[pairs[n]], key) for n, key in found), reverse=True)
 
     def copy(self) -> "PairTable":
         out = PairTable([], self.floor_margin)
+        out._index = self._index
         out.set_llr(self.llr)
         return out
 

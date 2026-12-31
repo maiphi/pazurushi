@@ -3,6 +3,7 @@
 Only presentation and input; everything that decides something is in ``pazurushi.session``.
 """
 
+import gc
 import sys
 
 from pazurushi.puzzle import Puzzle
@@ -16,6 +17,9 @@ def run(puzzle: Puzzle, use_reference: bool = True) -> int:
     from pazurushi.gui.main_window import MainWindow
 
     workspace = session.open_workspace(puzzle, use_reference)
+    # Millions of objects stay until the end; searching them for garbage makes the window jerky.
+    gc.collect()
+    gc.freeze()
     app = QApplication.instance() or QApplication(sys.argv[:1])
     window = MainWindow(workspace)
     window.showMaximized()
