@@ -52,6 +52,10 @@ CELLS_FILE = "reference_cells.npz"
 FORMAT_VERSION = 1
 
 
+class LocateError(PuzzleError):
+    """The pieces cannot be found in the reference image."""
+
+
 @dataclass(frozen=True)
 class ReferenceParams:
     # Lowe's ratio test for feature matches.
@@ -196,7 +200,7 @@ def image_features(
             window = np.s_[y0 : y + TILE + TILE_OVERLAP, x0 : x + TILE + TILE_OVERLAP]
             mask = None if visible is None else visible[window]
             keypoints, found = _sift().detectAndCompute(gray[window], mask)
-            if found is None:
+            if not keypoints:  # plain or masked
                 continue
             at = np.array([k.pt for k in keypoints], np.float64) + (x0, y0)
             # Each feature belongs to one tile. At the edges of the image nothing is left out.
@@ -738,7 +742,7 @@ def locate(
     gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
     ref_points, descriptors = image_features(gray, visible)
     if descriptors is None or len(ref_points) < 2:  # the two nearest ones are compared
-        raise ValueError("no features in the reference image")
+        raise LocateError("no features in the reference image")
     ids = [ps.id for ps in all_sides if ps.id not in plain]
     args = (puzzle.pieces_dir, ref_points, descriptors, params)
     found = workers.in_workers(
@@ -748,7 +752,7 @@ def locate(
 
     scales = [_similarity_parts(m)[0] for m, n in fits.values() if n >= params.scale_inliers]
     if not scales:
-        raise ValueError("no piece located reliably in the reference image")
+        raise LocateError("no piece located reliably in the reference image")
     scale = float(np.median(scales))
 
     placements: dict[str, Placement] = {}

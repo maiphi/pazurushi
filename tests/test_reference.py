@@ -242,3 +242,25 @@ def test_grid_does_not_drift_over_many_columns() -> None:
     reference.assign_cells(by_id, fitted)
     assert {pid: p.cell for pid, p in by_id.items()} == truth
     assert abs(fitted.width - 100.0) < 0.05 and abs(fitted.height - 90.0) < 0.05
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_parts_of_the_reference_may_be_empty(masked: bool) -> None:
+    rng = np.random.default_rng(0)
+    gray = np.full((400, 4 * reference.TILE), 255, np.uint8)
+    picture = cv2.GaussianBlur(rng.integers(0, 255, (400, 1000), np.uint8), (0, 0), 1.5)
+    gray[:, :1000] = picture
+    visible = None
+    if masked:
+        # Hidden, not plain.
+        gray[:, -1000:] = picture
+        visible = np.zeros_like(gray)
+        visible[:, :1000] = 255
+    points, descriptors = reference.image_features(gray, visible)
+    assert len(points) == len(descriptors) > 100
+    assert points[:, 0].max() < 1010
+
+
+def test_a_reference_without_features_has_none() -> None:
+    points, descriptors = reference.image_features(np.full((300, 400), 128, np.uint8), None)
+    assert points.shape == (0, 2) and descriptors is None

@@ -88,7 +88,9 @@ def test_another_picture_needs_locate(copy, capsys) -> None:
     cv2.imwrite(str(path), np.full((300, 400, 3), 128, np.uint8))
     assert "run 'pazurushi locate'" in error(copy, "solve", capsys)
     # The new picture shows nothing: the old places are not used any more.
-    error(copy, "locate", capsys)
+    assert "no features in the reference image; 'solve' will do without" in error(
+        copy, "locate", capsys
+    )
     run(copy, "solve")
     assert "pieces located" not in capsys.readouterr().out
 

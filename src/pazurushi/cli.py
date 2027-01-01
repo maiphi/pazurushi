@@ -594,7 +594,7 @@ def cmd_locate(args: argparse.Namespace) -> int:
         if plain:
             print(f"margin    {len(plain)} pieces in the plain margin are not searched")
         loc = reference.locate(pz, all_sides, image, visible=visible, plain=plain)
-    except ValueError as e:
+    except reference.LocateError as e:
         # Otherwise 'solve' would go on with the places in an earlier picture.
         reference.discard(pz)
         raise puzzle.PuzzleError(f"{e}; 'solve' will do without the reference image") from None
