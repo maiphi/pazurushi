@@ -49,25 +49,6 @@ def test_score_with_geometry_only(matched_dir: Path) -> None:
     np.testing.assert_allclose([s.llr for s in scores], expected, atol=1e-3)
 
 
-def test_features_of_a_given_model(matched_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    pz = puzzle.load(matched_dir)
-    model_path = pz.work_dir / calibrate.MODEL_FILE
-    assert main(["score", "--truth", "--features", "geo", str(matched_dir)]) == 0
-    geo_model = matched_dir / "geo.json"
-    geo_model.write_text(model_path.read_text())
-    assert main(["score", "--truth", str(matched_dir)]) == 0
-
-    before = model_path.read_text()
-    args = ["score", "--model", str(geo_model), str(matched_dir)]
-    assert main([*args, "--features", "geo,mgc"]) == 1
-    assert "contradicts" in capsys.readouterr().err
-    assert model_path.read_text() == before
-
-    # The model's features apply, and model.json matches the scores written with it.
-    assert main(args) == 0
-    assert calibrate.load_model(model_path).features == ("geo",)
-
-
 def test_scores_of_before_the_border_was_measured_can_be_read() -> None:
     from pazurushi.calibrate import PairScore
     from pazurushi.geometry import from_columns, to_columns

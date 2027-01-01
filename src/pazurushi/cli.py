@@ -499,7 +499,7 @@ def cmd_score(args: argparse.Namespace) -> int:
     pz = puzzle.load(args.puzzle_dir)
     if args.show:
         check_side_names(args.show, sides.load(pz))
-    options = pipeline.ScoreOptions(args.features, args.model, args.truth, args.reg, args.margin)
+    options = pipeline.ScoreOptions(args.features, args.truth, args.reg, args.margin)
     done = pipeline.score(pz, options, print)
     scores, model, features = done.scores, done.model, done.features
     truth, y = done.truth, done.is_true
@@ -540,7 +540,7 @@ def cmd_score(args: argparse.Namespace) -> int:
         ev = geometry.evaluate(sorted(with_loops, key=lambda s: s.score), truth)
         print_evaluation(ev, "loops", negate=True)
         print_misranked(ev, "loops")
-    if model.labels != "truth" or args.model:
+    if model.labels != "truth":
         reference = calibrate.fit(done.x, y, model.features, args.reg)
         _, posterior, best = calibrate.rank1_posteriors(reference.llr(done.x), tabs, blanks)
         weights = ", ".join(f"{w:.2f}" for w in reference.weights)
@@ -833,9 +833,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("score", help="colour features and calibrated pair scores")
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
-        "--model", type=Path, help="calibration model (default: self-calibrate on this puzzle)"
-    )
-    p.add_argument(
         "--truth",
         action="store_true",
         help="fit the model on ground truth (default: self-calibrate)",
@@ -843,8 +840,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--features",
         type=feature_list,
+        default="geo,mgc",
         metavar="LIST",
-        help="comma-separated features: geo, mgc, diff (default: geo,mgc or those of --model)",
+        help="comma-separated features: geo, mgc, diff (default: %(default)s)",
     )
     p.add_argument("--reg", type=float, default=1.0, help="L2 regularization of the model fit")
     p.add_argument(

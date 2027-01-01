@@ -45,8 +45,7 @@ def silent(_: str) -> None:
 
 @dataclass(frozen=True)
 class ScoreOptions:
-    features: tuple[str, ...] | None = None  # None: the default, or those of the model
-    model: Path | None = None  # use this model instead of fitting one
+    features: tuple[str, ...] = calibrate.DEFAULT_FEATURES
     truth: bool = False  # fit the model on the ground truth
     reg: float = 1.0  # L2 regularization of the fit
     margin: float = 1.0  # LLR lead that makes a pair a label of the self-calibration
@@ -74,15 +73,7 @@ class Scored:
 def score(pz: Puzzle, options: ScoreOptions | None = None, say: Say = silent) -> Scored:
     """Compare the colours of all matched pairs, fit the model and write scores and model."""
     options = options or ScoreOptions()
-    features = options.features or calibrate.DEFAULT_FEATURES
-    if options.model:
-        model = calibrate.load_model(options.model)
-        if options.features and set(options.features) != set(model.features):
-            raise PuzzleError(
-                f"--features {','.join(options.features)} contradicts {options.model} "
-                f"(fitted on {','.join(model.features)})"
-            )
-        features = model.features
+    features = options.features
     pieces = segment.load(pz)
     all_sides = sides.load(pz)
     matches = geometry.load(pz)
@@ -134,11 +125,8 @@ def score(pz: Puzzle, options: ScoreOptions | None = None, say: Say = silent) ->
     tab_numbers, blank_numbers = index.of(tabs), index.of(blanks)
     learned = None
     model_path = pz.work_dir / calibrate.MODEL_FILE
-    if options.model:
-        # model.json always belongs to scores.json: solve recalibrates with its features.
-        calibrate.save_model(model_path, model)
-        say(f"model     {options.model} ({model.positives} {model.labels} positives)")
-    elif options.truth:
+    # model.json always belongs to scores.json: solve recalibrates with its features.
+    if options.truth:
         if not has_truth:
             raise PuzzleError("--truth needs ground truth")
         model = calibrate.fit(x, y, features, options.reg)
