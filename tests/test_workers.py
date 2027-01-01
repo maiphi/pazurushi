@@ -11,6 +11,12 @@ from pazurushi import workers
 from pazurushi.puzzle import PuzzleError
 
 
+@pytest.fixture
+def two_processes(monkeypatch) -> None:
+    """Also on a machine with so few processors that the jobs would run in the main process."""
+    monkeypatch.setattr(workers, "process_count", lambda: 2)
+
+
 def _state():
     return os.environ.get("OPENBLAS_NUM_THREADS")
 
@@ -19,7 +25,7 @@ def _report(state, job):
     return state
 
 
-def test_processes_use_one_thread_each(monkeypatch) -> None:
+def test_processes_use_one_thread_each(two_processes, monkeypatch) -> None:
     monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
     assert set(workers.in_workers(_report, list(range(8)), _state, (), 2)) == {"1"}
     assert "OPENBLAS_NUM_THREADS" not in os.environ  # only for the processes
@@ -31,7 +37,7 @@ def _die(state, job):
     os._exit(1)
 
 
-def test_a_lost_process_is_reported() -> None:
+def test_a_lost_process_is_reported(two_processes) -> None:
     with pytest.raises(PuzzleError, match="memory.*PYTHON_CPU_COUNT"):
         workers.in_workers(_die, [1, 2, 3], _state, (), 2)
 
