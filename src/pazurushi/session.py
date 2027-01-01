@@ -50,6 +50,8 @@ FORMAT_VERSION = 1
 
 CONFIRM, PLACE, REJECT, REMOVE, UNDO = "confirm", "place", "reject", "remove", "undo"
 ACTIONS = frozenset({CONFIRM, PLACE, REJECT, REMOVE, UNDO})
+# No decision: a line with the ``places`` of pieces that the file did not know yet.
+PIECES = "pieces"
 
 # The pair LLR are refitted on the confirmed seams (from solver.REFIT_MIN_SEAMS on) with every
 # request, and at least after this many confirmed pieces.
@@ -169,17 +171,31 @@ def _moved(before: dict, now: dict, used: set[str]) -> list[str]:
     return sorted(out)
 
 
+def _unknown(before: dict, now: dict) -> dict:
+    """The part of the places ``now`` that is missing ``before`` or different there."""
+    changed = set(_moved(before, now, {pid for scan in now.values() for pid in scan["pieces"]}))
+    out = {}
+    for tray, scan in now.items():
+        known = before.get(tray, {"pieces": {}})["pieces"]
+        new = {p: at for p, at in scan["pieces"].items() if p not in known or p in changed}
+        if new:
+            out[tray] = {"scan": scan["scan"], "pieces": new}
+    return out
+
+
 class EventLog:
     """Append-only session file. The first line holds the version, the grid the cells refer to
-    and the ``places`` of the pieces. The file is created with the first event, and locked while
-    the log is open."""
+    and the ``places`` of the pieces. Pieces that were found or scanned again since then follow in
+    a line of their own before the next event. The file is created with the first event, and locked
+    while the log is open."""
 
     def __init__(self, path: Path, frame: Frame, pieces: dict | None = None):
         self.path = path
         self.frame = frame
         self.pieces = pieces or {}
         self.events: list[Event] = []
-        self._places: dict = {}
+        self._places: dict = {}  # as stored
+        self._unrecorded: dict = {}  # to be stored before the next event
         self._file = None
         if path.exists():
             self._open()
@@ -207,6 +223,8 @@ class EventLog:
                 doc = json.loads(line)
                 if number == 1:
                     self._check_header(doc)
+                elif doc["action"] == PIECES:
+                    self._learn(doc["pieces"])
                 else:
                     self.events.append(Event.from_dict(doc))
             except (ValueError, KeyError, TypeError, IndexError) as e:
@@ -222,7 +240,10 @@ class EventLog:
         if len(complete) < len(data):
             self._file.truncate(len(complete))
         self._file.seek(len(complete))
-        if not complete:
+        if complete:
+            # Not written yet: the session may still turn out to contradict these pieces.
+            self._unrecorded = _unknown(self._places, self.pieces)
+        else:
             self._write_header()
 
     def _check_header(self, doc: dict) -> None:
@@ -234,6 +255,12 @@ class EventLog:
                 f"made for a grid of {doc['rows']} x {doc['cols']}, not {size[0]} x {size[1]}"
             )
         self._places = doc.get("pieces", {})  # not in files of older versions
+
+    def _learn(self, places: dict) -> None:
+        for tray, scan in places.items():
+            stored = self._places.setdefault(tray, {"scan": "", "pieces": {}})
+            stored["scan"] = scan["scan"]
+            stored["pieces"] |= scan["pieces"]
 
     def _write_header(self) -> None:
         size = {"rows": self.frame.rows, "cols": self.frame.cols}
@@ -248,6 +275,9 @@ class EventLog:
         if self._file is None:
             self.path.touch(exist_ok=False)
             self._open()
+        if self._unrecorded:
+            self._write({"action": PIECES, "pieces": self._unrecorded})
+            self._unrecorded = {}
         self._write(event.to_dict())
         self.events.append(event)
 

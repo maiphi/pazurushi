@@ -351,3 +351,52 @@ def test_contradicting_pieces_of_an_old_session_are_noticed(tmp_path) -> None:
     log.close()
     with pytest.raises(session.SessionError, match="contradict"):
         setup.open()
+
+
+def test_pieces_found_later_are_guarded_as_well(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    (first, p), (second, q), (third, r) = list(setup.truth.items())[:3]
+
+    def scans(**fingerprints):
+        """A tray with one piece each; replacing a scan moves its piece."""
+        place = {"a": 0.0, "b": 500.0}
+        pieces = {"A": p.piece, "B": q.piece, "C": r.piece}
+        return {
+            tray: {"scan": f, "pieces": {pieces[tray]: [place[f], 0, place[f], 9]}}
+            for tray, f in fingerprints.items()
+        }
+
+    def decide(known, *items):
+        log = session.EventLog(setup.path, setup.frame, known)
+        for item in items:
+            log.append(session.Event(session.CONFIRM, (item,)))
+        log.close()
+        return log.events
+
+    decide(scans(A="a"), (first, p))
+    decide(scans(A="a", B="a", C="a"), (second, q))  # B and C were scanned later
+    lines = len(setup.lines())
+    with pytest.raises(session.SessionError, match=f"1 pieces .* {q.piece}"):
+        decide(scans(A="a", B="b", C="a"))
+    # Nothing of C is used yet: it may be replaced, and counts as it is from then on.
+    now = scans(A="a", B="a", C="b")
+    decide(now)
+    assert len(setup.lines()) == lines  # looking changes nothing
+    assert len(decide(now, (third, r))) == 3
+    assert len(decide(now)) == 3
+    with pytest.raises(session.SessionError, match=f"1 pieces .* {r.piece}"):
+        decide(scans(A="a", B="a", C="a"))
+
+
+def test_an_old_session_is_guarded_from_the_next_decision_on(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    (first, p), (second, q) = list(setup.truth.items())[:2]
+    log = session.EventLog(setup.path, setup.frame)  # without places
+    log.append(session.Event(session.CONFIRM, ((first, p),)))
+    log.close()
+    known = {"T": {"scan": "a", "pieces": {p.piece: [0, 0, 0, 9], q.piece: [50, 0, 50, 9]}}}
+    log = session.EventLog(setup.path, setup.frame, known)
+    log.append(session.Event(session.CONFIRM, ((second, q),)))
+    log.close()
+    with pytest.raises(session.SessionError, match="2 pieces"):
+        session.EventLog(setup.path, setup.frame, {"T": {**known["T"], "scan": "b"}})
