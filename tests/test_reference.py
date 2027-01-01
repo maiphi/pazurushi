@@ -301,3 +301,55 @@ def test_parts_of_the_reference_may_be_empty(masked: bool) -> None:
 def test_a_reference_without_features_has_none() -> None:
     points, descriptors = reference.image_features(np.full((300, 400), 128, np.uint8), None)
     assert points.shape == (0, 2) and descriptors is None
+
+
+def test_features_in_the_overlap_of_tiles_count_once() -> None:
+    rng = np.random.default_rng(1)
+    noise = rng.integers(0, 255, (300, reference.TILE + 400), np.uint8)
+    points, descriptors = reference.image_features(cv2.GaussianBlur(noise, (0, 0), 1.5), None)
+    found = np.column_stack([points, descriptors])
+    near = np.abs(points[:, 0] - reference.TILE) < reference.TILE_OVERLAP
+    assert near.sum() > 50
+    assert len(np.unique(found, axis=0)) == len(found)
+
+
+def test_hidden_parts_of_a_cell_say_nothing() -> None:
+    model = reference.CellModel()
+    shape = (3, 3, 4)
+    ncc, seen = np.full(shape, 0.3), np.ones(shape)
+    ncc[0, 0, 0], ncc[2, 2, 0] = 0.95, 0.9
+    allowed, free = np.ones(shape, bool), np.ones(shape[:2])
+    assert model.probabilities(ncc, seen, allowed, 40.0, free).argmax() == 0
+    # The best correlation is with what covers the motif.
+    seen[0, 0] = 0.0
+    p = model.probabilities(ncc, seen, allowed, 40.0, free)
+    assert np.unravel_index(p.argmax(), shape) == (2, 2, 0)
+
+
+def test_cells_of_located_pieces_are_taken() -> None:
+    from pazurushi import board as bd
+
+    def at(cell, inliers):
+        return reference.Placement("p", (0, 0), 0.0, "sift", inliers, 0.0, np.zeros((4, 2)), cell)
+
+    placements = [at((0, 1), 30), at((1, 0), 5), at((7, 7), 30)]  # the last one is outside
+    free = reference.free_cells(placements, bd.Frame(2, 3), 8)
+    assert free[0, 1] < free[1, 0] < 0.1
+    assert (np.delete(free.ravel(), [1, 3]) == 1.0).all()
+
+
+def test_weak_fits_have_to_agree_with_the_others(tmp_path: Path, monkeypatch) -> None:
+    pz, all_sides, assembled, _ = _assembled_puzzle(tmp_path)
+    right = reference.workers.in_workers
+    weak = reference.ReferenceParams.weak_inliers
+
+    def with_weak_fits(*args):
+        found = right(*args)
+        found[0] = (found[0][0], weak)
+        found[1] = (found[1][0] * 0.9, weak)
+        return found
+
+    monkeypatch.setattr(reference.workers, "in_workers", with_weak_fits)
+    loc = reference.locate(pz, all_sides, assembled)
+    assert loc.placements[all_sides[0].id].confident
+    assert not loc.placements[all_sides[1].id].confident

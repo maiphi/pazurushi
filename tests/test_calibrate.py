@@ -170,3 +170,24 @@ def test_confirmed_labels() -> None:
     blanks = ["b/0", "d/0", "d/0"]
     labels = calibrate.confirmed_labels(tabs, blanks, [("a/0", "b/0"), ("x/0", "y/0")])
     np.testing.assert_array_equal(labels, [1, 0, -1])
+
+
+def test_loops_need_four_different_pieces() -> None:
+    # A - B - C and back to B: no loop of four, so B/0 - A/2 is not confirmed by the others.
+    tabs, blanks = ["A/1", "B/2", "C/3", "B/0"], ["B/3", "C/0", "B/1", "A/2"]
+    labels = calibrate.loop_labels(np.array([5.0, 5.0, 5.0, -5.0]), tabs, blanks, margin=1.0)
+    assert not (labels == 1).any()
+
+
+def test_recalibration_keeps_the_evidence_of_the_border() -> None:
+    x, tabs, blanks, truth = matching_candidates(np.random.default_rng(4), n_pairs=30)
+
+    def refitted(border: float) -> np.ndarray:
+        scores = [
+            calibrate.PairScore(t, b, geo, 0.0, mgc, 40, 0.0, border=border)
+            for t, b, (geo, mgc) in zip(tabs, blanks, x, strict=True)
+        ]
+        confirmed = [(tabs[k], blanks[k]) for k in np.flatnonzero(truth)[:20]]
+        return calibrate.Recalibrator(scores, ("geo", "mgc")).values(confirmed)
+
+    np.testing.assert_allclose(refitted(1.5), refitted(0.0) + 1.5)

@@ -336,3 +336,13 @@ def test_a_bright_background_is_reported_as_such(tmp_path: Path) -> None:
     )
     with pytest.raises(puzzle.PuzzleError, match="background has to be darker"):
         extraction.segment_scans(puzzle.load(tmp_path), segment.SegmentParams())
+
+
+def test_save_keeps_a_file_that_is_no_image(one_piece) -> None:
+    root, save = one_piece
+    save()
+    crop = root / "pieces" / "scan-01.png"
+    crop.write_text("not a crop")
+    with pytest.raises(puzzle.PuzzleError, match="was not made by 'segment'"):
+        save()
+    assert crop.read_text() == "not a crop"

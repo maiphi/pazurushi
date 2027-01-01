@@ -461,3 +461,29 @@ def test_a_file_that_cannot_be_opened_is_reported(tmp_path) -> None:
     setup.path.mkdir()  # fails for every user, unlike missing permissions
     with pytest.raises(session.SessionError, match="cannot open"):
         setup.open()
+
+
+def test_a_dropped_result_asks_for_a_new_one(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    update = resolve(s, setup)
+    s.confirm([(0, 0)])  # alone nothing for the solver to do
+    assert not s.outdated
+    without = [step for step in update.steps if step.cell != (0, 0)]
+    assert not s.accept(session.Update(without, update.layout, None))
+    assert s.outdated
+
+
+def test_places_are_stored_once(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    items = list(setup.truth.items())[:3]
+    session_log = session.EventLog(setup.path, setup.frame)
+    session_log.append(session.Event(session.CONFIRM, (items[0],)))
+    session_log.close()
+    known = {"T": {"scan": "a", "pieces": {p.piece: [0, 0, 0, 9] for _, p in items}}}
+    session_log = session.EventLog(setup.path, setup.frame, known)
+    for item in items[1:]:
+        session_log.append(session.Event(session.CONFIRM, (item,)))
+    session_log.close()
+    actions = [doc.get("action") for doc in setup.lines()]
+    assert actions == [None, "confirm", "pieces", "confirm", "confirm"]

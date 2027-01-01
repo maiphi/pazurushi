@@ -192,3 +192,15 @@ def test_score_tells_what_is_off_without_loops(copy, capsys) -> None:
     capsys.readouterr()
     run(copy, "score --truth")
     assert "off, and with them learn and border" in capsys.readouterr().out
+
+
+def test_another_file_as_reference_needs_locate(copy, capsys) -> None:
+    shutil.copy(copy / "reference.png", copy / "other.png")
+    toml = copy / puzzle.PUZZLE_FILE
+    toml.write_text(toml.read_text().replace('"reference.png"', '"other.png"'))
+    assert "made from another image: run 'pazurushi locate'" in error(copy, "solve", capsys)
+
+
+def test_simulating_the_user_needs_the_ground_truth(copy, capsys) -> None:
+    shutil.rmtree(copy / "ground_truth")
+    assert "needs ground truth" in error(copy, "solve --simulate-user", capsys)
