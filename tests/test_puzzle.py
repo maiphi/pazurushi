@@ -242,6 +242,7 @@ def test_the_reference_alone_is_no_scan(puzzle_dir: Path) -> None:
     [
         *(f"init --dpi={value}" for value in ("0", "-5", "nan", "inf")),
         *(f"segment --threshold={value}" for value in ("0", "-5", "nan", "255", "300")),
+        *(f"groundtruth --image-dpi={value}" for value in ("0", "-5", "nan", "inf")),
         *(f"score --reg={value}" for value in ("-1", "nan", "inf")),
     ],
 )

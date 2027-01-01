@@ -834,7 +834,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--image-dpi",
-        type=float,
+        type=number(above=0),
         help="resolution of the assembled scans, resampled to the puzzle's dpi "
         "(default: from image metadata)",
     )
