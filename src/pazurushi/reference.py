@@ -45,6 +45,9 @@ from pazurushi.sides import SIDES_FILE, PieceSides
 # far (cells) a piece may lie off the lattice to be used.
 LATTICE_START = 6
 LATTICE_TOLERANCE = 0.35
+# Share of the located pieces that must lie in the grid only if it is turned, to be sure that rows
+# and columns are swapped. With one row more than columns it is still 1 / columns.
+SWAPPED_SHARE = 0.02
 
 REFERENCE_FILE = "reference.json"
 # LLR of every cell and rotation for the pieces not located by features.
@@ -62,9 +65,13 @@ class ReferenceParams:
     ratio: float = 0.8
     # RANSAC reprojection threshold in reference pixels.
     ransac_px: float = 4.0
-    # Pieces with at least this many inliers are located by their features alone. On puzzles
-    # of 24 and 150 pieces all with >= 5 inliers were correct; wrong ones had 2-3.
+    # Pieces with at least this many inliers are located by their features alone, if their scale
+    # is about that of the others. On puzzles of 24 and 150 pieces all with >= 5 inliers were
+    # correct; wrong ones had 2-3. In a small picture ransac_px admits more wrong ones.
     min_inliers: int = 8
+    scale_tolerance: float = 0.1
+    # Fits that make a piece smaller than this (px of the reference) put all features in one point.
+    min_piece_px: float = 20.0
     # Fits with fewer inliers (down to weak_inliers) are accepted only if their scale and angle
     # agree with the confident fits: a random fit rarely does. Pieces cut off by the reference
     # border (box lids crop the motif) often have only a few features but are located correctly.
@@ -296,6 +303,11 @@ def _placement_from_transform(
 # --- grid ------------------------------------------------------------------------------------
 
 
+def _side_length(ps: PieceSides) -> float:
+    """Median distance (px) of neighbouring corners."""
+    return float(np.median(np.linalg.norm(np.roll(ps.corners, -1, axis=0) - ps.corners, axis=1)))
+
+
 def _circular_mean(angles_deg: np.ndarray, period: float) -> float:
     t = np.asarray(angles_deg) * (2 * math.pi / period)
     return math.atan2(np.sin(t).mean(), np.cos(t).mean()) * period / (2 * math.pi)
@@ -428,7 +440,8 @@ def fit_grid(
                 f"no border piece located in {name} direction: grid {name}s are ambiguous"
             )
         elif len(votes) > 1:
-            warnings.append(f"border pieces disagree on the grid {name} offset: {dict(votes)}")
+            counts = {int(i): count for i, count in votes.items()}
+            warnings.append(f"border pieces disagree on the grid {name} offset: {counts}")
     grid = Grid(angle, width, height, (0.0, 0.0), from_border)
     offset = np.median(
         [
@@ -748,17 +761,29 @@ def locate(
     found = workers.in_workers(
         _match_piece, ids, _PieceMatcher, args, groundtruth.PARALLEL_MIN_PIECES
     )
-    fits = dict(zip(ids, found, strict=True))
+    fits = {
+        pid: (m, n)
+        if n and _similarity_parts(m)[0] * _side_length(sides_by_id[pid]) >= params.min_piece_px
+        else (None, 0)
+        for pid, (m, n) in zip(ids, found, strict=True)
+    }
 
+    unusable = LocateError(
+        "no piece located reliably in the reference image (another picture, or too small?)"
+    )
     scales = [_similarity_parts(m)[0] for m, n in fits.values() if n >= params.scale_inliers]
     if not scales:
-        raise LocateError("no piece located reliably in the reference image")
+        raise unusable
     scale = float(np.median(scales))
 
     placements: dict[str, Placement] = {}
     for pid, (m, n) in fits.items():
-        if n >= params.min_inliers:
+        if n < params.min_inliers:
+            continue
+        if abs(_similarity_parts(m)[0] / scale - 1.0) <= params.scale_tolerance:
             placements[pid] = _placement_from_transform(pid, sides_by_id[pid], m, "sift", n, n)
+    if not placements:  # the scales disagree
+        raise unusable
     # Grid orientation modulo 90 degrees from the canonical orientation of confident pieces.
     grid_phase = _circular_mean(
         np.array([p.angle_deg - sides_by_id[pid].angle_deg for pid, p in placements.items()]),
@@ -779,17 +804,23 @@ def locate(
                 continue
         weak.append(pid)
 
+    # The picture shows whether the puzzle stands or lies.
     frames = board_mod.possible_frames(puzzle, all_sides)[:1]
-    if not puzzle.rows:
-        # The picture shows whether the puzzle stands or lies.
-        frames.append(board_mod.Frame(frames[0].cols, frames[0].rows, puzzle.border))
+    frames.append(board_mod.Frame(frames[0].cols, frames[0].rows, puzzle.border))
     fitted = []
     for frame in frames:
         grid, grid_warnings = fit_grid(list(placements.values()), sides_by_id, frame)
         assign_cells(placements, grid)
         inside = sum(frame.contains(p.cell) for p in placements.values())
         fitted.append((inside, frame, grid, grid_warnings))
-    _, frame, grid, grid_warnings = max(fitted, key=lambda f: f[0])
+    inside, frame, grid, grid_warnings = max(fitted, key=lambda f: f[0])
+    if puzzle.rows and inside - fitted[0][0] > max(1, SWAPPED_SHARE * len(placements)):
+        raise LocateError(
+            f"the reference image shows {frame.rows} x {frame.cols} cells, not {puzzle.rows} x "
+            f"{puzzle.cols}: swap rows and cols in puzzle.toml"
+        )
+    if puzzle.rows:
+        _, frame, grid, grid_warnings = fitted[0]
     warnings += grid_warnings
     assign_cells(placements, grid)
     puzzle = replace(puzzle, rows=frame.rows, cols=frame.cols)

@@ -53,6 +53,41 @@ def test_locates_pieces_in_scaled_rotated_cropped_reference(tmp_path: Path) -> N
     assert ev.rotation == ev.pieces
 
 
+def test_fits_that_contradict_the_others_are_dropped(tmp_path: Path, monkeypatch) -> None:
+    """Many matching features do not make a fit right: in a small picture they match by chance."""
+    pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
+    right = reference.workers.in_workers
+
+    def with_wrong_fits(*args):
+        found = right(*args)
+        # Everything in one point, and a piece half as large as the others.
+        found[0] = (np.array([[1e-6, 0.0, 300.0], [0.0, 1e-6, 300.0]]), 40)
+        found[1] = (np.array([[0.5, 0.0, 200.0], [0.0, 0.5, 200.0]]), 40)
+        return found
+
+    monkeypatch.setattr(reference.workers, "in_workers", with_wrong_fits)
+    loc = reference.locate(pz, all_sides, assembled)
+    assert abs(loc.scale - 1.0) < 0.01
+    assert not loc.placements[all_sides[0].id].confident
+    assert not loc.placements[all_sides[1].id].confident
+    assert reference.evaluate(loc, truth).cell == len(all_sides)
+
+
+def test_an_unusable_picture_is_reported(tmp_path: Path, monkeypatch) -> None:
+    pz, all_sides, assembled, _ = _assembled_puzzle(tmp_path)
+    point = (np.array([[1e-6, 0.0, 300.0], [0.0, 1e-6, 300.0]]), 40)
+    monkeypatch.setattr(reference.workers, "in_workers", lambda _, ids, *args: [point] * len(ids))
+    with pytest.raises(reference.LocateError, match="no piece located reliably"):
+        reference.locate(pz, all_sides, assembled)
+
+
+def test_swapped_rows_and_columns_are_noticed(tmp_path: Path) -> None:
+    pz, all_sides, assembled, _ = _assembled_puzzle(tmp_path)
+    swapped = replace(pz, rows=pz.cols, cols=pz.rows)
+    with pytest.raises(reference.LocateError, match=f"shows {pz.rows} x {pz.cols} .* swap"):
+        reference.locate(swapped, all_sides, assembled)
+
+
 def test_read_image_splits_alpha(tmp_path: Path) -> None:
     bgra = np.full((4, 6, 4), 200, np.uint8)
     bgra[:, :2, 3] = 0
