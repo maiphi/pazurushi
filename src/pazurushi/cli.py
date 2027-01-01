@@ -389,21 +389,16 @@ def cmd_match(args: argparse.Namespace) -> int:
         f"in {elapsed:.1f} s"
     )
 
-    truth_map: dict[str, str] = {}
     check_side_names(args.show, all_sides)
     known = groundtruth.for_evaluation(pz, all_sides, print)
     has_truth = known is not None
-    if has_truth:
-        truth = known.pairs
-        for a, i, b, j in truth:
-            truth_map[f"{a}/{i}"] = f"{b}/{j}"
-            truth_map[f"{b}/{j}"] = f"{a}/{i}"
+    truth_map = known.partners() if has_truth else {}
     for key in args.show or []:
         path = geometry.write_side_report(pz, curves, matches, key, truth_map)
         print(f"debug     {path}")
     if not has_truth:
         return 0
-    ev = geometry.evaluate(matches, truth)
+    ev = geometry.evaluate(matches, known.pairs)
     print(f"truth     {ev.pairs} pairs, {ev.sides} sides")
     print_evaluation(ev)
     print_misranked(ev)
@@ -654,7 +649,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from pazurushi import assemble, board, calibrate, groundtruth, pipeline, segment, solver
+    from pazurushi import assemble, calibrate, groundtruth, pipeline, segment, solver
 
     pz = puzzle.load(args.puzzle_dir)
     options = pipeline.SolveOptions(not args.no_reference, not args.no_islands, args.method)
@@ -678,7 +673,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
     wrong = None
     solution = groundtruth.for_evaluation(pz, done.sides, print)
     if solution is not None:
-        truth = board.truth_board(b, solution)
+        truth = groundtruth.truth_board(b, solution)
         ev = solver.evaluate(result, truth, solution.interchangeable)
         wrong = ev.wrong_cells
         print(

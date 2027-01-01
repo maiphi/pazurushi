@@ -204,3 +204,35 @@ def test_another_file_as_reference_needs_locate(copy, capsys) -> None:
 def test_simulating_the_user_needs_the_ground_truth(copy, capsys) -> None:
     shutil.rmtree(copy / "ground_truth")
     assert "needs ground truth" in error(copy, "solve --simulate-user", capsys)
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+def test_no_evaluation_with_the_ground_truth_of_other_pieces(copy, capsys, adopted: bool) -> None:
+    if adopted:
+        run(copy, "groundtruth --solution " + str(copy / "work" / "solution.json"))
+    capsys.readouterr()
+    run(copy, "match")
+    assert "no evaluation" not in capsys.readouterr().out
+    # The same pieces with other numbers.
+    cv2.imwrite(str(copy / "T1.png"), cv2.rotate(cv2.imread(str(copy / "T1.png")), cv2.ROTATE_180))
+    run(copy, "segment", "sides")
+    capsys.readouterr()
+    for command in ("match", "score", "locate", "solve"):
+        run(copy, command)
+        out = capsys.readouterr().out
+        assert "no evaluation: 6 pieces of the ground truth are other ones now" in out, command
+        assert "truth  " not in out, command
+    assert "needs ground truth" in error(copy, "score --truth", capsys)
+    if not adopted:
+        run(copy, "groundtruth", "match")
+        assert "no evaluation" not in capsys.readouterr().out
+
+
+def test_ground_truth_of_older_versions_is_used(copy, capsys) -> None:
+    path = copy / "ground_truth" / "solution.json"
+    doc = json.loads(path.read_text())
+    assert doc.pop("places")
+    path.write_text(json.dumps(doc))
+    capsys.readouterr()
+    run(copy, "solve")
+    assert "cells 6/6 right" in capsys.readouterr().out

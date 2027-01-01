@@ -19,6 +19,7 @@ from pazurushi import (
     color,
     geometry,
     groundtruth,
+    identity,
     islands,
     loops,
     margin,
@@ -111,10 +112,7 @@ def score(pz: Puzzle, options: ScoreOptions | None = None, say: Say = silent) ->
     known = groundtruth.for_evaluation(pz, all_sides, say)
     has_truth = known is not None
     truth = known.pairs if has_truth else []
-    truth_map: dict[str, str] = {}
-    for a, i, b, j in truth:
-        truth_map[f"{a}/{i}"] = f"{b}/{j}"
-        truth_map[f"{b}/{j}"] = f"{a}/{i}"
+    truth_map = known.partners() if has_truth else {}
 
     tabs = [s.tab for s in scores]
     blanks = [s.blank for s in scores]
@@ -470,6 +468,7 @@ def adopt_solution(pz: Puzzle, path: Path, say: Say = silent) -> None:
     }
     same = without_clear_twins(pz, pieces, all_sides, b, same)
     solution = groundtruth.from_layout(b, layout, all_sides, same)
+    solution.places = identity.places(pz, pieces, all_sides)
     out = groundtruth.save(pz, solution, [], [])
     residuals = sorted(pz.px_to_mm(r) for r in layout.residuals.values())
     say(f"adopted   {len(solution.poses)} pieces, {len(solution.pairs)} seams from {path}")

@@ -31,7 +31,7 @@ def test_assembly_reproduces_ground_truth_poses(tmp_path) -> None:
 
     frame = bd.Frame(pz.rows, pz.cols)
     empty = bd.Board.create(frame, all_sides, [])
-    truth = bd.truth_board(empty, solution)
+    truth = groundtruth.truth_board(empty, solution)
     seams = assemble.solution_seams(truth, pieces, all_sides)
     assert len(seams) == pz.rows * (pz.cols - 1) + pz.cols * (pz.rows - 1)
     result = assemble.assemble(seams)
@@ -83,7 +83,7 @@ def test_checked_solution_becomes_ground_truth(tmp_path) -> None:
     assembled = cv2.imread(str(pz.ground_truth_dir / "assembled.png"))
     scanned = groundtruth.solve(pz, pieces, all_sides, assembled, groundtruth.GroundTruthParams())
     empty = bd.Board.create(bd.Frame(pz.rows, pz.cols), all_sides, [])
-    board = bd.truth_board(empty, scanned)
+    board = groundtruth.truth_board(empty, scanned)
     layout = assemble.layout(board, assemble.solution_seams(board, pieces, all_sides), all_sides)
 
     twins = {pieces[0].id: {pieces[1].id: 2}}
@@ -92,7 +92,7 @@ def test_checked_solution_becomes_ground_truth(tmp_path) -> None:
     assert adopted.pairs == scanned.pairs
     assert adopted.cells == scanned.cells
     assert adopted.interchangeable == twins
-    assert bd.truth_board(empty, adopted).cells == board.cells
+    assert groundtruth.truth_board(empty, adopted).cells == board.cells
     for pid, pose in adopted.poses.items():
         difference = pose.angle_deg - scanned.poses[pid].angle_deg
         assert abs((difference + 180) % 360 - 180) < 1.5

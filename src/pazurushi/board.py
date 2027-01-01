@@ -539,20 +539,3 @@ class Board:
         for (r, c), p in self.cells.items():
             out.place((c, f.rows - 1 - r), Placement(p.piece, (p.rotation + 1) % 4))
         return out
-
-
-def truth_board(board: Board, solution) -> Board:
-    """The ground-truth layout (groundtruth.Solution) on an empty copy of ``board``, turned by
-    90 degrees if the assembled scan has rows and columns the other way round."""
-    from pazurushi import groundtruth
-
-    out = board.empty_copy()
-    rows = 1 + max(r for r, _ in solution.cells.values())
-    if rows != board.frame.rows:
-        out.frame = Frame(board.frame.cols, board.frame.rows, board.frame.border)
-    for pid, cell in solution.cells.items():
-        out.place(cell, Placement(pid, groundtruth.side_direction(solution.poses[pid], 0)))
-    if rows != board.frame.rows:
-        out = out.rotated()
-        out.frame = board.frame
-    return out

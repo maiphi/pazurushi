@@ -38,11 +38,11 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
+from pazurushi import identity, segment, store, workers
 from pazurushi import images as images_mod
 from pazurushi import sides as sides_mod
-from pazurushi import store, workers
 from pazurushi.assemble import Layout
-from pazurushi.board import Board
+from pazurushi.board import Board, Frame, Placement
 from pazurushi.puzzle import IMAGE_SUFFIXES, Puzzle
 from pazurushi.segment import DEBUG_DIR, Piece
 from pazurushi.sides import PieceSides
@@ -100,6 +100,16 @@ class Solution:
     warnings: list[str]
     # Pieces that nobody can tell apart, as in ``twins.Twins.of``: same shape and no motif.
     interchangeable: dict[str, dict[str, int]] = field(default_factory=dict)
+    # ``identity.places`` of the pieces; empty in files of older versions.
+    places: dict = field(default_factory=dict)
+
+    def partners(self) -> dict[str, str]:
+        """The adjacent side of every side, as "piece/side"."""
+        out = {}
+        for a, i, b, j in self.pairs:
+            out[f"{a}/{i}"] = f"{b}/{j}"
+            out[f"{b}/{j}"] = f"{a}/{i}"
+        return out
 
 
 def rotation(angle_deg: float) -> np.ndarray:
@@ -536,7 +546,8 @@ def solve(
         pairs = find_pairs(poses, by_id, params.corner_tolerance)
     cells, warnings = grid_cells(poses, pairs)
     warnings += check(puzzle, poses, by_id, pairs, cells, params)
-    return Solution(poses=poses, pairs=pairs, cells=cells, warnings=warnings)
+    places = identity.places(puzzle, pieces, all_sides)
+    return Solution(poses=poses, pairs=pairs, cells=cells, warnings=warnings, places=places)
 
 
 def from_layout(
@@ -656,6 +667,7 @@ def save(
         },
         "pairs": solution.pairs,
         "interchangeable": solution.interchangeable,
+        "places": solution.places,
     }
     path = puzzle.ground_truth_dir / SOLUTION_FILE
     store.write_json(path, doc, indent=1)
@@ -684,11 +696,11 @@ def load(puzzle: Puzzle) -> Solution:
     }
     cells = {pid: tuple(e["cell"]) for pid, e in doc["pieces"].items() if e["cell"] is not None}
     pairs = [tuple(p) for p in doc["pairs"]]
-    return Solution(poses, pairs, cells, [], doc.get("interchangeable", {}))
+    return Solution(poses, pairs, cells, [], doc.get("interchangeable", {}), doc.get("places", {}))
 
 
 def for_evaluation(puzzle: Puzzle, all_sides: list[PieceSides], say) -> Solution | None:
-    """The ground truth, if there is one that knows the pieces."""
+    """The ground truth, if there is one and it is about these pieces."""
     if not (puzzle.ground_truth_dir / SOLUTION_FILE).exists():
         return None
     solution = load(puzzle)
@@ -699,7 +711,31 @@ def for_evaluation(puzzle: Puzzle, all_sides: list[PieceSides], say) -> Solution
             f"(any more), e.g. {min(unknown)}; run 'pazurushi groundtruth' again"
         )
         return None
+    if solution.places:
+        now = identity.places(puzzle, segment.load(puzzle), all_sides)
+        other = identity.changed(solution.places, now, solution.poses.keys())
+        if other:
+            say(
+                f"warning   no evaluation: {len(other)} pieces of the ground truth are other ones "
+                f"now, e.g. {other[0]}; run 'pazurushi groundtruth' again"
+            )
+            return None
     return solution
+
+
+def truth_board(board: Board, solution: Solution) -> Board:
+    """The layout of the ground truth on an empty copy of ``board``, turned by 90 degrees if the
+    assembled scan has rows and columns the other way round."""
+    out = board.empty_copy()
+    rows = 1 + max(r for r, _ in solution.cells.values())
+    if rows != board.frame.rows:
+        out.frame = Frame(board.frame.cols, board.frame.rows, board.frame.border)
+    for pid, cell in solution.cells.items():
+        out.place(cell, Placement(pid, side_direction(solution.poses[pid], 0)))
+    if rows != board.frame.rows:
+        out = out.rotated()
+        out.frame = board.frame
+    return out
 
 
 # --- debug output ----------------------------------------------------------------------------

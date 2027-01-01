@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pazurushi import assemble, calibrate, filelock, reference, segment, sides, solver
+from pazurushi import assemble, calibrate, filelock, identity, reference, segment, sides, solver
 from pazurushi.board import STEP, Board, Cell, Frame, Placement, Prior, neighbour
 from pazurushi.puzzle import Puzzle, PuzzleError
 from pazurushi.solver import Hypothesis, Step
@@ -45,13 +45,11 @@ SESSION_FILE = "session.jsonl"
 # Proposals kept for undo; for further steps back the solver starts from its solution.
 KEPT_PROPOSALS = 20
 
-# Largest move of a piece in its scan, relative to the distance from its middle to a corner.
-SAME_PLACE = 0.25
 FORMAT_VERSION = 1
 
 CONFIRM, PLACE, REJECT, REMOVE, UNDO = "confirm", "place", "reject", "remove", "undo"
 ACTIONS = frozenset({CONFIRM, PLACE, REJECT, REMOVE, UNDO})
-# No decision: a line with the ``places`` of pieces that the file did not know yet.
+# No decision: a line with the ``places`` of pieces that the file did not know yet (``identity``).
 PIECES = "pieces"
 
 # The pair LLR are refitted on the confirmed seams (from solver.REFIT_MIN_SEAMS on) with every
@@ -140,41 +138,10 @@ def replay(events: Iterable[Event]) -> Decisions:
     return decisions
 
 
-def places(scans: dict[str, str], pieces, all_sides) -> dict:
-    """Which piece a name means: per scan its fingerprint, and per piece its centroid and first
-    corner, to which the rotations refer. Sides or pieces with another number are noticed."""
-    corner = {ps.id: ps.corners[0] for ps in all_sides}
-    out: dict = {}
-    for p in pieces:
-        if p.id not in corner:
-            continue
-        scan = out.setdefault(p.tray, {"scan": scans.get(p.tray, ""), "pieces": {}})
-        first = corner[p.id] + p.bbox[:2]
-        scan["pieces"][p.id] = [round(float(v), 1) for v in (*p.centroid, *first)]
-    return out
-
-
-def _moved(before: dict, now: dict, used: set[str]) -> list[str]:
-    """The used pieces that are not the same any more (see ``places``)."""
-    out = []
-    for tray, scan in before.items():
-        other = now.get(tray, {"scan": "", "pieces": {}})
-        replaced = scan["scan"] and other["scan"] and scan["scan"] != other["scan"]
-        for pid in used & scan["pieces"].keys():
-            x, y, cx, cy = scan["pieces"][pid]
-            u, v, cu, cv = other["pieces"].get(pid, [math.inf] * 4)
-            tolerance = SAME_PLACE * math.dist((x, y), (cx, cy))
-            if (
-                replaced
-                or max(math.dist((x, y), (u, v)), math.dist((cx, cy), (cu, cv))) > tolerance
-            ):
-                out.append(pid)
-    return sorted(out)
-
-
 def _unknown(before: dict, now: dict) -> dict:
     """The part of the places ``now`` that is missing ``before`` or different there."""
-    changed = set(_moved(before, now, {pid for scan in now.values() for pid in scan["pieces"]}))
+    names = {pid for scan in now.values() for pid in scan["pieces"]}
+    changed = set(identity.changed(before, now, names))
     out = {}
     for tray, scan in now.items():
         known = before.get(tray, {"pieces": {}})["pieces"]
@@ -182,16 +149,6 @@ def _unknown(before: dict, now: dict) -> dict:
         if new or (scan["scan"] and not before[tray]["scan"]):  # its fingerprint is new
             out[tray] = {"scan": scan["scan"], "pieces": new}
     return out
-
-
-def _check_places(places: dict) -> None:
-    """Raise if this is not what ``places`` returns."""
-    for scan in places.values():
-        if not isinstance(scan["scan"], str):
-            raise ValueError("invalid fingerprint of a scan")
-        for at in scan["pieces"].values():
-            if len([float(v) for v in at]) != 4:
-                raise ValueError("the place of a piece needs 4 numbers")
 
 
 class EventLog:
@@ -244,7 +201,7 @@ class EventLog:
                     self.events.append(Event.from_dict(doc))
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
                 raise SessionError(f"{self.path}:{number}: {e}") from None
-        moved = _moved(self._places, self.pieces, self._used()) if self.pieces else []
+        moved = identity.changed(self._places, self.pieces, self._used()) if self.pieces else []
         if moved:
             raise SessionError(
                 f"{self.path}: {len(moved)} pieces are not those of this session any more, e.g. "
@@ -269,13 +226,13 @@ class EventLog:
                 f"made for a grid of {doc['rows']} x {doc['cols']}, not {size[0]} x {size[1]}"
             )
         self._places = doc.get("pieces", {})  # not in files of older versions
-        _check_places(self._places)
+        identity.check_places(self._places)
 
     def _used(self) -> set[str]:
         return {p.piece for event in self.events for _, p in event.items}
 
     def _learn(self, places: dict) -> None:
-        _check_places(places)
+        identity.check_places(places)
         for tray, scan in places.items():
             stored = self._places.setdefault(tray, {"scan": "", "pieces": {}})
             stored["scan"] = scan["scan"] or stored["scan"]
@@ -823,7 +780,7 @@ def open_workspace(puzzle: Puzzle, use_reference: bool = True) -> Workspace:
         llr = recalibrate(solver.sure_seams(board, motif))
         if llr is not None:
             board.table.set_llr(llr)
-    known = places(segment.scan_fingerprints(puzzle), pieces, all_sides)
+    known = identity.places(puzzle, pieces, all_sides)
     log = EventLog(puzzle.root / SESSION_FILE, frame, known)
     session = Session(board, steps, log, all_sides, stored.margin)
     fitter = assemble.SeamFitter(pieces, all_sides)
