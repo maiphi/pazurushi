@@ -47,7 +47,8 @@ from pazurushi.sides import SIDES_FILE, PieceSides
 LATTICE_START = 6
 LATTICE_TOLERANCE = 0.35
 # Share of the located pieces that must lie in the grid only if it is turned, to be sure that rows
-# and columns are swapped. With one row more than columns it is still 1 / columns.
+# and columns are swapped. With one row more than columns only one row lies outside, which is less
+# in a large puzzle: there half a row is enough.
 SWAPPED_SHARE = 0.02
 
 REFERENCE_FILE = "reference.json"
@@ -825,7 +826,8 @@ def locate(
         inside = sum(frame.contains(p.cell) for p in placements.values())
         fitted.append((inside, frame, grid, grid_warnings))
     inside, frame, grid, grid_warnings = max(fitted, key=lambda f: f[0])
-    if puzzle.rows and inside - fitted[0][0] > max(1, SWAPPED_SHARE * len(placements)):
+    share = min(SWAPPED_SHARE, 0.5 / max(frame.rows, frame.cols))
+    if puzzle.rows and inside - fitted[0][0] > max(1, share * len(placements)):
         raise LocateError(
             f"the reference image shows {frame.rows} x {frame.cols} cells, not {puzzle.rows} x "
             f"{puzzle.cols}: swap rows and cols in puzzle.toml"

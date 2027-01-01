@@ -487,3 +487,15 @@ def test_places_are_stored_once(tmp_path) -> None:
     session_log.close()
     actions = [doc.get("action") for doc in setup.lines()]
     assert actions == [None, "confirm", "pieces", "confirm", "confirm"]
+
+
+def test_a_solver_process_that_cannot_start_is_reported(monkeypatch) -> None:
+    def killed(_):
+        raise BrokenPipeError("Broken pipe")  # it ended before it had all its data
+
+    monkeypatch.setattr(session.multiprocessing.context.SpawnProcess, "start", killed)
+    resolver = session.BackgroundResolver()
+    answer = resolver.submit(None)
+    with pytest.raises(session.SessionError, match="ended unexpectedly"):
+        answer.result()
+    resolver.close()

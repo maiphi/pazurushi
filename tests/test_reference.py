@@ -2,6 +2,7 @@ import math
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -375,3 +376,30 @@ def test_turned_image_and_its_mask_agree(tmp_path: Path, name, orientation, shap
     bgr, visible = reference.read_image(path)
     assert bgr.shape[:2] == visible.shape == shape
     assert np.array_equal(bgr[:, :, 0], visible)
+
+
+@pytest.mark.parametrize(("rows", "cols"), [(5, 6), (49, 50), (60, 61), (101, 99)])
+def test_swapped_rows_and_columns_are_noticed_in_any_grid(
+    tmp_path: Path, monkeypatch, rows: int, cols: int
+) -> None:
+    """Only one row or column lies outside, a small share of a large puzzle."""
+    size = 50.0
+    square = np.array([[0, 0], [size, 0], [size, size], [0, size]])
+    all_sides, fits = [], []
+    for r in range(rows):
+        for c in range(cols):
+            flat = (r == 0, c == cols - 1, r == rows - 1, c == 0)
+            kinds = [SimpleNamespace(kind=sides.FLAT if f else sides.TAB) for f in flat]
+            all_sides.append(
+                SimpleNamespace(id=f"{r}-{c}", corners=square, angle_deg=0.0, sides=kinds)
+            )
+            fits.append((np.array([[1.0, 0.0, c * size], [0.0, 1.0, r * size]]), 30))
+    monkeypatch.setattr(reference.workers, "in_workers", lambda *args: fits)
+    synth.puzzle_dir(tmp_path)
+    pz = replace(puzzle.load(tmp_path), rows=rows, cols=cols)
+    picture = np.random.default_rng(1).integers(0, 255, (300, 300, 3), np.uint8)
+
+    loc = reference.locate(pz, all_sides, picture)
+    assert all(p.cell == tuple(map(int, pid.split("-"))) for pid, p in loc.placements.items())
+    with pytest.raises(reference.LocateError, match=f"shows {rows} x {cols} .* swap"):
+        reference.locate(replace(pz, rows=cols, cols=rows), all_sides, picture)

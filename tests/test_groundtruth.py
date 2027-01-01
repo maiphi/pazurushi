@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import synth
 
-from pazurushi import groundtruth, puzzle, segment, sides
+from pazurushi import board, groundtruth, puzzle, segment, sides
 
 ROWS, COLS, CELL, MARGIN = synth.ROWS, synth.COLS, synth.CELL, synth.MARGIN
 
@@ -103,3 +103,30 @@ def test_repair_puts_misplaced_pieces_on_the_empty_cells(tmp_path: Path) -> None
     # Both pieces have the same shape here, so only the set of positions is determined.
     found = sorted(tuple(np.round(p.position)) for p in repaired.values())
     np.testing.assert_allclose(found, sorted(tuple(truth[p]) for p in suspects), atol=2)
+
+
+def test_partners_are_known_from_both_sides() -> None:
+    solution = groundtruth.Solution({}, [("A", 1, "B", 3)], {}, [])
+    assert solution.partners() == {"A/1": "B/3", "B/3": "A/1"}
+
+
+def test_an_assembled_scan_may_lie_on_its_side(tmp_path: Path) -> None:
+    synth.puzzle_dir(tmp_path)
+    pz = puzzle.load(tmp_path)
+    scan = segment.read_scan(pz.scans[0])
+    result = segment.segment_scan(scan, "T1", segment.SegmentParams())
+    segment.save(pz, [result], {"T1": scan})
+    pieces = segment.load(pz)
+    all_sides = [sides.analyze_piece(p, sides.SidesParams()) for p in pieces]
+    empty = board.Board.create(board.Frame(pz.rows, pz.cols), all_sides, [])
+    upright = cv2.imread(str(pz.ground_truth_dir / "assembled.png"))
+
+    def layout(picture: np.ndarray) -> board.Board:
+        params = groundtruth.GroundTruthParams()
+        solution = groundtruth.solve(pz, pieces, all_sides, picture, params)
+        return groundtruth.truth_board(empty, solution)
+
+    turned = layout(cv2.rotate(upright, cv2.ROTATE_90_COUNTERCLOCKWISE))
+    assert turned.frame == empty.frame
+    assert len(turned.cells) == ROWS * COLS
+    assert turned.cells == layout(upright).cells

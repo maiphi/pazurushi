@@ -390,18 +390,22 @@ class BackgroundResolver:
             # Not forked: OpenCV's and the GUI's threads may be running already.
             context = multiprocessing.get_context("spawn")
             self._connection, remote = context.Pipe()
-            self._process = context.Process(target=_serve, args=(remote, self._args), daemon=True)
-            self._process.start()
-            # Only the child holds this end now: if it dies, ``recv`` fails instead of waiting.
-            remote.close()
+            process = context.Process(target=_serve, args=(remote, self._args), daemon=True)
+            try:
+                process.start()
+            finally:
+                # Only the child holds this end now: if it dies, ``recv`` fails instead of waiting.
+                remote.close()
+            self._process = process
 
     def _ask(self, request: Request) -> Update:
-        self._start()
         try:
+            self._start()
             self._connection.send(request)
             answer = self._connection.recv()
         except (EOFError, OSError):
-            self._process.join()
+            if self._process is not None:
+                self._process.join()
             raise SessionError(
                 "its process ended unexpectedly, the next decision starts it again"
             ) from None
