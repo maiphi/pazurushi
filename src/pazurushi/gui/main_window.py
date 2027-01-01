@@ -21,7 +21,7 @@ from pazurushi.board import STEP, Cell, Placement
 from pazurushi.gui.board_view import BoardView
 from pazurushi.gui.pixmaps import PiecePixmaps
 from pazurushi.gui.tray_view import TrayView
-from pazurushi.session import InvalidMove, Workspace
+from pazurushi.session import InvalidMove, SessionError, Workspace
 
 MESSAGE_MS = 6000
 ICON_PX = 96
@@ -206,7 +206,7 @@ class MainWindow(QMainWindow):
         except InvalidMove as e:
             self.statusBar().showMessage(f"Not possible: {e}", MESSAGE_MS)
             return False
-        except OSError as e:
+        except (OSError, SessionError) as e:
             self.statusBar().showMessage(f"Session file cannot be written: {e}")
             return False
         self._failed = False

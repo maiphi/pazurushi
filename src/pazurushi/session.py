@@ -9,7 +9,7 @@ decision is a hard constraint for the solver:
 - ``remove``: takes back that a piece is confirmed, without rejecting it.
 - ``undo``: takes back the last decision that still counts.
 
-The decisions are appended to ``session.jsonl`` in the puzzle directory, one line per action, and
+The decisions are appended to ``session.jsonl`` in the puzzle directory (``EventLog``), and
 the state is the result of replaying them. The file lies outside ``work/`` because everything there
 can be recomputed at any time, and it keeps rejected placements as labels.
 
@@ -19,6 +19,7 @@ Alternatives for single cells come at once from a search on the confirmed pieces
 (``Session.alternatives``).
 """
 
+import contextlib
 import json
 import math
 import multiprocessing
@@ -178,9 +179,19 @@ def _unknown(before: dict, now: dict) -> dict:
     for tray, scan in now.items():
         known = before.get(tray, {"pieces": {}})["pieces"]
         new = {p: at for p, at in scan["pieces"].items() if p not in known or p in changed}
-        if new:
+        if new or (scan["scan"] and not before[tray]["scan"]):  # its fingerprint is new
             out[tray] = {"scan": scan["scan"], "pieces": new}
     return out
+
+
+def _check_places(places: dict) -> None:
+    """Raise if this is not what ``places`` returns."""
+    for scan in places.values():
+        if not isinstance(scan["scan"], str):
+            raise ValueError("invalid fingerprint of a scan")
+        for at in scan["pieces"].values():
+            if len([float(v) for v in at]) != 4:
+                raise ValueError("the place of a piece needs 4 numbers")
 
 
 class EventLog:
@@ -201,7 +212,11 @@ class EventLog:
             self._open()
 
     def _open(self) -> None:
-        file = self.path.open("r+b")
+        # Without a buffer: what could not be written must not follow later.
+        try:
+            file = self.path.open("r+b", buffering=0)
+        except OSError as e:
+            raise SessionError(f"cannot open {self.path}: {e.strerror}") from None
         try:
             filelock.lock(file)
         except OSError:
@@ -210,7 +225,7 @@ class EventLog:
         self._file = file
         try:
             self._read()
-        except SessionError:
+        except (SessionError, OSError):
             self.close()
             raise
 
@@ -227,10 +242,9 @@ class EventLog:
                     self._learn(doc["pieces"])
                 else:
                     self.events.append(Event.from_dict(doc))
-            except (ValueError, KeyError, TypeError, IndexError) as e:
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
                 raise SessionError(f"{self.path}:{number}: {e}") from None
-        used = {p.piece for event in self.events for _, p in event.items}
-        moved = _moved(self._places, self.pieces, used) if self.pieces else []
+        moved = _moved(self._places, self.pieces, self._used()) if self.pieces else []
         if moved:
             raise SessionError(
                 f"{self.path}: {len(moved)} pieces are not those of this session any more, e.g. "
@@ -255,11 +269,16 @@ class EventLog:
                 f"made for a grid of {doc['rows']} x {doc['cols']}, not {size[0]} x {size[1]}"
             )
         self._places = doc.get("pieces", {})  # not in files of older versions
+        _check_places(self._places)
+
+    def _used(self) -> set[str]:
+        return {p.piece for event in self.events for _, p in event.items}
 
     def _learn(self, places: dict) -> None:
+        _check_places(places)
         for tray, scan in places.items():
             stored = self._places.setdefault(tray, {"scan": "", "pieces": {}})
-            stored["scan"] = scan["scan"]
+            stored["scan"] = scan["scan"] or stored["scan"]
             stored["pieces"] |= scan["pieces"]
 
     def _write_header(self) -> None:
@@ -267,17 +286,49 @@ class EventLog:
         self._write({"version": FORMAT_VERSION, **size, "pieces": self.pieces})
 
     def _write(self, doc: dict) -> None:
-        self._file.write(json.dumps(doc).encode() + b"\n")
-        self._file.flush()
-        os.fsync(self._file.fileno())
+        """Writes the whole line or nothing."""
+        start = self._file.tell()
+        data = json.dumps(doc).encode() + b"\n"
+        try:
+            while data:
+                data = data[self._file.write(data) :]
+            os.fsync(self._file.fileno())
+        except OSError:
+            # If this fails as well, the next line replaces the rest of this one.
+            self._file.seek(start)
+            with contextlib.suppress(OSError):
+                self._file.truncate(start)
+            raise
+
+    def _record(self) -> None:
+        if self._unrecorded:
+            self._write({"action": PIECES, "pieces": self._unrecorded})
+            self._learn(self._unrecorded)
+            self._unrecorded = {}
+
+    def guard(self) -> None:
+        """Store the places of pieces that are in use without one, as in files of older versions.
+        Only when nothing in the session contradicts them."""
+        used = self._used()
+        for tray, scan in self._unrecorded.items():
+            known = self._places.get(tray, {"scan": "", "pieces": {}})
+            if used & scan["pieces"].keys() or (
+                not known["scan"] and used & known["pieces"].keys()
+            ):
+                # Otherwise before the next event.
+                with contextlib.suppress(OSError):
+                    self._record()
+                return
 
     def append(self, event: Event) -> None:
         if self._file is None:
             self.path.touch(exist_ok=False)
-            self._open()
-        if self._unrecorded:
-            self._write({"action": PIECES, "pieces": self._unrecorded})
-            self._unrecorded = {}
+            try:
+                self._open()
+            except OSError:
+                self.path.unlink()
+                raise
+        self._record()
         self._write(event.to_dict())
         self.events.append(event)
 
@@ -485,6 +536,7 @@ class Session:
                 f"{log.path}: the confirmed pieces contradict each other, probably because the "
                 f"pieces are numbered differently now: {e}"
             ) from None
+        log.guard()
         self._solution = list(steps)
         # Results of the resolver with the decisions they are for, each with more than the one
         # before.

@@ -264,6 +264,22 @@ def test_tray_shows_the_wanted_piece(open_window) -> None:
     assert window.board.selection == {(1, 2)}
 
 
+def test_a_decision_that_cannot_be_written_is_reported(open_window, monkeypatch) -> None:
+    window = open_window()
+
+    def full(_):
+        raise OSError("No space left on device")
+
+    window.board.select({(0, 0)})
+    monkeypatch.setattr(session.os, "fsync", full)
+    window.confirm()
+    assert "cannot be written: No space" in window.statusBar().currentMessage()
+    assert not window.session.confirmed
+    monkeypatch.undo()
+    window.confirm()
+    assert window.session.confirmed.keys() == {(0, 0)}
+
+
 def test_failing_solver_is_reported_once(open_window) -> None:
     window = open_window()
     window.session.request = lambda: None  # not a request: the other process raises

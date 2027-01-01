@@ -100,6 +100,32 @@ def test_cut_off_line_is_dropped(tmp_path) -> None:
     assert setup.open().confirmed.keys() == {(0, 0), (0, 1)}
 
 
+def test_a_decision_that_cannot_be_written_never_was(tmp_path, monkeypatch) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+
+    def confirm_on_a_full_disk(cell) -> None:
+        with monkeypatch.context() as m:
+
+            def full(_):
+                raise OSError("No space left on device")
+
+            m.setattr(session.os, "fsync", full)
+            with pytest.raises(OSError, match="No space"):
+                s.confirm([cell])
+
+    confirm_on_a_full_disk((0, 0))
+    assert not setup.path.exists() and not s.confirmed
+    s.confirm([(0, 0)])
+    s.confirm([(0, 1)])
+    confirm_on_a_full_disk((0, 2))
+    assert s.confirmed.keys() == {(0, 0), (0, 1)}
+    s.undo()
+    s.close()
+    assert [doc.get("action") for doc in setup.lines()] == [None, "confirm", "confirm", "undo"]
+    assert setup.open().confirmed.keys() == {(0, 0)}
+
+
 def test_unusable_files_are_refused(tmp_path) -> None:
     setup = Setup(tmp_path)
     s = setup.open()
@@ -112,6 +138,11 @@ def test_unusable_files_are_refused(tmp_path) -> None:
         (good.replace('"rows": 5', '"rows": 6'), "grid"),
         (good.replace("confirm", "conform"), ":2: unknown action"),
         (good.replace(setup.truth[0, 0].piece, "nobody"), "unknown pieces: nobody"),
+        (good + '{"action": "pieces", "pieces": []}\n', ":3: "),
+        (
+            good + '{"action": "pieces", "pieces": {"T": {"scan": "", "pieces": {"A": [1]}}}}\n',
+            ":3: ",
+        ),
     ):
         setup.path.write_text(bad)
         with pytest.raises(session.SessionError, match=message):
@@ -400,3 +431,33 @@ def test_an_old_session_is_guarded_from_the_next_decision_on(tmp_path) -> None:
     log.close()
     with pytest.raises(session.SessionError, match="2 pieces"):
         session.EventLog(setup.path, setup.frame, {"T": {**known["T"], "scan": "b"}})
+
+
+def test_opening_an_old_session_guards_the_pieces_in_use(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    used, unused = (setup.truth[cell].piece for cell in ((0, 0), (0, 1)))
+    s = setup.open()  # without places
+    s.confirm([(0, 0)])
+    s.close()
+
+    def look(scan: str) -> int:
+        at = {used: [0, 0, 0, 9], unused: [50, 0, 50, 9]}
+        known = {"T": {"scan": scan, "pieces": at}}
+        log = session.EventLog(setup.path, setup.frame, known)
+        board = bd.Board(setup.frame, setup.kinds, bd.PairTable(setup.scores))
+        session.Session(board, setup.steps, log, setup.sides).close()
+        return len(setup.lines())
+
+    assert look("") == 3
+    assert look("") == 3  # once is enough
+    assert look("a") == 4  # now the scan is known as well
+    assert look("a") == 4
+    with pytest.raises(session.SessionError, match=f"1 pieces .* {used}"):
+        look("b")
+
+
+def test_a_file_that_cannot_be_opened_is_reported(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    setup.path.mkdir()  # fails for every user, unlike missing permissions
+    with pytest.raises(session.SessionError, match="cannot open"):
+        setup.open()
