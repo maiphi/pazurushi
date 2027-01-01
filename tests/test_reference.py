@@ -1,5 +1,6 @@
 import math
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -149,6 +150,7 @@ def test_fits_are_stored_with_the_locations(tmp_path: Path) -> None:
     from pazurushi import board as bd
 
     pz, all_sides, assembled, truth = _assembled_puzzle(tmp_path)
+    pz = replace(pz, reference=pz.ground_truth_dir / "assembled.png")
     loc = reference.locate(pz, all_sides, assembled)
     frame = bd.Frame(pz.rows, pz.cols)
     reference.save(pz, loc)

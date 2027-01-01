@@ -124,6 +124,24 @@ def test_init_names_the_formats(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert "PNG, TIF, TIFF" in capsys.readouterr().err
 
 
+def test_a_file_that_is_no_picture_is_named(
+    puzzle_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scan = puzzle_dir / "scans" / "T001.png"
+    scan.write_text("no picture")
+    for command in ("init", "info"):
+        assert main([command, str(puzzle_dir)]) == 1
+        assert f"cannot read image {scan}" in capsys.readouterr().err
+        write_toml(puzzle_dir, BASE)
+
+
+def test_toml_must_be_utf8(puzzle_dir: Path) -> None:
+    text = BASE.replace("test", "Straße")
+    (puzzle_dir / puzzle.PUZZLE_FILE).write_bytes(text.encode("latin-1"))
+    with pytest.raises(puzzle.PuzzleError, match="UTF-8"):
+        puzzle.load(puzzle_dir)
+
+
 def test_load_wrong_type(puzzle_dir: Path) -> None:
     write_toml(puzzle_dir, BASE.replace("piece_count = 24", 'piece_count = "24"'))
     with pytest.raises(puzzle.PuzzleError, match="wrong type"):

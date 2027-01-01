@@ -541,7 +541,7 @@ def _is_crop(path: Path, entry: dict) -> bool:
         return False
     try:
         info = images_mod.image_info(path)
-    except OSError:
+    except PuzzleError:
         return False
     return info.mode == "RGBA" and (info.width, info.height) == tuple(entry["bbox"][2:])
 

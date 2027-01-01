@@ -29,8 +29,6 @@ Additional filters:
 * Coarse alignment: with few points and for all blanks of a tab at once, in two passes (very few
   points and iterations for all pairs, more for the best of them); only the best pairs of every
   side are aligned exactly.
-* Features: a compact shape descriptor (chord length, depth, widths and centres at several
-  heights of the tab-like profile) for a cheap pre-selection in large puzzles.
 """
 
 import math

@@ -95,6 +95,25 @@ def test_another_picture_needs_locate(copy, capsys) -> None:
     assert "pieces located" not in capsys.readouterr().out
 
 
+def test_new_places_need_only_solve(copy, capsys) -> None:
+    path = copy / "reference.png"
+    cv2.imwrite(str(path), cv2.imread(str(path))[2:, 2:])
+    run(copy, "locate")
+    with pytest.raises(PuzzleError, match="different work/reference.json: run 'pazurushi solve'"):
+        session.open_workspace(puzzle.load(copy))
+    run(copy, "solve")
+    session.open_workspace(puzzle.load(copy)).session.close()
+
+
+def test_places_are_not_used_without_the_reference(copy, capsys) -> None:
+    toml = copy / puzzle.PUZZLE_FILE
+    lines = toml.read_text().splitlines()
+    toml.write_text("\n".join(x for x in lines if not x.startswith("reference")))
+    capsys.readouterr()
+    run(copy, "solve")
+    assert "pieces located" not in capsys.readouterr().out
+
+
 def test_a_damaged_scan_is_reported(tmp_path, capsys) -> None:
     synth.puzzle_dir(tmp_path)
     scan = puzzle.load(tmp_path).scans[0].path

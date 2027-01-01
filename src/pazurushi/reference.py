@@ -934,13 +934,13 @@ def save(puzzle: Puzzle, loc: Localization) -> Path:
 
 
 def _load(puzzle: Puzzle) -> dict | None:
-    """The stored document, None without one."""
+    """The stored document, None without one or if the puzzle has no reference image any more."""
     path = puzzle.work_dir / REFERENCE_FILE
-    if not path.exists():
+    if puzzle.reference is None or not path.exists():
         return None
     doc = store.read_json(path, "locate", (FORMAT_VERSION,))
     store.check(puzzle, path, doc)
-    if puzzle.reference and not store.is_input(puzzle, doc, puzzle.reference):
+    if not store.is_input(puzzle, doc, puzzle.reference):
         raise PuzzleError(f"{path} was made from another image: run 'pazurushi locate' again")
     return doc
 

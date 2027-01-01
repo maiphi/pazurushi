@@ -22,14 +22,17 @@ class ImageInfo:
 
 def image_info(path: Path) -> ImageInfo:
     """Read size, mode and embedded resolution without decoding the pixel data."""
-    with Image.open(path) as img:
-        dpi = img.info.get("dpi")
-        return ImageInfo(
-            width=img.width,
-            height=img.height,
-            mode=img.mode,
-            dpi=(float(dpi[0]), float(dpi[1])) if dpi else None,
-        )
+    try:
+        with Image.open(path) as img:
+            dpi = img.info.get("dpi")
+            return ImageInfo(
+                width=img.width,
+                height=img.height,
+                mode=img.mode,
+                dpi=(float(dpi[0]), float(dpi[1])) if dpi else None,
+            )
+    except OSError:
+        raise PuzzleError(f"cannot read image {path}") from None
 
 
 def write(path: Path, img, made_by: str | None = None) -> None:

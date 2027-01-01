@@ -349,9 +349,10 @@ def solve(pz: Puzzle, options: SolveOptions | None = None, say: Say = silent) ->
     made_from = [
         pz.pieces_dir / segment.PIECES_FILE,
         pz.pieces_dir / sides.SIDES_FILE,
-        *([pz.work_dir / reference.REFERENCE_FILE] if options.reference else []),
         pz.work_dir / geometry.MATCHES_FILE,
         pz.work_dir / calibrate.SCORES_FILE,
+        # Last, because the matches and scores do not depend on it (``store.check``).
+        *([pz.work_dir / reference.REFERENCE_FILE] if prior is not None else []),
     ]
     solver.save(pz, result, labels, made_from)
     return Solved(result, b, all_sides, scores, labels, params, built, elapsed)

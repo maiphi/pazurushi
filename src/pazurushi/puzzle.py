@@ -132,6 +132,8 @@ def load(root: Path) -> Puzzle:
         raise PuzzleError(f"{toml_path} not found (create it with 'pazurushi init')") from None
     except tomllib.TOMLDecodeError as e:
         raise PuzzleError(f"{toml_path}: {e}") from None
+    except UnicodeDecodeError:
+        raise PuzzleError(f"{toml_path} is not saved as UTF-8") from None
 
     def get(key: str, kind: type | tuple[type, ...], required: bool = True):
         value = data.get(key)
