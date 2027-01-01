@@ -32,18 +32,24 @@ STEPS = {
 }
 
 
-def _write(path: Path, write) -> None:
-    """The file appears only when it is complete; a symlink is replaced, not followed."""
+def replace_file(path: Path, write) -> None:
+    """``write(f)`` fills the file, which appears only when it is complete; a symlink is replaced,
+    not followed."""
     part = path.with_name(f".{path.name}.part")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with part.open("wb") as f:
             write(f)
         part.replace(path)
-    except OSError as e:
-        raise PuzzleError(f"cannot write {path}: {e}") from None
     finally:
         part.unlink(missing_ok=True)
+
+
+def _write(path: Path, write) -> None:
+    try:
+        replace_file(path, write)
+    except OSError as e:
+        raise PuzzleError(f"cannot write {path}: {e}") from None
 
 
 def write_json(path: Path, doc: dict, indent: int | None = None) -> None:

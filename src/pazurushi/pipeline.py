@@ -71,7 +71,7 @@ class Scored:
 
 
 def score(pz: Puzzle, options: ScoreOptions | None = None, say: Say = silent) -> Scored:
-    """Compare the colours of all matched pairs, fit the model and write scores and model."""
+    """Compare the colours of all matched pairs, fit the model and write both."""
     options = options or ScoreOptions()
     features = options.features
     pieces = segment.load(pz)
@@ -124,17 +124,11 @@ def score(pz: Puzzle, options: ScoreOptions | None = None, say: Say = silent) ->
     loop_params = loops.LoopParams(rounds=pz.matching.loops)
     tab_numbers, blank_numbers = index.of(tabs), index.of(blanks)
     learned = None
-    model_path = pz.work_dir / calibrate.MODEL_FILE
-    # model.json always belongs to scores.json: solve recalibrates with its features.
     if options.truth:
         if not has_truth:
             raise PuzzleError("--truth needs ground truth")
         model = calibrate.fit(x, y, features, options.reg)
-        calibrate.save_model(model_path, model)
-        say(
-            f"model     fitted on {model.positives} true / {model.negatives} wrong pairs "
-            f"-> {model_path}"
-        )
+        say(f"model     fitted on {model.positives} true / {model.negatives} wrong pairs")
     else:
         result = calibrate.self_calibrate(
             x, tabs, blanks, features, options.reg, options.margin, truth=y if has_truth else None
@@ -171,8 +165,7 @@ def score(pz: Puzzle, options: ScoreOptions | None = None, say: Say = silent) ->
                 s.profile = float(v)
             counts = " -> ".join(str(n) for n in learned.seams)
             say(f"learned   profile of the seams from {counts} certain ones")
-        calibrate.save_model(model_path, model)
-        say(f"model     self-calibrated -> {model_path}")
+        say("model     self-calibrated")
     weights = ", ".join(f"{f} {w:.2f}" for f, w in zip(model.features, model.weights, strict=True))
     say(f"model     weights (standardized log inputs): {weights}, bias {model.bias:.2f}")
     if not pz.matching.loops:
@@ -244,7 +237,7 @@ class Solved:
     board: board.Board  # empty, with frame, scores and prior
     sides: Sides
     scores: list[calibrate.PairScore]
-    labels: str  # what the model was fitted on
+    model: calibrate.Model  # the scores are from
     params: solver.SolverParams
     islands: islands.Built | None  # None: switched off
     elapsed: float  # seconds
@@ -264,8 +257,7 @@ def solve(pz: Puzzle, options: SolveOptions | None = None, say: Say = silent) ->
     """Assemble the puzzle and write the solution."""
     options = options or SolveOptions()
     all_sides = sides.load(pz)
-    scores = calibrate.load_scores(pz)
-    labels = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE).labels
+    scores, model = calibrate.load_scores(pz)
     frames = board.possible_frames(pz, all_sides)
     frame = frames[0]
     if not pz.rows:
@@ -319,7 +311,6 @@ def solve(pz: Puzzle, options: SolveOptions | None = None, say: Say = silent) ->
         result = solver.solve_from(b, built.placements, built.shift, around)
         result = replace(result, margin=plain)
     elif plain:
-        model = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE)
 
         def report(core, ranked) -> None:
             say(
@@ -354,8 +345,8 @@ def solve(pz: Puzzle, options: SolveOptions | None = None, say: Say = silent) ->
         # Last, because the matches and scores do not depend on it (``store.check``).
         *([pz.work_dir / reference.REFERENCE_FILE] if prior is not None else []),
     ]
-    solver.save(pz, result, labels, made_from)
-    return Solved(result, b, all_sides, scores, labels, params, built, elapsed)
+    solver.save(pz, result, model.labels, made_from)
+    return Solved(result, b, all_sides, scores, model, params, built, elapsed)
 
 
 def straightness(pz, pieces, all_sides, b, seams):

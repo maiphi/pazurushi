@@ -35,7 +35,6 @@ from pazurushi.segment import PIECES_FILE
 from pazurushi.sides import SIDES_FILE
 
 SCORES_FILE = "scores.json"
-MODEL_FILE = "model.json"
 # 2: geometry score in mm, 3: learned profile and loops, one list per field
 FORMAT_VERSION = 3
 
@@ -618,15 +617,6 @@ def calibration_table(
 # --- persistence -----------------------------------------------------------------------------
 
 
-def save_model(path, model: Model) -> None:
-    store.write_json(path, {"version": FORMAT_VERSION, **model.to_dict()}, indent=1)
-
-
-def load_model(path) -> Model:
-    doc = store.read_json(path, "score", (FORMAT_VERSION,))
-    return Model.from_dict(doc)
-
-
 def save_scores(puzzle: Puzzle, scores: list[PairScore], model: Model) -> None:
     made_from = store.inputs(
         puzzle,
@@ -643,8 +633,9 @@ def save_scores(puzzle: Puzzle, scores: list[PairScore], model: Model) -> None:
     store.write_json(puzzle.work_dir / SCORES_FILE, doc)
 
 
-def load_scores(puzzle: Puzzle) -> list[PairScore]:
+def load_scores(puzzle: Puzzle) -> tuple[list[PairScore], Model]:
+    """The scores, and the model they are from."""
     path = puzzle.work_dir / SCORES_FILE
     doc = store.read_json(path, "score", (FORMAT_VERSION,))
     store.check(puzzle, path, doc)
-    return from_columns(doc["scores"], PairScore)
+    return from_columns(doc["scores"], PairScore), Model.from_dict(doc["model"])

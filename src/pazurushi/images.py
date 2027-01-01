@@ -1,5 +1,6 @@
 """Image file helpers."""
 
+import io
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,25 +39,29 @@ def image_info(path: Path) -> ImageInfo:
 def write(path: Path, img, made_by: str | None = None) -> None:
     """Write an image, or raise ``PuzzleError``. The file appears only when it is complete; a
     symlink is replaced, not followed. ``made_by`` marks a PNG as the result of that command."""
-    # Imported here so that light commands do not pay for loading OpenCV.
+    # Imported here so that light commands do not pay for loading OpenCV and NumPy.
     import cv2
 
-    part = path.with_name(f".{path.stem}.part{path.suffix}")
+    from pazurushi import store
+
+    # Encoded in memory, because ``cv2.imwrite`` does not notice a full disk with small images.
+    if made_by is None:
+        encoded, buffer = cv2.imencode(path.suffix, img)
+        if not encoded:
+            raise PuzzleError(f"cannot write image {path}")
+        data = buffer.data
+    else:
+        info = PngInfo()
+        info.add_text(MADE_BY, made_by)
+        order = cv2.COLOR_BGRA2RGBA if img.shape[2] == 4 else cv2.COLOR_BGR2RGB
+        file = io.BytesIO()
+        rgb = Image.fromarray(cv2.cvtColor(img, order))
+        rgb.save(file, format="PNG", pnginfo=info, compress_level=1)
+        data = file.getbuffer()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if made_by is None:
-            if not cv2.imwrite(str(part), img):
-                raise PuzzleError(f"cannot write image {path}")
-        else:
-            info = PngInfo()
-            info.add_text(MADE_BY, made_by)
-            order = cv2.COLOR_BGRA2RGBA if img.shape[2] == 4 else cv2.COLOR_BGR2RGB
-            Image.fromarray(cv2.cvtColor(img, order)).save(part, pnginfo=info, compress_level=1)
-        part.replace(path)
+        store.replace_file(path, lambda f: f.write(data))
     except OSError as e:
         raise PuzzleError(f"cannot write image {path}: {e}") from None
-    finally:
-        part.unlink(missing_ok=True)
 
 
 def made_by(path: Path) -> str | None:

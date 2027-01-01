@@ -664,7 +664,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
     confident = int((conf >= args.threshold).sum())
     print(
         f"solved    {len(result.board.cells)}/{b.frame.rows * b.frame.cols} cells "
-        f"({result.method}, {done.labels} LLR) "
+        f"({result.method}, {done.model.labels} LLR) "
         f"in {done.elapsed:.1f} s, total llr {result.board.total_llr():.1f}; "
         f"{confident}/{len(conf)} placements with confidence >= {args.threshold:g}"
     )
@@ -697,7 +697,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
             start = time.perf_counter()
             recalibrate = None
             if not args.no_recalibrate:
-                model = calibrate.load_model(pz.work_dir / calibrate.MODEL_FILE)
+                model = done.model
                 recalibrate = calibrate.Recalibrator(done.scores, model.features, model.reg)
             a = solver.assist(b, truth, done.params, args.threshold, recalibrate, 5)
             elapsed = time.perf_counter() - start

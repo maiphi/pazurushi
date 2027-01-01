@@ -35,15 +35,13 @@ def test_unknown_feature_is_rejected_by_the_command_line(
 
 def test_score_with_geometry_only(matched_dir: Path) -> None:
     pz = puzzle.load(matched_dir)
-    model_path = pz.work_dir / calibrate.MODEL_FILE
     assert main(["score", "--truth", str(matched_dir)]) == 0
-    assert calibrate.load_model(model_path).features == calibrate.DEFAULT_FEATURES
+    assert calibrate.load_scores(pz)[1].features == calibrate.DEFAULT_FEATURES
 
     assert main(["score", "--truth", "--features", "geo", str(matched_dir)]) == 0
-    model = calibrate.load_model(model_path)
+    scores, model = calibrate.load_scores(pz)
     assert model.features == ("geo",)
     # The LLR follows from the geometry score alone.
-    scores = calibrate.load_scores(pz)
     expected = model.llr(np.array([[s.geo] for s in scores]))
     # The file has rounded numbers.
     np.testing.assert_allclose([s.llr for s in scores], expected, atol=1e-3)

@@ -1,4 +1,4 @@
-from pathlib import Path
+import json
 
 import numpy as np
 
@@ -55,7 +55,7 @@ def test_soft_labels_equal_duplicated_samples() -> None:
     assert abs(b_soft - b_dup) < 1e-6
 
 
-def test_cross_validation_and_model_roundtrip(tmp_path: Path) -> None:
+def test_cross_validation_and_model_roundtrip() -> None:
     rng = np.random.default_rng(3)
     x, y = gaussian_data(rng, 50, 500)
     groups = np.arange(len(y)) % 5
@@ -64,9 +64,7 @@ def test_cross_validation_and_model_roundtrip(tmp_path: Path) -> None:
     assert llr[y == 1].mean() > llr[y == 0].mean() + 2
 
     model = calibrate.fit(x, y, ("a", "b"))
-    path = tmp_path / "model.json"
-    calibrate.save_model(path, model)
-    loaded = calibrate.load_model(path)
+    loaded = calibrate.Model.from_dict(json.loads(json.dumps(model.to_dict())))
     np.testing.assert_allclose(loaded.llr(x), model.llr(x))
     assert loaded.features == ("a", "b")
 

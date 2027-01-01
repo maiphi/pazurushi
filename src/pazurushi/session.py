@@ -809,8 +809,7 @@ def open_workspace(puzzle: Puzzle, use_reference: bool = True) -> Workspace:
     """Load the results of all phases and continue the session of the puzzle, if there is one."""
     pieces = segment.load(puzzle)
     all_sides = sides.load(puzzle)
-    scores = calibrate.load_scores(puzzle)
-    model = calibrate.load_model(puzzle.work_dir / calibrate.MODEL_FILE)
+    scores, model = calibrate.load_scores(puzzle)
     stored = solver.load(puzzle)
     frame, steps = stored.frame, stored.steps
     prior = reference.load_prior(puzzle, frame) if use_reference else None
