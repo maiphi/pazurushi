@@ -381,7 +381,8 @@ class MainWindow(QMainWindow):
         except Exception as e:  # any failure in the other process
             # Not repeated before the next decision: the same request would fail again.
             self._failed = True
-            self.solver_state.setText(f"solver failed: {type(e).__name__}: {e}")
+            reason = str(e) if isinstance(e, SessionError) else f"{type(e).__name__}: {e}"
+            self.solver_state.setText(f"solver failed: {reason}")
             return
         accepted = self.session.accept(update)
         self._changed(keep_preview=True)

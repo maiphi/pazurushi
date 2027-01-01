@@ -2,7 +2,9 @@
 
 import argparse
 import glob
+import math
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from pazurushi import images as images_mod
@@ -308,7 +310,12 @@ def cmd_reference(args: argparse.Namespace) -> int:
     from pazurushi import box, mosaic
 
     out = args.puzzle_dir / "reference.png"
-    paths = sorted(p for p in args.puzzle_dir.glob(args.scans) if p != out)
+    try:
+        paths = sorted(p for p in args.puzzle_dir.glob(args.scans) if p != out)
+    except (NotImplementedError, ValueError):
+        raise puzzle.PuzzleError(
+            f"--scans '{args.scans}' must be a path relative to {args.puzzle_dir}"
+        ) from None
     if not paths:
         raise puzzle.PuzzleError(f"no scan matches {args.puzzle_dir / args.scans}")
     if out.exists() and not args.force:
@@ -649,9 +656,11 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
     import numpy as np
 
-    from pazurushi import assemble, calibrate, groundtruth, pipeline, segment, solver
+    from pazurushi import assemble, calibrate, groundtruth, pipeline, segment, sides, solver
 
     pz = puzzle.load(args.puzzle_dir)
+    if args.simulate_user and groundtruth.for_evaluation(pz, sides.load(pz), print) is None:
+        raise puzzle.PuzzleError("--simulate-user needs ground truth")
     options = pipeline.SolveOptions(not args.no_reference, not args.no_islands, args.method)
     done = pipeline.solve(pz, options, print)
     result, b = done.result, done.board
@@ -707,9 +716,6 @@ def cmd_solve(args: argparse.Namespace) -> int:
                 "assist",
                 "confidence -> right at first try",
             )
-    elif args.simulate_user:
-        print("error: --simulate-user needs ground truth", file=sys.stderr)
-        return 1
     if args.debug:
         path = pz.work_dir / "debug" / "solution.png"
         pieces = segment.load(pz)
@@ -740,6 +746,27 @@ def cmd_gui(args: argparse.Namespace) -> int:
     return gui.run(puzzle.load(args.puzzle_dir), not args.no_reference)
 
 
+def number(
+    above: float = -math.inf, below: float = math.inf, least: float = -math.inf
+) -> Callable[[str], float]:
+    """Argument type for a finite number in a range."""
+
+    def parse(text: str) -> float:
+        value = float(text)
+        if not (above < value < below and value >= least):
+            limits = [
+                f"above {above:g}" if math.isfinite(above) else "",
+                f"below {below:g}" if math.isfinite(below) else "",
+                f"at least {least:g}" if math.isfinite(least) else "",
+            ]
+            wanted = " and ".join(limit for limit in limits if limit)
+            raise argparse.ArgumentTypeError(f"{text} is invalid, it must be {wanted}")
+        return value
+
+    parse.__name__ = "number"  # for the message about text that is none
+    return parse
+
+
 def feature_list(text: str) -> tuple[str, ...]:
     from pazurushi import calibrate
 
@@ -755,7 +782,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("init", help="create puzzle.toml from the images in a directory")
     p.add_argument("puzzle_dir", type=Path)
-    p.add_argument("--dpi", type=float, help="scan resolution (default: from image metadata)")
+    p.add_argument(
+        "--dpi", type=number(above=0), help="scan resolution (default: from image metadata)"
+    )
     p.add_argument("--force", action="store_true", help="overwrite an existing puzzle.toml")
     p.set_defaults(func=cmd_init)
 
@@ -779,7 +808,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("puzzle_dir", type=Path)
     p.add_argument(
         "--threshold",
-        type=float,
+        type=number(above=0, below=255),
         help="absolute foreground threshold (default: local background + 10)",
     )
     p.add_argument("--debug", action="store_true", help="write overlay images to pieces/debug/")
@@ -839,7 +868,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="LIST",
         help="comma-separated features: geo, mgc, diff (default: %(default)s)",
     )
-    p.add_argument("--reg", type=float, default=1.0, help="L2 regularization of the model fit")
+    p.add_argument(
+        "--reg", type=number(least=0), default=1.0, help="L2 regularization of the model fit"
+    )
     p.add_argument(
         "--margin",
         type=float,

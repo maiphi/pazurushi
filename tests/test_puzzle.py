@@ -217,3 +217,52 @@ def test_print_edge_needs_the_removal_of_edges(puzzle_dir: Path) -> None:
     write_toml(puzzle_dir, BASE + '[rim]\nedge = "print"\nremove = false\n')
     with pytest.raises(puzzle.PuzzleError, match="no effect"):
         puzzle.load(puzzle_dir)
+
+
+def test_toml_with_a_byte_order_mark(puzzle_dir: Path) -> None:
+    (puzzle_dir / puzzle.PUZZLE_FILE).write_bytes(b"\xef\xbb\xbf" + BASE.encode())
+    assert puzzle.load(puzzle_dir).name == "test"
+
+
+def test_unreadable_toml_is_reported(puzzle_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (puzzle_dir / puzzle.PUZZLE_FILE).mkdir()
+    for path in (puzzle_dir, puzzle_dir / "reference.png"):
+        assert main(["info", str(path)]) == 1
+        assert "error: cannot read" in capsys.readouterr().err
+
+
+def test_the_reference_alone_is_no_scan(puzzle_dir: Path) -> None:
+    write_toml(puzzle_dir, BASE.replace("scans/*.png", "*.png") + 'reference = "reference.png"\n')
+    with pytest.raises(puzzle.PuzzleError, match="no image but the reference"):
+        puzzle.load(puzzle_dir)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        *(f"init --dpi={value}" for value in ("0", "-5", "nan", "inf")),
+        *(f"segment --threshold={value}" for value in ("0", "-5", "nan", "255", "300")),
+        *(f"score --reg={value}" for value in ("-1", "nan", "inf")),
+    ],
+)
+def test_numbers_out_of_range_are_rejected(
+    puzzle_dir: Path, capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    with pytest.raises(SystemExit):
+        main([*option.split(), str(puzzle_dir)])
+    assert "must be" in capsys.readouterr().err
+    assert not (puzzle_dir / puzzle.PUZZLE_FILE).exists()
+
+
+def test_an_option_that_is_no_number(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["init", "--dpi", "high", "."])
+    assert "invalid number value: 'high'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("pattern", ["", "/scans/*.png"])
+def test_reference_needs_a_relative_pattern(
+    puzzle_dir: Path, capsys: pytest.CaptureFixture[str], pattern: str
+) -> None:
+    assert main(["reference", "--scans", pattern, str(puzzle_dir)]) == 1
+    assert "must be a path relative to" in capsys.readouterr().err

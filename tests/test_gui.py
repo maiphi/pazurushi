@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import signal
 import time
 from pathlib import Path
 
@@ -288,3 +289,31 @@ def test_failing_solver_is_reported_once(open_window) -> None:
     assert wait_for(lambda: window._failed)
     assert "solver failed" in window.solver_state.text()
     assert window._running is None
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="cannot hold a process")
+def test_a_lost_solver_process_is_started_again(open_window) -> None:
+    window = open_window()
+    resolver = window._resolver
+
+    def solve() -> None:
+        window._failed = False
+        window.session._outdated = True
+        window._start_solver()
+
+    solve()
+    settle(window)
+    # Between two requests nobody notices it.
+    resolver._process.kill()
+    resolver._process.join()
+    solve()
+    settle(window)
+    # Lost while it works: reported, and the next decision starts it again.
+    os.kill(resolver._process.pid, signal.SIGSTOP)
+    solve()
+    QTest.qWait(200)
+    resolver._process.kill()
+    assert wait_for(lambda: window._failed)
+    assert "ended unexpectedly" in window.solver_state.text()
+    solve()
+    settle(window)

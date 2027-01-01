@@ -203,7 +203,10 @@ def test_another_file_as_reference_needs_locate(copy, capsys) -> None:
 
 def test_simulating_the_user_needs_the_ground_truth(copy, capsys) -> None:
     shutil.rmtree(copy / "ground_truth")
+    solution = copy / "work" / "solution.json"
+    solution.unlink()
     assert "needs ground truth" in error(copy, "solve --simulate-user", capsys)
+    assert not solution.exists()  # noticed before solving
 
 
 @pytest.mark.parametrize("adopted", [False, True])

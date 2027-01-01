@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import pytest
 import synth
+from PIL import Image
 
 from pazurushi import groundtruth, puzzle, reference, segment, sides
 
@@ -353,3 +354,24 @@ def test_weak_fits_have_to_agree_with_the_others(tmp_path: Path, monkeypatch) ->
     loc = reference.locate(pz, all_sides, assembled)
     assert loc.placements[all_sides[0].id].confident
     assert not loc.placements[all_sides[1].id].confident
+
+
+@pytest.mark.parametrize(
+    ("name", "orientation", "shape"),
+    [
+        ("a.png", 1, (40, 60)),
+        ("a.png", 3, (40, 60)),
+        ("a.png", 6, (60, 40)),
+        ("a.tif", 3, (40, 60)),
+    ],
+)
+def test_turned_image_and_its_mask_agree(tmp_path: Path, name, orientation, shape) -> None:
+    image = np.zeros((40, 60, 4), np.uint8)
+    image[:, :20] = 255  # visible on the left only
+    path = tmp_path / name
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    Image.fromarray(image).save(path, exif=exif)
+    bgr, visible = reference.read_image(path)
+    assert bgr.shape[:2] == visible.shape == shape
+    assert np.array_equal(bgr[:, :, 0], visible)

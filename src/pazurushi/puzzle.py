@@ -126,14 +126,16 @@ def load(root: Path) -> Puzzle:
     root = root.resolve()
     toml_path = root / PUZZLE_FILE
     try:
-        with toml_path.open("rb") as f:
-            data = tomllib.load(f)
+        # Some editors on Windows write a byte order mark.
+        data = tomllib.loads(toml_path.read_bytes().decode("utf-8-sig"))
     except FileNotFoundError:
         raise PuzzleError(f"{toml_path} not found (create it with 'pazurushi init')") from None
     except tomllib.TOMLDecodeError as e:
         raise PuzzleError(f"{toml_path}: {e}") from None
     except UnicodeDecodeError:
         raise PuzzleError(f"{toml_path} is not saved as UTF-8") from None
+    except OSError as e:
+        raise PuzzleError(f"cannot read {toml_path}: {e.strerror}") from None
 
     def get(key: str, kind: type | tuple[type, ...], required: bool = True):
         value = data.get(key)
@@ -290,6 +292,8 @@ def _resolve_scans(
         if not matches:
             raise PuzzleError(f"{toml_path}: scan pattern '{pattern}' matches no image")
         paths.extend(p for p in matches if p not in paths and p != exclude)
+    if not paths:
+        raise PuzzleError(f"{toml_path}: 'scans' matches no image but the reference")
 
     scans = tuple(Scan(tray=p.stem, path=p) for p in paths)
     seen: dict[str, Path] = {}

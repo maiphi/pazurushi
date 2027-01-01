@@ -9,6 +9,9 @@ from PIL.PngImagePlugin import PngInfo
 
 from pazurushi.puzzle import PuzzleError
 
+# The limit of Pillow is against pictures from strangers; an A3 scan at 1200 dpi is above it.
+Image.MAX_IMAGE_PIXELS = None
+
 # Text field in PNG files that tells results of a command from pictures of the user.
 MADE_BY = "pazurushi"
 

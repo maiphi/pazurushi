@@ -25,12 +25,14 @@ import math
 import multiprocessing
 import os
 import signal
+import threading
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import numpy as np
@@ -370,22 +372,39 @@ class BackgroundResolver:
     process, so that neither its start nor large messages block the caller."""
 
     def __init__(self, *args):
-        # Not forked: OpenCV's and the GUI's threads may be running already.
-        context = multiprocessing.get_context("spawn")
-        self._connection, self._remote = context.Pipe()
-        self._process = context.Process(target=_serve, args=(self._remote, args), daemon=True)
+        self._args = args
+        self._process: BaseProcess | None = None
+        self._connection: Connection | None = None
+        self._closed = False
+        self._lock = threading.Lock()  # for the process: started in the thread, ended by ``close``
         self._thread = ThreadPoolExecutor(1)
-        self._started = self._thread.submit(self._start)
+        self._thread.submit(self._start)
 
     def _start(self) -> None:
-        self._process.start()
-        # Only the child holds this end now: if it dies, ``recv`` fails instead of waiting.
-        self._remote.close()
+        """Start the process, also again if it was lost, e.g. for lack of memory."""
+        with self._lock:
+            if self._closed or (self._process is not None and self._process.is_alive()):
+                return
+            if self._connection is not None:
+                self._connection.close()
+            # Not forked: OpenCV's and the GUI's threads may be running already.
+            context = multiprocessing.get_context("spawn")
+            self._connection, remote = context.Pipe()
+            self._process = context.Process(target=_serve, args=(remote, self._args), daemon=True)
+            self._process.start()
+            # Only the child holds this end now: if it dies, ``recv`` fails instead of waiting.
+            remote.close()
 
     def _ask(self, request: Request) -> Update:
-        self._started.result()
-        self._connection.send(request)
-        answer = self._connection.recv()
+        self._start()
+        try:
+            self._connection.send(request)
+            answer = self._connection.recv()
+        except (EOFError, OSError):
+            self._process.join()
+            raise SessionError(
+                "its process ended unexpectedly, the next decision starts it again"
+            ) from None
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -395,11 +414,14 @@ class BackgroundResolver:
 
     def close(self) -> None:
         """Stops a running request: its result is not needed any more."""
-        self._started.result()
-        self._process.terminate()
-        self._process.join()
+        with self._lock:
+            self._closed = True
+            if self._process is not None:
+                self._process.terminate()
+                self._process.join()
         self._thread.shutdown(cancel_futures=True)
-        self._connection.close()
+        if self._connection is not None:
+            self._connection.close()
 
 
 # --- orientation -----------------------------------------------------------------------------

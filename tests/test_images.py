@@ -1,5 +1,8 @@
 """Writing image files."""
 
+import struct
+import warnings
+import zlib
 from pathlib import Path
 
 import cv2
@@ -39,3 +42,20 @@ def test_written_images_can_be_read(tmp_path: Path, name: str, made_by: str | No
     read = cv2.imread(str(tmp_path / name))
     assert np.abs(read.astype(int) - image).mean() <= (2 if name == "a.jpg" else 0)
     assert images.made_by(tmp_path / name) == made_by
+
+
+def test_very_large_scans_are_accepted(tmp_path: Path) -> None:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    # A3 at 1200 dpi, without the pixels.
+    path = tmp_path / "scan.png"
+    header = struct.pack(">IIBBBBB", 14031, 19842, 8, 2, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", b""))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        info = images.image_info(path)
+        assert (info.width, info.height) == (14031, 19842)
+        assert images.made_by(path) is None

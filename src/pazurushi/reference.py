@@ -15,7 +15,7 @@ every cell and rotation their flat sides allow, by masked normalized cross-corre
 a probability for all of them (``CellModel``): a piece from an empty sea fits many cells about
 equally. The solver uses the whole distribution, so that a piece whose contour fits next to placed
 ones is rated by how well its motif fits that very cell, and not by where else it might lie.
-Without rows/cols there are no cells; the best correlation anywhere is taken then.
+Without rows/cols in puzzle.toml the grid that the border pieces suggest is used.
 
 Transparent pixels (alpha 0) of the reference mark areas that do not show the motif, such as
 printing on a box lid or a missing corner. No features are taken from them. A cell there gets a
@@ -33,6 +33,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import ExifTags, Image, ImageOps
 
 from pazurushi import board as board_mod
 from pazurushi import groundtruth, images, store, workers
@@ -169,16 +170,26 @@ class Localization:
 # --- reference image -------------------------------------------------------------------------
 
 
+ORIENTATION = ExifTags.Base.Orientation
+
+
 def read_image(path: Path) -> tuple[np.ndarray, np.ndarray | None] | None:
     """Reference as BGR and its visibility mask (255 = shows the motif), None without an alpha
     channel. None if the file cannot be read."""
     image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if image is None:
-        return None
     raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if image is None or raw is None:
+        return None
     if raw.ndim != 3 or raw.shape[2] != 4:
         return image, None
-    return image, (raw[:, :, 3] > 0).astype(np.uint8) * 255
+    visible = (raw[:, :, 3] > 0).astype(np.uint8) * 255
+    with Image.open(path) as file:
+        orientation = file.getexif().get(ORIENTATION, 1) if file.format == "PNG" else 1
+    if orientation != 1:  # OpenCV turned the colours only; in a TIFF it turns both
+        mask = Image.fromarray(visible)
+        mask.getexif()[ORIENTATION] = orientation
+        visible = np.array(ImageOps.exif_transpose(mask))
+    return image, visible
 
 
 # --- features --------------------------------------------------------------------------------
@@ -883,7 +894,7 @@ class Evaluation:
 
 def evaluate(loc: Localization, solution: groundtruth.Solution) -> Evaluation:
     """Cells against ground truth. The assembled scan may lie rotated against the reference: the
-    quarter turn between them is the median angle difference of the placements."""
+    quarter turn between them is the mean angle difference of the placements."""
     diffs = [
         loc.placements[pid].angle_deg - pose.angle_deg
         for pid, pose in solution.poses.items()
