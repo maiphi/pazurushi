@@ -4,6 +4,14 @@
 
 Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
 
+Scan the loose pieces, and pazurushi works out where each one belongs. It puts the puzzle together
+automatically by the outlines of the pieces and the picture on them, with or without a reference image
+of the finished puzzle.
+
+Then it helps you build the real puzzle by hand: it shows which piece goes where, which tray to take it
+from and how to turn it. If a piece does not fit, reject it or put another one there, and the rest of
+the proposed solution is adapted right away.
+
 ## How it works
 
 - **Cutting out the pieces:** outlines with sub-pixel accuracy from the scans (adaptive threshold, marching
@@ -49,8 +57,6 @@ Computer-assisted assembly of large jigsaw puzzles from flatbed scans.
   them, true copies inside the puzzle cannot be told apart, and either way fits.
 - **Missing pieces are allowed:** their cells stay empty instead of being filled with wrong pieces.
 - **Special cases:** plain margins without any picture, and sections of a puzzle that is built in parts.
-- **Building together:** you confirm or reject proposals in a graphical interface, and the solver takes
-  every decision into account.
 
 The rest of this page is the user guide:
 
@@ -75,7 +81,10 @@ The rest of this page is the user guide:
   scans have to be largely free of distortion. Photos are not: perspective and lens change the shapes
   depending on where a piece lies.
 - **Only pieces cut in a grid:** every piece needs four corners, and every side has to be a tab, a blank
-  or straight. Free cuts, wavy lines and pieces whose corners meet in other ways do not work.
+  or straight. Free cuts and pieces whose corners meet in other ways do not work.
+- **No wavy or straight cuts inside the puzzle:** in many puzzles a few pieces are joined by a wavy line
+  instead of a tab and a blank, or by a straight one. Wavy sides are not supported, and a piece with a
+  straight side is always taken for a border piece. Support for both is planned.
 - **The graphical interface only assists you in building the puzzle by hand** for now. One for solving
   a puzzle completely, from the scans on, is planned for the future.
 - **The graphical interface is largely untested.**
