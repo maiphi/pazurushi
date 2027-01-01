@@ -86,8 +86,7 @@ at their output and the pictures of `--debug` and `rim`, and adjust `puzzle.toml
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/), which installs Python 3.13 and the libraries.
-- Linux. macOS and Windows have not been tried. On Windows the graphical interface cannot work yet: it
-  locks its file with a function that only exists on Unix.
+- Linux. macOS and Windows are untested, but should work in principle.
 - Memory and time grow with the number of pieces. Measured from the scans to the solution, on 16 processor
   cores:
 
@@ -387,9 +386,6 @@ itself is in the way of its output, the command stops and names it.
 uv run pytest
 uv run ruff check && uv run ruff format --check
 ```
-
-The tests need no scans. Bug reports and pull requests are welcome. Please do not attach scans or box
-pictures: the pictures on puzzles are usually protected by copyright.
 
 pazurushi is designed and directed by Philipp Maierhöfer. The code was largely written with
 [Claude Code](https://claude.com/claude-code), Anthropic's AI coding agent, and tested on real puzzles.

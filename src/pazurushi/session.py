@@ -19,7 +19,6 @@ Alternatives for single cells come at once from a search on the confirmed pieces
 (``Session.alternatives``).
 """
 
-import fcntl
 import json
 import math
 import multiprocessing
@@ -35,7 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pazurushi import assemble, calibrate, reference, segment, sides, solver
+from pazurushi import assemble, calibrate, filelock, reference, segment, sides, solver
 from pazurushi.board import STEP, Board, Cell, Frame, Placement, Prior, neighbour
 from pazurushi.puzzle import Puzzle, PuzzleError
 from pazurushi.solver import Hypothesis, Step
@@ -186,12 +185,13 @@ class EventLog:
             self._open()
 
     def _open(self) -> None:
-        self._file = self.path.open("r+b")
+        file = self.path.open("r+b")
         try:
-            fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            filelock.lock(file)
         except OSError:
-            self.close()
+            file.close()
             raise SessionError(f"{self.path} is in use by another session") from None
+        self._file = file
         try:
             self._read()
         except SessionError:
@@ -253,6 +253,7 @@ class EventLog:
 
     def close(self) -> None:
         if self._file is not None:
+            filelock.unlock(self._file)
             self._file.close()
             self._file = None
 

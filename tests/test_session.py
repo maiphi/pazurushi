@@ -76,6 +76,16 @@ def test_undo_takes_back_whole_actions_and_is_logged(tmp_path) -> None:
     assert len(setup.lines()) == 6
 
 
+def test_session_file_is_locked_while_it_is_open(tmp_path) -> None:
+    setup = Setup(tmp_path)
+    s = setup.open()
+    s.confirm([(0, 0)])
+    with pytest.raises(session.SessionError, match="in use by another session"):
+        session.EventLog(setup.path, setup.frame)
+    s.close()
+    session.EventLog(setup.path, setup.frame).close()
+
+
 def test_cut_off_line_is_dropped(tmp_path) -> None:
     setup = Setup(tmp_path)
     s = setup.open()
