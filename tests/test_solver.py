@@ -379,7 +379,7 @@ def test_parallel_corner_starts_give_the_same_result(monkeypatch) -> None:
     board = bd.Board(frame, kinds, bd.PairTable(scores))
     serial = solver.solve(board)
     monkeypatch.setattr(solver, "PARALLEL_MIN_PIECES", 1)
-    monkeypatch.setattr(solver.os, "cpu_count", lambda: 6)
+    monkeypatch.setattr(solver.workers, "process_count", lambda: 4)
     parallel = solver.solve(board)
     assert parallel.board.cells == serial.board.cells
     assert [s.confidence for s in parallel.steps[1:]] == [s.confidence for s in serial.steps[1:]]

@@ -99,7 +99,9 @@ at their output and the pictures of `--debug` and `rim`, and adjust `puzzle.toml
 
   The time for 4560 pieces is an estimate from separate runs of the steps. The steps use all cores, and
   every process needs memory of its own. While reading A3 scans at 300 dpi, `segment` takes up to 2 GB
-  per process. `reference` took 5 GB for a lid scanned in four parts.
+  per process: 14 processes reading A4 scans took 21 GB together. If memory runs out, limit the
+  processes, for example with `PYTHON_CPU_COUNT=4 uv run pazurushi segment data/<puzzle>`, which
+  starts two less than that and is slower. `reference` took 5 GB for a lid scanned in four parts.
 
 ## Quick start
 

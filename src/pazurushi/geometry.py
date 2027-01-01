@@ -32,16 +32,13 @@ Additional filters:
 """
 
 import math
-import multiprocessing
-import os
-from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from dataclasses import MISSING, dataclass, fields, replace
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-from pazurushi import images, store
+from pazurushi import images, store, workers
 from pazurushi import sides as sides_mod
 from pazurushi.puzzle import Puzzle
 from pazurushi.segment import PIECES_FILE, Piece
@@ -503,18 +500,13 @@ def match_all(
         )
     candidates = _compatible_blanks(tabs, blanks)
 
-    workers = max(1, (os.cpu_count() or 1) - 2)
-    parallel = workers > 1 and sum(map(len, candidates)) >= PARALLEL_MIN_PAIRS
+    count = workers.process_count()
+    parallel = count > 1 and sum(map(len, candidates)) >= PARALLEL_MIN_PAIRS
     size = max(len(tabs), len(blanks))
     shared = (tabs, blanks, params)
     if not parallel:
         _share(*shared)
-    with (
-        # Not forked: OpenCV's threads may be running already.
-        ProcessPoolExecutor(workers, multiprocessing.get_context("spawn"), _share, shared)
-        if parallel
-        else nullcontext()
-    ) as pool:
+    with workers.process_pool(count, _share, shared) if parallel else nullcontext() as pool:
 
         def run(function, jobs: list):
             return map(function, jobs) if pool is None else pool.map(function, jobs, chunksize=8)

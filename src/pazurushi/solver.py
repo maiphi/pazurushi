@@ -34,11 +34,8 @@ suggestions the user had to reject.
 
 import heapq
 import math
-import multiprocessing
-import os
 from collections import defaultdict
 from collections.abc import Iterable
-from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import repeat
@@ -46,7 +43,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pazurushi import displaced, store
+from pazurushi import displaced, store, workers
 from pazurushi import sides as sides_mod
 from pazurushi.board import (
     DOUBT_UNIT,
@@ -1222,20 +1219,15 @@ def solve(board: Board, params: SolverParams | None = None) -> Result:
     starts = corner_starts(board)
     if not starts:
         raise PuzzleError("no corner piece to start from (without a corner a reference is needed)")
-    workers = min(len(starts), max(1, (os.cpu_count() or 1) - 2))
-    parallel = workers > 1 and len(board.kinds) >= PARALLEL_MIN_PIECES
-    with _process_pool(workers) if parallel else nullcontext() as pool:
+    count = min(len(starts), workers.process_count())
+    parallel = count > 1 and len(board.kinds) >= PARALLEL_MIN_PIECES
+    with workers.process_pool(count) if parallel else nullcontext() as pool:
         run = map if pool is None else pool.map
         runs = list(run(greedy_from, repeat(board), starts, repeat(params)))
         runs.sort(key=lambda r: quality(r.board), reverse=True)
         best = runs[: max(1, params.improve_starts)]
         best = list(run(improve, best, repeat(params)))
     return max(best, key=lambda r: quality(r.board))
-
-
-def _process_pool(workers: int) -> ProcessPoolExecutor:
-    # Not forked: OpenCV's threads may be running already.
-    return ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"))
 
 
 def solve_from(
@@ -1366,9 +1358,9 @@ def solve_in_stages(
             board.table.set_llr(llr)
     shifts = possible_shifts(board.frame, core.steps)
     quick = replace(params, lookahead=False)
-    workers = min(len(shifts), max(1, (os.cpu_count() or 1) - 2))
-    parallel = workers > 1 and len(board.kinds) >= PARALLEL_MIN_PIECES
-    with _process_pool(workers) if parallel else nullcontext() as pool:
+    count = min(len(shifts), workers.process_count())
+    parallel = count > 1 and len(board.kinds) >= PARALLEL_MIN_PIECES
+    with workers.process_pool(count) if parallel else nullcontext() as pool:
         run = map if pool is None else pool.map
         tries = run(_with_core, repeat(board), repeat(core.steps), shifts, repeat(quick))
         # By LLR alone: a wrong frame may have room for a few more pieces, but they fit badly.
@@ -1379,7 +1371,7 @@ def solve_in_stages(
     enough = ranked[0][0] - CLEAR_LEAD * len(margin)
     best = [s for llr, s in ranked[: max(1, params.improve_starts)] if llr >= enough]
     parallel = parallel and len(best) > 1
-    with _process_pool(len(best)) if parallel else nullcontext() as pool:
+    with workers.process_pool(len(best)) if parallel else nullcontext() as pool:
         run = map if pool is None else pool.map
         results = list(run(_solve_around, repeat(board), repeat(core.steps), best, repeat(params)))
     results.sort(key=lambda r: r.board.total_llr(), reverse=True)
